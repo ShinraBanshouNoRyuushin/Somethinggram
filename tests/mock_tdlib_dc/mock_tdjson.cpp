@@ -675,7 +675,7 @@ TSB_EXPORT void td_send(int cid, const char* request) {
         bool found = false;
         bool is_media = false;
         json updated_msg;
-        for (auto& m : st.messages) {
+        for (auto& m : st.chat_messages[ch_id]) {
             if (m.value("id", int64_t{0}) == msg_id) {
                 found = true;
                 std::string ctype = m.contains("content") ? m["content"].value("@type", "") : "";
@@ -700,12 +700,13 @@ TSB_EXPORT void td_send(int cid, const char* request) {
         }
         st.persist_state_locked();
         reply(updated_msg);
-        st.out_queue.push_back({
+        st.out_q.push_back(json{
             {"@type", "updateMessageContent"},
             {"chat_id", ch_id},
             {"message_id", msg_id},
             {"new_content", updated_msg["content"]}
-        });
+        }.dump());
+        st.cv.notify_all();
         return;
     }
 
@@ -718,7 +719,7 @@ TSB_EXPORT void td_send(int cid, const char* request) {
         }
         bool found = false;
         json updated_msg;
-        for (auto& m : st.messages) {
+        for (auto& m : st.chat_messages[ch_id]) {
             if (m.value("id", int64_t{0}) == msg_id) {
                 found = true;
                 std::string ctype = m.contains("content") ? m["content"].value("@type", "") : "";
@@ -738,12 +739,13 @@ TSB_EXPORT void td_send(int cid, const char* request) {
         }
         st.persist_state_locked();
         reply(updated_msg);
-        st.out_queue.push_back({
+        st.out_q.push_back(json{
             {"@type", "updateMessageContent"},
             {"chat_id", ch_id},
             {"message_id", msg_id},
             {"new_content", updated_msg["content"]}
-        });
+        }.dump());
+        st.cv.notify_all();
         return;
     }
 

@@ -1311,7 +1311,7 @@ def main():
         # 2. Issues #48 & #49: Live Media Caption Edit (editMessageCaption -> 200) + 1:1 Real-Time DOM Update
         #    WITHOUT manual chat/window switch (even when search filter is active!)
         if cdp:
-            items_resp = http_json("http://127.0.0.1:18099/api/channel-browser/items?chat_id=1001234567&limit=20")
+            items_resp = http_json("http://127.0.0.1:18099/api/channel-browser/items?chat_id=1792163365&limit=20")
             media_items = [x for x in (items_resp.get("items") or []) if x.get("has_media")]
             assert media_items, f"Issue #49 FAILED: no media message found in mock chat: {items_resp}"
             target_mid = int(media_items[0]["message_id"])
@@ -1321,13 +1321,13 @@ def main():
             cdp.eval_js(f"""
                 (async () => {{
                     if (typeof window.__tsbSyncSingleMessageInPlace === 'function') {{
-                        await window.__tsbSyncSingleMessageInPlace(1001234567, {target_mid});
+                        await window.__tsbSyncSingleMessageInPlace(1792163365, {target_mid});
                     }}
                     return true;
                 }})()
             """)
             edit_cap_res = http_json("http://127.0.0.1:18099/api/channel-browser/edit", "POST", {
-                "chat_id": 1001234567,
+                "chat_id": 1792163365,
                 "message_id": target_mid,
                 "text": new_cap
             })
