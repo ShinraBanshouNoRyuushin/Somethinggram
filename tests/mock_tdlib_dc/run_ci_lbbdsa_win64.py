@@ -559,21 +559,6 @@ def main():
                 saw_uploaded_waiting = True
                 log(f"[ISSUE 4a CHECK] Uploaded-waiting state observed live: {ui_state}")
                 assert "uploaded" in ui_state["stat"].lower(), f"Counter did not show uploaded count: {ui_state}"
-                # [BEFORE-FIX REPRO v4.48.5] Probe header button wrapping & Total Avg label on unmodified v4.48.4
-                repro_hdr = cdp.eval_js("""(() => {
-                    const h3 = document.querySelector('.tsb-uq-hdr h3');
-                    const clr = document.getElementById('tsb-uq-clear');
-                    const spd = document.getElementById('tsb-uq-hdr-speed');
-                    const h3r = h3 ? h3.getBoundingClientRect() : null;
-                    const clrr = clr ? clr.getBoundingClientRect() : null;
-                    return {
-                        h3Top: h3r ? Math.round(h3r.top) : -1,
-                        clearBtnTop: clrr ? Math.round(clrr.top) : -1,
-                        wrapped: (h3r && clrr) ? (clrr.top - h3r.top > 18) : false,
-                        speedText: spd ? spd.textContent.trim() : ''
-                    };
-                })()""")
-                log(f"[BEFORE-FIX REPRO #43] Upload Queue header geometry on unmodified v4.48.4: {repro_hdr}")
                 # Issue #43: Verify Upload Queue header buttons NEVER wrap & Total/Current Network Speed labels
                 uq_geom = cdp.eval_js("""(() => {
                     const h3 = document.querySelector('.tsb-uq-hdr h3');
@@ -1033,7 +1018,7 @@ def main():
 
             rc = RECT()
             w_px, h_px = 1, 1
-            for _rw in range(25):
+            for _rw in range(60):
                 cur_h = user32.FindWindowW("TeleStreamBotWindowClass", None)
                 if cur_h:
                     hwnd = cur_h
