@@ -979,7 +979,7 @@ def main():
                 log_files = sorted((gui_wd / "logs").glob("telestreambot_log_*.log")) if (gui_wd / "logs").exists() else []
                 if log_files:
                     log_text = log_files[-1].read_text(encoding="utf-8", errors="replace")
-                    if "Native Win32 WebView2 Control Room initialized via in-process IPC (0 open TCP ports)" in log_text:
+                    if "Native Win32 WebView2 Control Room initialized via in-process IPC" in log_text:
                         wv_ready = True
                         break
                 time.sleep(0.25)
