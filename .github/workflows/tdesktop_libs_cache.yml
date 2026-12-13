@@ -60,21 +60,29 @@ jobs:
             Write-Output "stage1_cached=false" >> $env:GITHUB_OUTPUT
             exit 0
           }
-          $ErrorActionPreference = "Continue"
-          $assets = gh release view "${{ steps.meta.outputs.cache_release_tag }}" --json assets --jq '.assets[].name' 2>$null
-          if ($LASTEXITCODE -eq 0 -and ($assets -match "${{ steps.meta.outputs.cache_key }}-final\.sha256")) {
-            Write-Host "[OK] Permanent cache ${{ steps.meta.outputs.cache_key }} already exists — skipping cold rebuild!"
+          $key = "${{ steps.meta.outputs.cache_key }}"
+          $tag = "${{ steps.meta.outputs.cache_release_tag }}"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json"; "User-Agent" = "TeleStreamBot-CI" }
+          $assets = @()
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag" -Headers $headers
+            $assets = @($rel.assets | ForEach-Object { $_.name })
+            Write-Host "[CHECK] Release '$tag' assets: $($assets -join ', ')"
+          } catch {
+            Write-Host "[CHECK] Release '$tag' not found yet."
+          }
+          if ($assets -contains "$key-final.sha256") {
+            Write-Host "[OK] Permanent cache $key already exists — skipping cold rebuild!"
             Write-Output "already_cached=true" >> $env:GITHUB_OUTPUT
             Write-Output "stage1_cached=true" >> $env:GITHUB_OUTPUT
-          } elseif ($LASTEXITCODE -eq 0 -and ($assets -match "${{ steps.meta.outputs.cache_key }}-stage1\.sha256")) {
-            Write-Host "[OK] Stage 1 checkpoint ${{ steps.meta.outputs.cache_key }}-stage1 already exists — resuming directly at Stage 2!"
+          } elseif ($assets -contains "$key-stage1.sha256") {
+            Write-Host "[OK] Stage 1 checkpoint $key-stage1 already exists — resuming directly at Stage 2!"
             Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
             Write-Output "stage1_cached=true" >> $env:GITHUB_OUTPUT
           } else {
             Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
             Write-Output "stage1_cached=false" >> $env:GITHUB_OUTPUT
           }
-          exit 0
 
       - name: Free ~35 GB on C:\
         if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
