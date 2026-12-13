@@ -1,0 +1,200 @@
+name: Build Permanent tdesktop-libs-cache (Win64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force rebuild even if permanent cache already exists'
+        required: false
+        default: 'false'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tdesktop-libs-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stage1_core_media:
+    name: Stage 1 — Core, Crypto & Media Libraries (patches..openal-soft)
+    runs-on: windows-latest
+    timeout-minutes: 340
+    outputs:
+      cache_key: ${{ steps.meta.outputs.cache_key }}
+      already_cached: ${{ steps.check.outputs.already_cached }}
+
+    steps:
+      - name: Checkout Telegram-Client-Telestream
+        uses: actions/checkout@v7
+
+      - name: Free ~35 GB on C:\
+        shell: pwsh
+        run: ./scripts/purge_runner_disk.ps1
+
+      - name: Resolve pinned upstream metadata & CACHE_KEY
+        id: meta
+        shell: pwsh
+        run: |
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
+          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
+          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
+          Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_commit=$($u.upstream_commit)" >> $env:GITHUB_OUTPUT
+          Write-Output "windows_sdk=$($u.windows_sdk)" >> $env:GITHUB_OUTPUT
+          Write-Output "msvc_toolset=$($u.msvc_toolset)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved CACHE_KEY=$cacheKey"
+
+      - name: Check if final permanent cache already exists
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ("${{ inputs.force_rebuild }}" -eq "true") {
+            Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $assets = gh release view "${{ steps.meta.outputs.cache_release_tag }}" --json assets --jq '.assets[].name' 2>$null
+          if ($LASTEXITCODE -eq 0 -and ($assets -match "${{ steps.meta.outputs.cache_key }}-final\.sha256")) {
+            Write-Host "[OK] Permanent cache ${{ steps.meta.outputs.cache_key }} already exists — skipping cold rebuild!"
+            Write-Output "already_cached=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Initialize native MSVC x64 environment
+        if: steps.check.outputs.already_cached != 'true'
+        shell: pwsh
+        run: ./scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
+
+      - name: Prepare TBuild workspace & shallow-clone pinned tdesktop
+        if: steps.check.outputs.already_cached != 'true'
+        shell: pwsh
+        run: |
+          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path "$tbuild\Libraries\win64", "$tbuild\ThirdParty" | Out-Null
+          git clone --depth 1 --branch "${{ steps.meta.outputs.upstream_tag }}" --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
+          python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
+          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+
+      - name: Build Stage 1 libraries (patches..openal-soft)
+        if: steps.check.outputs.already_cached != 'true'
+        shell: cmd
+        env:
+          TSB_STOP_AFTER_STAGE: openal-soft
+          CARGO_INCREMENTAL: "0"
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+          call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Compress & upload Stage 1 checkpoint to permanent Pre-Release
+        if: steps.check.outputs.already_cached != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.cache_release_tag }}"
+          $key = "${{ steps.meta.outputs.cache_key }}"
+          $outDir = Join-Path $env:RUNNER_TEMP 'cache_stage1'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $archiveBase = Join-Path $outDir "$key-stage1.7z"
+          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "$env:TBUILD\ThirdParty" "$env:TBUILD\Libraries\win64"
+          $files = Get-ChildItem $outDir -File
+          ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-stage1.sha256")
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --prerelease --title "Permanent tdesktop Win64 Libraries Cache" --notes "Unlimited permanent prebuilt Libraries/win64 + ThirdParty cache for Telegram-Client-Telestream."
+          }
+          gh release upload $tag (Get-ChildItem $outDir -File | ForEach-Object { $_.FullName }) --clobber
+          Write-Host "[OK] Uploaded Stage 1 permanent checkpoint for $key"
+
+  stage2_qt_webrtc_rust:
+    name: Stage 2 — Qt6, ANGLE, tg_owt & Rust (qt6_windows7..tdesktop_rust)
+    needs: stage1_core_media
+    if: needs.stage1_core_media.outputs.already_cached != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: Checkout Telegram-Client-Telestream
+        uses: actions/checkout@v7
+
+      - name: Free ~35 GB on C:\
+        shell: pwsh
+        run: ./scripts/purge_runner_disk.ps1
+
+      - name: Resolve pinned upstream metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "windows_sdk=$($u.windows_sdk)" >> $env:GITHUB_OUTPUT
+          Write-Output "msvc_toolset=$($u.msvc_toolset)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
+
+      - name: Initialize native MSVC x64 environment
+        shell: pwsh
+        run: ./scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
+
+      - name: Hydrate Stage 1 checkpoint & shallow-clone pinned tdesktop
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_stage1'
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $key = "${{ needs.stage1_core_media.outputs.cache_key }}"
+          gh release download "${{ steps.meta.outputs.cache_release_tag }}" --pattern "$key-stage1.*" --dir $dlDir
+          $firstPart = Get-ChildItem $dlDir -Filter "$key-stage1.7z.001" | Select-Object -First 1
+          7z x -y "-o$tbuild" $firstPart.FullName
+          Remove-Item $dlDir -Recurse -Force
+
+          git clone --depth 1 --branch "${{ steps.meta.outputs.upstream_tag }}" --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
+          python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
+          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+
+      - name: Build Stage 2 libraries (qt6_windows7..tdesktop_rust)
+        shell: cmd
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+          call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Prune intermediate build objects (official libraries_prune.sh)
+        shell: bash
+        run: |
+          bash "$TBUILD/tdesktop/Telegram/build/libraries_prune.sh" "$TBUILD/Libraries/win64" tdesktop_rust/out \
+            -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' \
+            -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' \
+            -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+
+      - name: Publish final pruned permanent cache to Pre-Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.cache_release_tag }}"
+          $key = "${{ needs.stage1_core_media.outputs.cache_key }}"
+          $outDir = Join-Path $env:RUNNER_TEMP 'cache_final'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $archiveBase = Join-Path $outDir "$key-final.7z"
+          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "$env:TBUILD\ThirdParty" "$env:TBUILD\Libraries\win64"
+          $files = Get-ChildItem $outDir -File
+          ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-final.sha256")
+
+          gh release upload $tag (Get-ChildItem $outDir -File | ForEach-Object { $_.FullName }) --clobber
+          Write-Host "[OK] Permanent final tdesktop-libs-cache published for $key"

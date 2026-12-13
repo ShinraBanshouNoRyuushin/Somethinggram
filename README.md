@@ -1,62 +1,19 @@
-<div align="center">
-  <img src="docs/assets/hero-banner.webp" alt="TeleStreamBot" width="100%" />
-  <br /><br />
-  <a href="https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/releases/latest"><img src="https://img.shields.io/github/v/release/ShinraBanshouNoRyuushin/TeleStreamBot?style=flat-square&color=29B6F6" alt="Release" /></a>
-  <img src="https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square" alt="C++23" />
-  <img src="https://img.shields.io/badge/TDLib-1.8.71_FairShare_32MiB-0EA5E9?style=flat-square" alt="TDLib" />
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/ShinraBanshouNoRyuushin/TeleStreamBot?style=flat-square" alt="License" /></a>
-  <br /><br />
-  <p><b>Stream Telegram media directly to your player and saturate your upload line with 8 parallel fair-share transfers.</b></p>
-  <p><a href="https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/releases/latest">Download Latest</a> · <a href="https://shinrabanshounoryuushin.github.io/projects/TeleStreamBot/">Project Page</a> · <a href="https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/tree/old-versions">Archive</a></p>
-</div>
+# Telegram-Client-Telestream (`v5.0.0` Architecture)
 
-<div align="center">
-  <img src="docs/assets/demo_upload_queue.gif" alt="TeleStreamBot 8-Way Fair-Share Upload Queue" width="88%" />
-</div>
+> **Native C++20 / Qt6 Telegram Desktop Vessel (`tdesktop v7.5.3`) + Zero-Trust Loopback Streaming, M3U8 Playlists, Fair-Share Parallel Uploads & Pinned Index Sidebar.**
 
-## Why this exists
+[![Legacy v4.48.6 Release](https://img.shields.io/github/v/release/ShinraBanshouNoRyuushin/TeleStreamBot?style=for-the-badge&label=Latest%20Stable%20Release)](https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/releases/latest)
+[![CI & LBBDSA](https://img.shields.io/github/actions/workflow/status/ShinraBanshouNoRyuushin/TeleStreamBot/ci_build_and_lbbdsa.yml?branch=Master&style=for-the-badge&label=CI%20%2B%20LBBDSA)](https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/actions)
+[![Upstream Vessel](https://img.shields.io/badge/tdesktop-v7.5.3%20(MTProto%202.0)-26A5E4?style=for-the-badge&logo=telegram)](https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.3)
+[![Security](https://img.shields.io/badge/Hardening-CFG%20%7C%20CET%20%7C%20ASLR%20%7C%20DEP-b60205?style=for-the-badge)](./SECURITY.md)
 
-Stock TDLib hardcodes `MAX_UPLOAD_RESOURCE_LIMIT = 4 MiB` and allocates bandwidth greedily, starving concurrent uploads down to one active file at a time (~13 MB/s at 300 ms RTT). TeleStreamBot ships a patched `tdjson.dll` (`32 MiB` budget + `Mode::FairShare`) wrapped in a native C++23 Control Room UI so all 8 files in a batch upload simultaneously at full line speed (~25 MB/s / 200 Mbps).
+## Branch Topology
+- **`Master` (Default Branch) / `telegram-client-telestream`:** Active next-generation **`Telegram-Client-Telestream`** native C++20/Qt6 architecture built as a clean, pinned-SHA overlay on official `telegramdesktop/tdesktop v7.5.3`.
+- **`legacy-webview-tdlib`:** Preserved, complete, working **`TeleStreamBot v4.48.6-cpp23-tdlib`** (C++23 + Fair-Share 32 MiB TDLib + WebView2) codebase — kept intact while `v5.0.0` matures.
 
-## Quick Install
+## Key Engineering Guarantees
+1. **First-Party Official MTProto 2.0 + Embedded `libav*`:** Native Telegram Desktop UX, live real-time updates, exact first-frame thumbnails, encrypted `tdata`, and embedded FFmpeg with zero WebView2 overhead.
+2. **Minimum Possible Build Time:** 2-stage permanent Pre-Release library cache (`tdesktop-libs-cache`) + `Ninja Multi-Config` + `sccache` compiler caching + zero Node 20 CI actions.
+3. **Defense-in-Depth Security & Privacy:** Pinned upstream SHA verification, MSVC `/guard:cf /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT /GS` verified via `dumpbin /headers`, zero crash telemetry, and strict `127.0.0.1` 256-bit tokenized read-only streaming.
 
-```powershell
-$r = Invoke-RestMethod "https://api.github.com/repos/ShinraBanshouNoRyuushin/TeleStreamBot/releases/latest"
-$a = $r.assets | Where-Object { $_.name -like "*Win64.zip" } | Select-Object -First 1
-Invoke-WebRequest $a.browser_download_url -OutFile "$env:TEMP\tsb.zip"
-Expand-Archive "$env:TEMP\tsb.zip" "$env:LOCALAPPDATA\TeleStreamBot" -Force
-```
-
-## Specs & Measurements
-
-| Metric | Value |
-| --- | --- |
-| Upload engine | Patched TDLib `1.8.71` (`32 MiB` Fair-Share sliding window) |
-| Verified throughput | `10 × 500 MB` batch — 8 simultaneous files, `0` resets |
-| Proxy routing | 3-role split SOCKS5 (`Upload`, `Download`, `General`) |
-| UI stack | Native Win32 C++23 + WebView2 Control Room |
-| Album grouping | Native `sendMessageAlbum` with cross-group 4+4 stagger |
-
-## Screenshots & Navigation
-
-<div align="center">
-  <img src="docs/assets/demo_navigation.gif" alt="Navigation Demo" width="82%" />
-</div>
-
-| Chat Workspace | 10×500 MB Upload Queue |
-| :---: | :---: |
-| ![Chat Workspace](docs/assets/live_chat_workspace.png) | ![Upload Queue](docs/assets/live_upload_queue_10x500mb.png) |
-| **Comments View** | **Engineering Settings** |
-| ![Comments View](docs/assets/live_comments_view.png) | ![Settings](docs/assets/live_settings_view.png) |
-
-<details>
-<summary><b>Build from Source & Version History</b></summary>
-
-```powershell
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-```
-
-- Prebuilt Fair-Share `tdjson.dll` is cached permanently in the [`tdlib-cache`](https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/releases/tag/tdlib-cache) release.
-- [CHANGELOG.md](CHANGELOG.md) · [Old Versions](https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/tree/old-versions) · Licensed under [MIT](LICENSE).
-</details>
+See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) and [`SECURITY.md`](./SECURITY.md) for full details.
