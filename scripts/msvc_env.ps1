@@ -60,6 +60,9 @@ foreach ($line in $output) {
     }
 }
 if ($newPaths.Count -gt 0) {
+    # GitHub Actions prepends each GITHUB_PATH line sequentially, which reverses order;
+    # reverse here so VS 2022 MSBuild 17.x / VC Tools stay ahead of .NET Framework 4.0.
+    [Array]::Reverse($newPaths)
     Add-Content -Path $env:GITHUB_PATH -Value $newPaths
 }
 Add-Content -Path $env:GITHUB_ENV -Value $envLines

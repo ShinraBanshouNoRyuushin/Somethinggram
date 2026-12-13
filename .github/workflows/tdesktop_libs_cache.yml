@@ -83,6 +83,12 @@ jobs:
         if: steps.check.outputs.already_cached != 'true'
         shell: pwsh
         run: |
+          Write-Host "[TOOLCHAIN CHECK] python=$((Get-Command python).Source)"
+          Write-Host "[TOOLCHAIN CHECK] cl=$((Get-Command cl).Source)"
+          Write-Host "[TOOLCHAIN CHECK] msbuild=$((Get-Command msbuild).Source)"
+          $msbVer = (msbuild -nologo -version | Select-Object -Last 1).Trim()
+          Write-Host "[TOOLCHAIN CHECK] msbuild version=$msbVer"
+          if ($msbVer -match '^4\.') { throw "FATAL: Resolved legacy .NET 4.x MSBuild ($msbVer) instead of Visual Studio MSBuild!" }
           $tbuild = Join-Path $env:USERPROFILE 'TBuild'
           New-Item -ItemType Directory -Force -Path "$tbuild\Libraries\win64", "$tbuild\ThirdParty" | Out-Null
           git clone --depth 1 --branch "${{ steps.meta.outputs.upstream_tag }}" --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
@@ -163,6 +169,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          Write-Host "[TOOLCHAIN CHECK] python=$((Get-Command python).Source)"
+          Write-Host "[TOOLCHAIN CHECK] cl=$((Get-Command cl).Source)"
+          Write-Host "[TOOLCHAIN CHECK] msbuild=$((Get-Command msbuild).Source)"
+          $msbVer = (msbuild -nologo -version | Select-Object -Last 1).Trim()
+          Write-Host "[TOOLCHAIN CHECK] msbuild version=$msbVer"
+          if ($msbVer -match '^4\.') { throw "FATAL: Resolved legacy .NET 4.x MSBuild ($msbVer) instead of Visual Studio MSBuild!" }
           $tbuild = Join-Path $env:USERPROFILE 'TBuild'
           New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
           $dlDir = Join-Path $env:RUNNER_TEMP 'dl_stage1'
