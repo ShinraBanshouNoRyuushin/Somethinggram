@@ -104,6 +104,7 @@ jobs:
         run: |
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages" || ver >nul
           nuget sources Add -Source https://api.nuget.org/v3/index.json || ver >nul
+          set PSModulePath=
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Compress & upload Stage 1 checkpoint to permanent Pre-Release
@@ -196,6 +197,7 @@ jobs:
         run: |
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages" || ver >nul
           nuget sources Add -Source https://api.nuget.org/v3/index.json || ver >nul
+          set PSModulePath=
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Prune intermediate build objects (official libraries_prune.sh)

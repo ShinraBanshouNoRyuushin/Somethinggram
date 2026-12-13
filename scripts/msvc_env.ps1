@@ -43,6 +43,7 @@ foreach ($line in $output) {
     if ($line -match '^([^=]+)=(.*)$') {
         $k = $matches[1]
         $v = $matches[2]
+        if ($k -ieq 'PSModulePath') { continue }
         if ($k -eq 'Path' -or $k -eq 'PATH') {
             foreach ($p in ($v -split ';')) {
                 $clean = $p.Trim()
