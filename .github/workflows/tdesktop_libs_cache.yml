@@ -34,18 +34,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Free ~35 GB on C:\
-        shell: pwsh
-        run: ./scripts/purge_runner_disk.ps1
-
       - name: Resolve pinned upstream metadata & CACHE_KEY
         id: meta
         shell: pwsh
         run: |
           $u = Get-Content upstream.json -Raw | ConvertFrom-Json
-          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
-          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
-          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
+          $hash = (Get-FileHash upstream.json -Algorithm SHA256).Hash.Substring(0, 16).ToLower()
+          $cacheKey = "$($u.cache_key_prefix)-$hash"
           Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
           Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
           Write-Output "upstream_commit=$($u.upstream_commit)" >> $env:GITHUB_OUTPUT
@@ -54,7 +49,7 @@ jobs:
           Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
           Write-Host "Resolved CACHE_KEY=$cacheKey"
 
-      - name: Check if final permanent cache already exists
+      - name: Check if final permanent cache or Stage 1 checkpoint already exists
         id: check
         shell: pwsh
         env:
@@ -62,6 +57,7 @@ jobs:
         run: |
           if ("${{ inputs.force_rebuild }}" -eq "true") {
             Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
+            Write-Output "stage1_cached=false" >> $env:GITHUB_OUTPUT
             exit 0
           }
           $ErrorActionPreference = "Continue"
@@ -69,18 +65,29 @@ jobs:
           if ($LASTEXITCODE -eq 0 -and ($assets -match "${{ steps.meta.outputs.cache_key }}-final\.sha256")) {
             Write-Host "[OK] Permanent cache ${{ steps.meta.outputs.cache_key }} already exists — skipping cold rebuild!"
             Write-Output "already_cached=true" >> $env:GITHUB_OUTPUT
+            Write-Output "stage1_cached=true" >> $env:GITHUB_OUTPUT
+          } elseif ($LASTEXITCODE -eq 0 -and ($assets -match "${{ steps.meta.outputs.cache_key }}-stage1\.sha256")) {
+            Write-Host "[OK] Stage 1 checkpoint ${{ steps.meta.outputs.cache_key }}-stage1 already exists — resuming directly at Stage 2!"
+            Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
+            Write-Output "stage1_cached=true" >> $env:GITHUB_OUTPUT
           } else {
             Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
+            Write-Output "stage1_cached=false" >> $env:GITHUB_OUTPUT
           }
           exit 0
 
+      - name: Free ~35 GB on C:\
+        if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
+        shell: pwsh
+        run: ./scripts/purge_runner_disk.ps1
+
       - name: Initialize native MSVC x64 environment
-        if: steps.check.outputs.already_cached != 'true'
+        if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
         shell: pwsh
         run: ./scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
 
       - name: Prepare TBuild workspace & shallow-clone pinned tdesktop
-        if: steps.check.outputs.already_cached != 'true'
+        if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
         shell: pwsh
         run: |
           Write-Host "[TOOLCHAIN CHECK] python=$((Get-Command python).Source)"
@@ -96,7 +103,7 @@ jobs:
           Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
 
       - name: Build Stage 1 libraries (patches..openal-soft)
-        if: steps.check.outputs.already_cached != 'true'
+        if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
         shell: cmd
         env:
           TSB_STOP_AFTER_STAGE: openal-soft
@@ -108,7 +115,7 @@ jobs:
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Compress & upload Stage 1 checkpoint to permanent Pre-Release
-        if: steps.check.outputs.already_cached != 'true'
+        if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -119,7 +126,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           $archiveBase = Join-Path $outDir "$key-stage1.7z"
-          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "$env:TBUILD\ThirdParty" "$env:TBUILD\Libraries\win64"
+          Push-Location $env:TBUILD
+          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "ThirdParty" "Libraries\win64"
+          Pop-Location
           $files = Get-ChildItem $outDir -File
           ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-stage1.sha256")
 
@@ -185,6 +194,11 @@ jobs:
           $firstPart = Get-ChildItem $dlDir -Filter "$key-stage1.7z.001" | Select-Object -First 1
           7z x -y "-o$tbuild" $firstPart.FullName
           Remove-Item $dlDir -Recurse -Force
+          if ((Test-Path "$tbuild\win64") -and -not (Test-Path "$tbuild\Libraries\win64")) {
+            New-Item -ItemType Directory -Force -Path "$tbuild\Libraries" | Out-Null
+            Move-Item "$tbuild\win64" "$tbuild\Libraries\win64"
+            Write-Host "[OK] Normalized legacy Stage 1 checkpoint layout: win64 -> Libraries\win64"
+          }
 
           git clone --depth 1 --branch "${{ steps.meta.outputs.upstream_tag }}" --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
           python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
@@ -194,6 +208,7 @@ jobs:
         shell: cmd
         env:
           CARGO_INCREMENTAL: "0"
+          SKIP_DUMPSYMS: "1"
         run: |
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages" || ver >nul
           nuget sources Add -Source https://api.nuget.org/v3/index.json || ver >nul
@@ -219,7 +234,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           $archiveBase = Join-Path $outDir "$key-final.7z"
-          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "$env:TBUILD\ThirdParty" "$env:TBUILD\Libraries\win64"
+          Push-Location $env:TBUILD
+          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "ThirdParty" "Libraries\win64"
+          Pop-Location
           $files = Get-ChildItem $outDir -File
           ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-final.sha256")
 
