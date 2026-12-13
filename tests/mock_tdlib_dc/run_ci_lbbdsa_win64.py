@@ -979,9 +979,17 @@ def main():
                 ]
 
             rc = RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rc))
-            w_px = max(1, rc.right - rc.left)
-            h_px = max(1, rc.bottom - rc.top)
+            w_px, h_px = 1, 1
+            for _rw in range(25):
+                cur_h = user32.FindWindowW("TeleStreamBotWindowClass", None)
+                if cur_h:
+                    hwnd = cur_h
+                    user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                    w_px = max(1, rc.right - rc.left)
+                    h_px = max(1, rc.bottom - rc.top)
+                    if w_px >= 760 and h_px >= 540:
+                        break
+                time.sleep(0.25)
             assert w_px >= 760 and h_px >= 540, f"Unexpected native GUI window size: {w_px}x{h_px}"
 
             hdc_win = user32.GetWindowDC(hwnd)
