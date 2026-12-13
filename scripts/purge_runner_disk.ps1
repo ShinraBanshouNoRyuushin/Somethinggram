@@ -18,27 +18,48 @@ $targets = @(
     'C:\Program Files\MySQL',
     'C:\ghcup',
     'C:\cabal',
-    'C:\Program Files\LLVM',
     'C:\vcpkg',
     'C:\tools\kotlinc',
     'C:\tools\php',
     'C:\tools\Apache24',
-    'C:\tools\nginx-*',
     'C:\selenium',
     'C:\SeleniumWebDrivers',
     'C:\Program Files\R',
     'C:\Program Files (x86)\R',
+    'C:\ProgramData\Package Cache'
+)
+
+$procs = @()
+foreach ($t in $targets) {
+    if (Test-Path $t) {
+        $procs += Start-Process -FilePath 'cmd.exe' -ArgumentList "/c rd /s /q `"$t`"" -WindowStyle Hidden -PassThru
+    }
+}
+
+$wildcards = @(
+    'C:\tools\nginx-*',
     'C:\rtools*',
     'C:\Program Files\Google\Chrome*',
     'C:\Program Files (x86)\Google\Chrome*',
     'C:\Program Files\Mozilla Firefox*',
-    'C:\ProgramData\Package Cache'
+    'C:\hostedtoolcache\windows\Go*',
+    'C:\hostedtoolcache\windows\Ruby*',
+    'C:\hostedtoolcache\windows\PyPy*',
+    'C:\hostedtoolcache\windows\Java_*',
+    'C:\hostedtoolcache\windows\NuGet*'
 )
-foreach ($t in $targets) {
-    Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($w in $wildcards) {
+    Get-Item $w -ErrorAction SilentlyContinue | ForEach-Object {
+        $procs += Start-Process -FilePath 'cmd.exe' -ArgumentList "/c rd /s /q `"$($_.FullName)`"" -WindowStyle Hidden -PassThru
+    }
 }
-Get-ChildItem 'C:\ProgramData\Microsoft\VisualStudio\Packages' -Exclude _Instances | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem 'C:\ProgramData\Microsoft\VisualStudio\Packages' -Exclude _Instances -ErrorAction SilentlyContinue | ForEach-Object {
+    $procs += Start-Process -FilePath 'cmd.exe' -ArgumentList "/c rd /s /q `"$($_.FullName)`"" -WindowStyle Hidden -PassThru
+}
+
+if ($procs.Count -gt 0) {
+    $procs | Wait-Process -ErrorAction SilentlyContinue
+}
 
 $after = (Get-PSDrive C).Free / 1GB
 Write-Host ("[TSB Disk Purge] Free C:\ space: {0:N1} GB -> {1:N1} GB" -f $before, $after)

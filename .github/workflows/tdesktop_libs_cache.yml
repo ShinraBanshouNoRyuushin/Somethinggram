@@ -29,6 +29,11 @@ jobs:
       - name: Checkout Telegram-Client-Telestream
         uses: actions/checkout@v7
 
+      - name: Setup Python 3.12 (Node 24 native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Free ~35 GB on C:\
         shell: pwsh
         run: ./scripts/purge_runner_disk.ps1
@@ -91,8 +96,8 @@ jobs:
           TSB_STOP_AFTER_STAGE: openal-soft
           CARGO_INCREMENTAL: "0"
         run: |
-          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
-          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages" || ver >nul
+          nuget sources Add -Source https://api.nuget.org/v3/index.json || ver >nul
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Compress & upload Stage 1 checkpoint to permanent Pre-Release
@@ -129,6 +134,11 @@ jobs:
     steps:
       - name: Checkout Telegram-Client-Telestream
         uses: actions/checkout@v7
+
+      - name: Setup Python 3.12 (Node 24 native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
 
       - name: Free ~35 GB on C:\
         shell: pwsh
@@ -172,8 +182,8 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
-          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages" || ver >nul
+          nuget sources Add -Source https://api.nuget.org/v3/index.json || ver >nul
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Prune intermediate build objects (official libraries_prune.sh)

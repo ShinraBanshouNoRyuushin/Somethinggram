@@ -24,6 +24,11 @@ jobs:
       - name: Checkout Telegram-Client-Telestream
         uses: actions/checkout@v7
 
+      - name: Setup Python 3.12 (Node 24 native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Free ~35 GB on C:\
         shell: pwsh
         run: ./scripts/purge_runner_disk.ps1
