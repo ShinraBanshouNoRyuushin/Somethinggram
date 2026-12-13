@@ -101,7 +101,6 @@ inline bool encode_bgra_to_jpeg_wic(const uint8_t* bgra, uint32_t src_w, uint32_
         PROPBAG2 opt{};
         opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
         VARIANT v{};
-        VariantInit(&v);
         v.vt = VT_R4;
         v.fltVal = 0.82f;
         props->Write(1, &opt, &v);
