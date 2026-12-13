@@ -24,7 +24,7 @@ def verify_upstream_commit(tdesktop_dir: pathlib.Path, expected_sha: str) -> Non
 
 
 def patch_prepare_stop_stage(tdesktop_dir: pathlib.Path) -> None:
-    """Adds TSB_STOP_AFTER_STAGE env var support, live weighted IST ETA reporting, and periodic heartbeat."""
+    """Adds TSB_STOP_AFTER_STAGE, live weighted IST ETA + periodic heartbeat, Release-only Qt, and intermediate pruning."""
     prep = tdesktop_dir / 'Telegram' / 'build' / 'prepare' / 'prepare.py'
     text = prep.read_text(encoding='utf-8')
     marker = '# [TSB_STOP_AFTER_STAGE_AND_ETA_HOOK]'
@@ -43,6 +43,26 @@ def patch_prepare_stop_stage(tdesktop_dir: pathlib.Path) -> None:
         raise RuntimeError('Could not locate writeCacheKey(stage) anchor in prepare.py')
     if anchor_build not in text:
         raise RuntimeError("Could not locate print('BUILDING:') anchor in prepare.py")
+
+    # Release-only Qt on Windows: avoids dual Debug+RelWithDebInfo disk exhaustion on C:\ (~25 GB saved)
+    qt_cfg_old = "release:\n    SET CONFIGURATIONS=-debug-and-release"
+    qt_cfg_new = "release:\n    SET CONFIGURATIONS=-release"
+    qt_build_old = (
+        "    cmake --build . --config Debug\n"
+        "    cmake --install . --config Debug\n"
+        "    cmake --build .\n"
+        "    cmake --install ."
+    )
+    qt_build_new = (
+        "    cmake --build .\n"
+        "    cmake --install ."
+    )
+    if qt_cfg_old in text and qt_build_old in text:
+        text = text.replace(qt_cfg_old, qt_cfg_new, 1)
+        text = text.replace(qt_build_old, qt_build_new, 1)
+        print('[OK] Patched Qt stage in prepare.py to Release-only (-release -force-debug-info)')
+    else:
+        print('[WARN] Qt Debug-skip anchor not found; keeping upstream Qt config')
 
     eta_helper = """
 # [TSB_ETA_TRACKER_INIT]
@@ -77,7 +97,7 @@ _TSB_ALL_STAGES = []
 
 def _tsb_stage_weight(name):
     if name.startswith('qt_'):
-        return 75.0
+        return 40.0
     return _TSB_STAGE_WEIGHTS.get(name, 2.0)
 
 def _tsb_target_names(all_stages):
@@ -170,6 +190,31 @@ def _tsb_begin_stage(stage_name, all_stages):
             )
             _TSB_HEARTBEAT_THREAD.start()
 
+def _tsb_prune_stage_intermediates(stage):
+    name = stage.get('name', '')
+    if not (name in ('tg_angle', 'tg_owt', 'tde2e') or name.startswith('qt_')):
+        return
+    stage_dir = os.path.join(stage.get('directory', ''), name)
+    if not os.path.isdir(stage_dir):
+        return
+    exts = ('.obj', '.pch', '.tlog', '.idb', '.ilk')
+    if name.startswith('qt_'):
+        exts = exts + ('.pdb',)
+    freed = 0
+    removed = 0
+    for root, _, files in os.walk(stage_dir):
+        for fn in files:
+            if fn.lower().endswith(exts):
+                fp = os.path.join(root, fn)
+                try:
+                    freed += os.path.getsize(fp)
+                    os.remove(fp)
+                    removed += 1
+                except Exception:
+                    pass
+    if removed:
+        print(f"[TSB Prune] Cleared {removed} intermediate files ({freed / (1024**3):.2f} GB) in {name}", flush=True)
+
 def _tsb_emit_eta(stage_name, all_stages):
     global _TSB_DONE_WEIGHT, _TSB_BUILT_WEIGHT, _TSB_DONE_COUNT, _TSB_STAGE_LAST_TS, _TSB_ACTIVE_STAGE
     with _TSB_LOCK:
@@ -243,6 +288,7 @@ def _tsb_emit_eta(stage_name, all_stages):
     replacement_done = (
         "        writeCacheKey(stage)\n"
         f"        {marker}\n"
+        "        _tsb_prune_stage_intermediates(stage)\n"
         "        _tsb_emit_eta(stage['name'], stages)\n"
         "        stopAfter = os.environ.get('TSB_STOP_AFTER_STAGE', '').strip()\n"
         "        if stopAfter and stage['name'] == stopAfter:\n"
@@ -256,7 +302,7 @@ def _tsb_emit_eta(stage_name, all_stages):
     else:
         text = eta_helper + '\n' + text
     prep.write_text(text, encoding='utf-8')
-    print('[OK] Patched prepare.py with TSB_STOP_AFTER_STAGE, live IST ETA & periodic heartbeat')
+    print('[OK] Patched prepare.py with Release-only Qt, intermediate pruning, live IST ETA & periodic heartbeat')
 
 
 def patch_msvc_hardening(tdesktop_dir: pathlib.Path) -> None:
