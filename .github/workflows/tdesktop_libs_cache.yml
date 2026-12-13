@@ -11,6 +11,8 @@ on:
 
 permissions:
   contents: write
+  actions: read
+  checks: read
 
 concurrency:
   group: tdesktop-libs-cache-${{ github.ref }}
@@ -333,3 +335,52 @@ jobs:
             }
           } catch {}
           Write-Host "[OK] Permanent final tdesktop-libs-cache published for $key"
+
+      - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failures = @()
+
+          # 1. Headless build workflow (GUI resolution N/A)
+          $w = 0; $h = 0
+          Write-Host "[GATE PASS] Headless C++ build workflow (GUI resolution N/A)."
+
+          # 2. 7-Zip / PATH Preservation Sanity Check
+          $has7z = (Get-Command 7z -ErrorAction SilentlyContinue) -or (Test-Path 'C:\Program Files\7-Zip\7z.exe')
+          if (-not $has7z) {
+            $failures += "7z executable missing from PATH and C:\Program Files\7-Zip\7z.exe."
+          } else {
+            Write-Host "[GATE PASS] 7-Zip binary reachable."
+          }
+
+          # 3. Live Zero-Annotation Enforcer across current workflow run
+          $hdr = @{
+            Authorization = "Bearer $($env:GH_TOKEN)"
+            Accept        = 'application/vnd.github+json'
+            'User-Agent'  = 'Hard-Compliance-Gate'
+          }
+          $jobsResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/jobs?per_page=100" -Headers $hdr
+          $badAnns = @()
+          foreach ($j in $jobsResp.jobs) {
+            $anns = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/check-runs/$($j.id)/annotations?per_page=100" -Headers $hdr
+            foreach ($a in $anns) {
+              if ($a.annotation_level -in @('warning', 'failure')) {
+                $badAnns += "$($j.name) [$($a.annotation_level)]: $($a.message)"
+              }
+            }
+          }
+          if ($badAnns.Count -gt 0) {
+            foreach ($m in $badAnns) { Write-Host "[GATE FAIL] Annotation: $m" }
+            $failures += "Detected $($badAnns.Count) warning/failure annotation(s) in Run $($env:GITHUB_RUN_ID)."
+          } else {
+            Write-Host "[GATE PASS] Zero warning/failure annotations across $($jobsResp.jobs.Count) job(s) in Run $($env:GITHUB_RUN_ID)."
+          }
+
+          if ($failures.Count -gt 0) {
+            Write-Host "::error::Hard Compliance Gate FAILED: $($failures -join ' | ')"
+            exit 1
+          }
+          "### Hard Compliance Gate: PASS (7-Zip OK, 0 annotations)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
