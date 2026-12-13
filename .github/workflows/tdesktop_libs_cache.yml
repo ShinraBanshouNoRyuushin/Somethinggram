@@ -111,7 +111,17 @@ jobs:
           python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
           Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
 
+      - name: Restore partial Stage 1 checkpoint (if prior run failed)
+        if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true' && env.TBUILD != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TBUILD }}\Libraries\win64
+          key: tdesktop-stage1-partial-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            tdesktop-stage1-partial-${{ steps.meta.outputs.cache_key }}-
+
       - name: Build Stage 1 libraries (patches..openal-soft)
+        id: build_stage1
         if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
         shell: cmd
         env:
@@ -122,6 +132,14 @@ jobs:
           nuget sources Add -Source https://api.nuget.org/v3/index.json || ver >nul
           set PSModulePath=
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Save partial Stage 1 checkpoint on failure/cancel
+        if: (failure() || cancelled()) && steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true' && env.TBUILD != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TBUILD }}\Libraries\win64
+          key: tdesktop-stage1-partial-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Compress & upload Stage 1 checkpoint to permanent Pre-Release
         if: steps.check.outputs.already_cached != 'true' && steps.check.outputs.stage1_cached != 'true'
@@ -244,7 +262,7 @@ jobs:
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Save partial Stage 2 checkpoint on failure
-        if: failure() && steps.build_stage2.outcome == 'failure' && env.TBUILD != ''
+        if: (failure() || cancelled()) && steps.build_stage2.outcome != 'success' && env.TBUILD != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -301,7 +319,7 @@ jobs:
 
           $archiveBase = Join-Path $outDir "$key-final.7z"
           Push-Location $env:TBUILD
-          7z a -t7z -m0=lzma2 -mx=7 -md=64m -ms=on -mmt=on -v1800m $archiveBase "ThirdParty" "Libraries\win64"
+          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "ThirdParty" "Libraries\win64"
           Pop-Location
           $files = Get-ChildItem $outDir -File
           ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-final.sha256")
