@@ -279,7 +279,7 @@ jobs:
           $keysDir = Join-Path $libDir 'cache_keys'
           $savedKeys = if (Test-Path $keysDir) { (Get-ChildItem $keysDir -File | Select-Object -ExpandProperty Name) -join ', ' } else { 'none' }
           Write-Host "[OK] Saved partial Stage 2 checkpoint ($key-stage2-partial) to $tag"
-          "### Partial Stage 2 Checkpoint Saved on Failure`n- Release: \`$tag\``n- Prefix: \`$key-stage2-partial.*\``n- Preserved cache_keys: $savedKeys" >> $env:GITHUB_STEP_SUMMARY
+          "### Partial Stage 2 Checkpoint Saved on Failure`n- Release: ``$tag```n- Prefix: ``$key-stage2-partial.*```n- Preserved cache_keys: $savedKeys" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Prune intermediate build objects (official libraries_prune.sh)
         shell: bash
