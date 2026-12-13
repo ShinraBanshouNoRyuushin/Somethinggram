@@ -15,7 +15,6 @@ $targets = @(
     'C:\cobertura-2.1.1',
     'C:\rtools44',
     'C:\rtools45',
-    'C:\ProgramData\chocolatey',
     'C:\Program Files\PostgreSQL',
     'C:\Program Files\MySQL',
     'C:\Program Files\MongoDB',
