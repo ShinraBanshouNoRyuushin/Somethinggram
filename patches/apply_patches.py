@@ -3,7 +3,11 @@
 Applies verified, surgical Telegram-Client-Telestream hooks onto pinned upstream
 telegramdesktop/tdesktop without bloating this repository.
 """
-import argparse, json, pathlib, subprocess, sys
+import argparse
+import json
+import pathlib
+import subprocess
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -33,16 +37,11 @@ def patch_prepare_stop_stage(tdesktop_dir: pathlib.Path) -> None:
         raise RuntimeError('Could not locate writeCacheKey(stage) anchor in prepare.py')
 
     replacement = (
-        "            writeCacheKey(stage)
-"
-        f"        {marker}
-"
-        "        stopAfter = os.environ.get('TSB_STOP_AFTER_STAGE', '').strip()
-"
-        "        if stopAfter and stage['name'] == stopAfter:
-"
-        "            print(f'[TSB] Cleanly stopping after stage: {stopAfter}')
-"
+        "            writeCacheKey(stage)\n"
+        f"        {marker}\n"
+        "        stopAfter = os.environ.get('TSB_STOP_AFTER_STAGE', '').strip()\n"
+        "        if stopAfter and stage['name'] == stopAfter:\n"
+        "            print(f'[TSB] Cleanly stopping after stage: {stopAfter}')\n"
         "            return"
     )
     text = text.replace(anchor, replacement, 1)

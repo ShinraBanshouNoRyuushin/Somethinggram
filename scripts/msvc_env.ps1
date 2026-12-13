@@ -16,6 +16,11 @@ if (-not $vsPath) {
 $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
 Write-Host "[TSB MSVC] Using $vcvars (arch=$Arch, sdk=$Sdk, toolset=$Toolset)"
 
+$beforePaths = @{}
+foreach ($p in ($env:PATH -split ';')) {
+    if ($p) { $beforePaths[$p.TrimEnd('\').ToLowerInvariant()] = $true }
+}
+
 $argsList = "$Arch $Sdk -vcvars_ver=$Toolset"
 $cmdLine = "`"$vcvars`" $argsList && set"
 $output = cmd /c $cmdLine 2>&1
@@ -32,17 +37,30 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
+$newPaths = @()
 $envLines = @()
 foreach ($line in $output) {
     if ($line -match '^([^=]+)=(.*)$') {
         $k = $matches[1]
         $v = $matches[2]
         if ($k -eq 'Path' -or $k -eq 'PATH') {
-            Add-Content -Path $env:GITHUB_PATH -Value ($v -split ';')
+            foreach ($p in ($v -split ';')) {
+                $clean = $p.Trim()
+                if (-not $clean) { continue }
+                if ($clean -match 'WindowsApps') { continue }
+                $norm = $clean.TrimEnd('\').ToLowerInvariant()
+                if (-not $beforePaths.ContainsKey($norm)) {
+                    $newPaths += $clean
+                    $beforePaths[$norm] = $true
+                }
+            }
         } else {
             $envLines += "$k=$v"
         }
     }
 }
+if ($newPaths.Count -gt 0) {
+    Add-Content -Path $env:GITHUB_PATH -Value $newPaths
+}
 Add-Content -Path $env:GITHUB_ENV -Value $envLines
-Write-Host "[TSB MSVC] Exported $($envLines.Count) MSVC environment variables cleanly."
+Write-Host "[TSB MSVC] Exported $($envLines.Count) MSVC env vars and $($newPaths.Count) new PATH entries cleanly (preserving Python PATH)."
