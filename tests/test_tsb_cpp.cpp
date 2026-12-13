@@ -165,13 +165,13 @@ int main() {
     // 12. v4.48.1 Security & Settings Hardening (Issues #12, #13, #16)
     {
         tsb::RuntimeSettings rs;
-        assert(rs.local_server_enabled == false);
+        assert(rs.local_server_enabled == true);
         auto j = rs.to_json();
-        assert(j.value("local_server_enabled", true) == false);
+        assert(j.value("local_server_enabled", false) == true);
         assert(!j.contains("net_iface_general"));
         assert(std::string(tsb::kVersionString) == "4.48.5-cpp23-tdlib");
     }
-    std::cout << "[PASS] 12. v4.48.1 RuntimeSettings (local_server_enabled=false default, no general_interface, version 4.48.1)\n";
+    std::cout << "[PASS] 12. v4.48.1 RuntimeSettings (local_server_enabled=true default (hardened loopback read-only), no general_interface, version 4.48.1)\n";
 
     // 13. Issue #16: In-process Virtual Origin IPC asset serving (/ui, /static/styles.css, /static/app.js, /api/security/status)
     {

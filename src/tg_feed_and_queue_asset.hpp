@@ -4829,7 +4829,6 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
         </div>
         <div id="tsb-live-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
           <button type="button" class="tsb-btn-primary" id="tsb-live-play-inapp" style="background:#0ea5e9;">▶ Play Playlist In-App</button>
-          <button type="button" class="tsb-btn-sec" id="tsb-live-enable-srv" style="display:none;border-color:#f59e0b;color:#fde68a;">⚡ Enable Local Streaming Server Now</button>
         </div>
         <div id="tsb-live-status" style="font-size:12px;color:#34d399;min-height:16px;margin-top:6px;"></div>
       </div>
@@ -4888,7 +4887,6 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           if (st) st.textContent = 'Error: ' + (d.error || 'Failed to generate playlist URL');
         } else {
           if (inp) inp.value = fullUrl;
-          const enBtn = document.getElementById('tsb-live-enable-srv');
           const inAppBtn = document.getElementById('tsb-live-play-inapp');
           const plItems = ids.map(mid => tgItemCache.get(Number(mid))).filter(it => it && it.stream_url);
           if (inAppBtn) {
@@ -4900,42 +4898,28 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
             };
           }
           if (d.local_server_running) {
-            if (enBtn) enBtn.style.display = 'none';
             st.style.color = '#34d399';
             st.textContent = `✓ ${ids.length} item(s) ready in playlist — Local Streaming Server is ON (open URL in VLC / MPC-HC / MPV or play in-app).`;
           } else {
-            if (enBtn) {
-              enBtn.style.display = 'inline-flex';
-              enBtn.disabled = false;
-              enBtn.textContent = '⚡ Enable Local Streaming Server Now';
-              enBtn.onclick = async () => {
-                enBtn.disabled = true;
-                enBtn.textContent = 'Starting Local Server…';
-                try {
-                  const r2 = await fetch('/api/local-server/toggle', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: true })
-                  });
-                  const d2 = r2.ok ? await r2.json() : {};
-                  if (d2.local_server_running) {
-                    enBtn.style.display = 'none';
-                    st.style.color = '#34d399';
-                    st.textContent = `✓ Local Streaming Server started on port ${d2.local_server_port || 8080}! Playlist URL is now live in VLC / MPC-HC / MPV.`;
-                  } else {
-                    enBtn.disabled = false;
-                    enBtn.textContent = '⚡ Enable Local Streaming Server Now';
-                    st.style.color = '#fca5a5';
-                    st.textContent = 'Could not start Local Streaming Server: ' + (d2.error || 'check Settings');
-                  }
-                } catch (_) {
-                  enBtn.disabled = false;
-                  enBtn.textContent = '⚡ Enable Local Streaming Server Now';
-                }
-              };
+            // Issue #45: Auto-ensure hardened loopback-only read-only media server is running with zero user prompt
+            try {
+              const r2 = await fetch('/api/local-server/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: true })
+              });
+              const d2 = r2.ok ? await r2.json() : {};
+              if (d2.local_server_running) {
+                st.style.color = '#34d399';
+                st.textContent = `✓ ${ids.length} item(s) ready in playlist — Local Streaming Server is ON (port ${d2.local_server_port || 8080}).`;
+              } else {
+                st.style.color = '#34d399';
+                st.textContent = `✓ ${ids.length} item(s) ready — Play In-App or copy URL.`;
+              }
+            } catch (_) {
+              st.style.color = '#34d399';
+              st.textContent = `✓ ${ids.length} item(s) ready — Play In-App or copy URL.`;
             }
-            st.style.color = '#fbbf24';
-            st.textContent = `⚠ Local Streaming Server is OFF (zero-port mode). Click "Enable Local Streaming Server Now" for MPC-HC/VLC, or click "▶ Play Playlist In-App".`;
           }
         }
         document.getElementById('tsb-live-modal-bg').classList.add('open');

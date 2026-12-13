@@ -850,7 +850,7 @@ def main():
         log(f"[ISSUE #12 & #13 UI CHECK] Settings verification: {set_ui}")
         assert not set_ui["hasGeneralSelect"] and not set_ui["hasGeneralChip"], f"Issue #12 failed: {set_ui}"
         assert set_ui["hasUploadSelect"] and set_ui["hasDownloadSelect"], f"Issue #12 missing upload/download selects: {set_ui}"
-        assert set_ui["hasLocalServerToggle"] and not set_ui["localServerDefaultChecked"], f"Issue #13 toggle failed: {set_ui}"
+        assert set_ui["hasLocalServerToggle"] and set_ui["localServerDefaultChecked"], f"Issue #45 toggle default ON failed: {set_ui}"
         cdp.eval_js("window.scrollTo(0, 0);")
         time.sleep(0.3)
         cdp.screenshot(root / "ci_shot_04_settings_engineering.png")
@@ -998,12 +998,12 @@ def main():
             assert len(err_lines) == 0, f"Native GUI=1 startup logged {len(err_lines)} [ERROR] line(s): {err_lines}"
 
             # Assert ZERO listening TCP ports owned by tsb-cpp-.exe in default GUI=1 mode
-            ps_ports = subprocess.check_output(
+            ps_non_loopback = subprocess.check_output(
                 ["pwsh", "-NoProfile", "-Command",
-                 f"@(Get-NetTCPConnection -OwningProcess {gui_proc.pid} -State Listen -ErrorAction SilentlyContinue).Count"],
+                 f"@(Get-NetTCPConnection -OwningProcess {gui_proc.pid} -State Listen -ErrorAction SilentlyContinue | Where-Object {{ $_.LocalAddress -ne '127.0.0.1' -and $_.LocalAddress -ne '::1' }}).Count"],
                 text=True,
             ).strip()
-            assert ps_ports == "0", f"SECURITY FAILURE: Native GUI=1 mode opened {ps_ports} TCP listening port(s)!"
+            assert ps_non_loopback == "0", f"SECURITY FAILURE: Native GUI=1 mode opened {ps_non_loopback} non-loopback TCP listening port(s)!"
 
             # Capture real native Win32 HWND screenshot via PrintWindow(PW_RENDERFULLCONTENT)
             class RECT(ctypes.Structure):
@@ -1205,7 +1205,6 @@ def main():
                     out.hasTotalCountFetcher = typeof window.__tsbFetchChatTotalCount === 'function';
                     // Check Issue #38 modal buttons exist
                     out.hasInAppPlaylistBtn = !!document.getElementById('tsb-live-play-inapp');
-                    out.hasOneClickServerBtn = !!document.getElementById('tsb-live-enable-srv');
                     // Open Upload Queue popup and check overall speed pill in header
                     document.getElementById('tsb-upload-popup-bg')?.classList.add('open');
                     await new Promise(r => setTimeout(r, 200));
@@ -1215,7 +1214,7 @@ def main():
             log(f"[ISSUES #32/#34/#35/#38 CHECK] {json.dumps(cdp_q)}")
             assert cdp_q.get("hasOverallSpeedPill"), f"Missing #tsb-uq-hdr-speed: {cdp_q}"
             assert cdp_q.get("hasNewerLoader") and cdp_q.get("hasTotalCountFetcher"), f"Missing Issue #35 helpers: {cdp_q}"
-            assert cdp_q.get("hasInAppPlaylistBtn") and cdp_q.get("hasOneClickServerBtn"), f"Missing Issue #38 modal controls: {cdp_q}"
+            assert cdp_q.get("hasInAppPlaylistBtn"), f"Missing Issue #38 modal controls: {cdp_q}"
             cdp.screenshot(root / "after_fix_02_upload_queue_hdr_speed.png")
 
             # Issue #36: Navigate to Items List, select 2 rows, click outside (header) -> selection MUST PERSIST!
