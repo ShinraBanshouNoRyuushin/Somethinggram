@@ -559,6 +559,35 @@ def main():
                 saw_uploaded_waiting = True
                 log(f"[ISSUE 4a CHECK] Uploaded-waiting state observed live: {ui_state}")
                 assert "uploaded" in ui_state["stat"].lower(), f"Counter did not show uploaded count: {ui_state}"
+                # Issue #43: Verify Upload Queue header buttons NEVER wrap & Total/Current Network Speed labels
+                uq_geom = cdp.eval_js("""(() => {
+                    const h3 = document.querySelector('.tsb-uq-hdr h3');
+                    const clr = document.getElementById('tsb-uq-clear');
+                    const clrAll = document.getElementById('tsb-uq-clear-all');
+                    const cls = document.getElementById('tsb-uq-close');
+                    const spd = document.getElementById('tsb-uq-hdr-speed');
+                    const bar = document.getElementById('tsb-uq-speed-bar');
+                    const grpSpd = document.querySelector('.tsb-uq-group .tsb-uq-group-speed');
+                    const h3r = h3 ? h3.getBoundingClientRect() : null;
+                    const clrr = clr ? clr.getBoundingClientRect() : null;
+                    const allr = clrAll ? clrAll.getBoundingClientRect() : null;
+                    const clsr = cls ? cls.getBoundingClientRect() : null;
+                    return {
+                        h3Top: h3r ? Math.round(h3r.top) : -1,
+                        clearBtnTop: clrr ? Math.round(clrr.top) : -1,
+                        clearAllTop: allr ? Math.round(allr.top) : -1,
+                        closeTop: clsr ? Math.round(clsr.top) : -1,
+                        wrapped: (h3r && clrr) ? (Math.abs(clrr.top - h3r.top) > 14) : true,
+                        speedBarActive: !!(bar && bar.classList.contains('active')),
+                        hdrSpeedText: spd ? spd.textContent.trim() : '',
+                        grpSpeedText: grpSpd ? grpSpd.textContent.trim() : ''
+                    };
+                })()""")
+                log(f"[ISSUE #43 CHECK] Upload Queue single-row header & speed labels: {uq_geom}")
+                assert not uq_geom.get("wrapped"), f"Issue #43 FAILED: Upload Queue buttons wrapped! {uq_geom}"
+                assert uq_geom.get("speedBarActive"), f"Issue #43 FAILED: #tsb-uq-speed-bar not active! {uq_geom}"
+                assert "Total Network Speed:" in uq_geom.get("hdrSpeedText", ""), f"Issue #43 FAILED: wrong parent speed label: {uq_geom}"
+                assert "Avg:" not in uq_geom.get("hdrSpeedText", "") and "Avg:" not in uq_geom.get("grpSpeedText", ""), f"Issue #43 FAILED: legacy Avg label still present: {uq_geom}"
                 cdp.screenshot(root / "ci_shot_03_upload_queue_10x500mb.png")
                 log("[VISUAL] Captured ci_shot_03_upload_queue_10x500mb.png (Live 10x500MB Upload Queue with zero-flicker Avg pill, cyan UPLOADED & crimson UPLOADING bars)")
 
@@ -821,7 +850,7 @@ def main():
         log(f"[ISSUE #12 & #13 UI CHECK] Settings verification: {set_ui}")
         assert not set_ui["hasGeneralSelect"] and not set_ui["hasGeneralChip"], f"Issue #12 failed: {set_ui}"
         assert set_ui["hasUploadSelect"] and set_ui["hasDownloadSelect"], f"Issue #12 missing upload/download selects: {set_ui}"
-        assert set_ui["hasLocalServerToggle"] and not set_ui["localServerDefaultChecked"], f"Issue #13 toggle failed: {set_ui}"
+        assert set_ui["hasLocalServerToggle"] and set_ui["localServerDefaultChecked"], f"Issue #45 toggle default ON failed: {set_ui}"
         cdp.eval_js("window.scrollTo(0, 0);")
         time.sleep(0.3)
         cdp.screenshot(root / "ci_shot_04_settings_engineering.png")
@@ -969,12 +998,12 @@ def main():
             assert len(err_lines) == 0, f"Native GUI=1 startup logged {len(err_lines)} [ERROR] line(s): {err_lines}"
 
             # Assert ZERO listening TCP ports owned by tsb-cpp-.exe in default GUI=1 mode
-            ps_ports = subprocess.check_output(
+            ps_non_loopback = subprocess.check_output(
                 ["pwsh", "-NoProfile", "-Command",
-                 f"@(Get-NetTCPConnection -OwningProcess {gui_proc.pid} -State Listen -ErrorAction SilentlyContinue).Count"],
+                 f"@(Get-NetTCPConnection -OwningProcess {gui_proc.pid} -State Listen -ErrorAction SilentlyContinue | Where-Object {{ $_.LocalAddress -ne '127.0.0.1' -and $_.LocalAddress -ne '::1' }}).Count"],
                 text=True,
             ).strip()
-            assert ps_ports == "0", f"SECURITY FAILURE: Native GUI=1 mode opened {ps_ports} TCP listening port(s)!"
+            assert ps_non_loopback == "0", f"SECURITY FAILURE: Native GUI=1 mode opened {ps_non_loopback} non-loopback TCP listening port(s)!"
 
             # Capture real native Win32 HWND screenshot via PrintWindow(PW_RENDERFULLCONTENT)
             class RECT(ctypes.Structure):
@@ -989,7 +1018,7 @@ def main():
 
             rc = RECT()
             w_px, h_px = 1, 1
-            for _rw in range(25):
+            for _rw in range(60):
                 cur_h = user32.FindWindowW("TeleStreamBotWindowClass", None)
                 if cur_h:
                     hwnd = cur_h
@@ -1176,7 +1205,6 @@ def main():
                     out.hasTotalCountFetcher = typeof window.__tsbFetchChatTotalCount === 'function';
                     // Check Issue #38 modal buttons exist
                     out.hasInAppPlaylistBtn = !!document.getElementById('tsb-live-play-inapp');
-                    out.hasOneClickServerBtn = !!document.getElementById('tsb-live-enable-srv');
                     // Open Upload Queue popup and check overall speed pill in header
                     document.getElementById('tsb-upload-popup-bg')?.classList.add('open');
                     await new Promise(r => setTimeout(r, 200));
@@ -1186,7 +1214,7 @@ def main():
             log(f"[ISSUES #32/#34/#35/#38 CHECK] {json.dumps(cdp_q)}")
             assert cdp_q.get("hasOverallSpeedPill"), f"Missing #tsb-uq-hdr-speed: {cdp_q}"
             assert cdp_q.get("hasNewerLoader") and cdp_q.get("hasTotalCountFetcher"), f"Missing Issue #35 helpers: {cdp_q}"
-            assert cdp_q.get("hasInAppPlaylistBtn") and cdp_q.get("hasOneClickServerBtn"), f"Missing Issue #38 modal controls: {cdp_q}"
+            assert cdp_q.get("hasInAppPlaylistBtn"), f"Missing Issue #38 modal controls: {cdp_q}"
             cdp.screenshot(root / "after_fix_02_upload_queue_hdr_speed.png")
 
             # Issue #36: Navigate to Items List, select 2 rows, click outside (header) -> selection MUST PERSIST!

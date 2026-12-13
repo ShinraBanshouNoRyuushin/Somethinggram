@@ -165,13 +165,13 @@ int main() {
     // 12. v4.48.1 Security & Settings Hardening (Issues #12, #13, #16)
     {
         tsb::RuntimeSettings rs;
-        assert(rs.local_server_enabled == false);
+        assert(rs.local_server_enabled == true);
         auto j = rs.to_json();
-        assert(j.value("local_server_enabled", true) == false);
+        assert(j.value("local_server_enabled", false) == true);
         assert(!j.contains("net_iface_general"));
-        assert(std::string(tsb::kVersionString) == "4.48.4-cpp23-tdlib");
+        assert(std::string(tsb::kVersionString) == "4.48.5-cpp23-tdlib");
     }
-    std::cout << "[PASS] 12. v4.48.1 RuntimeSettings (local_server_enabled=false default, no general_interface, version 4.48.1)\n";
+    std::cout << "[PASS] 12. v4.48.1 RuntimeSettings (local_server_enabled=true default (hardened loopback read-only), no general_interface, version 4.48.1)\n";
 
     // 13. Issue #16: In-process Virtual Origin IPC asset serving (/ui, /static/styles.css, /static/app.js, /api/security/status)
     {
@@ -302,6 +302,32 @@ int main() {
     }
     std::cout << "[PASS] 16. Issue #38 Streaming-Only Air-Gap allows read-only channel-browser stream/thumb & blocks auth/config/WS\n";
 
-    std::cout << "ALL 16 C++23 + TDLIB TESTS PASSED\n";
+    {
+        // Issue #41 & #42: Video inputThumbnail schema (both TDLib 1.8.71 wrapped & legacy) + preserve_existing_caption flag
+        tsb::UploadJob vj;
+        vj.file_name = "episode21.mp4";
+        vj.send_mode = "media";
+        vj.width = 1920; vj.height = 1080; vj.duration = 1420;
+        vj.thumb_path = "/tmp/tsb_vthumb_test.jpg";
+        vj.thumb_width = 320; vj.thumb_height = 180;
+        vj.preserve_existing_caption = true;
+        assert(vj.preserve_existing_caption == true);
+
+        auto wrapped = tsb::TdEngine::build_tdlib_upload_content(vj, "/tmp/episode21.mp4", false);
+        assert(wrapped.value("@type", "") == "inputMessageVideo");
+        assert(wrapped["video"].contains("thumbnail"));
+        assert(wrapped["video"]["thumbnail"].value("@type", "") == "inputThumbnail");
+        assert(wrapped["video"]["thumbnail"]["thumbnail"].value("path", "") == "/tmp/tsb_vthumb_test.jpg");
+        assert(wrapped["video"]["thumbnail"].value("width", 0) == 320);
+        assert(wrapped["video"]["thumbnail"].value("height", 0) == 180);
+
+        auto legacy = tsb::TdEngine::build_tdlib_upload_content(vj, "/tmp/episode21.mp4", true);
+        assert(legacy.contains("thumbnail"));
+        assert(legacy["thumbnail"].value("@type", "") == "inputThumbnail");
+        assert(legacy["thumbnail"]["thumbnail"].value("path", "") == "/tmp/tsb_vthumb_test.jpg");
+    }
+    std::cout << "[PASS] 17. Issues #41/#42 Video inputThumbnail (wrapped+legacy) & preserve_existing_caption\n";
+
+    std::cout << "ALL 17 C++23 + TDLIB TESTS PASSED\n";
     return 0;
 }

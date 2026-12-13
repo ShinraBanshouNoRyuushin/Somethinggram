@@ -16,7 +16,7 @@ namespace tsb {
 
 using json = nlohmann::json;
 
-inline constexpr const char* kVersionString = "4.48.4-cpp23-tdlib";
+inline constexpr const char* kVersionString = "4.48.5-cpp23-tdlib";
 inline constexpr const char* kRuntimeSettingsFile = "telestreambot.settings.json";
 
 inline std::string trim_copy(std::string s) {
@@ -164,7 +164,7 @@ struct RuntimeSettings {
     std::vector<std::string> net_iface_priority;
     std::string net_iface_upload = "auto";
     std::string net_iface_download = "auto";
-    bool local_server_enabled = false;       // v4.48.0 Security: Optional on-demand loopback media server (OFF by default; zero auth/token exposure)
+    bool local_server_enabled = true;        // v4.48.5 Issue #45: Hardened loopback-only read-only Streaming Media Server ON by default (127.0.0.1 only; zero auth/token/config/WS exposure)
     bool mtu_auto_fix_enabled = false;       // Smart MTU guard for download adapter (only applies if MTU != target)
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled

@@ -791,6 +791,7 @@ private:
 
     void handle_stream(socket_t fd, const HttpRequest& req, const std::vector<std::string>& parts) {
         if (req.method == "OPTIONS") {
+            tl_http_status() = 204;
             const std::string opt_hdr =
                 "HTTP/1.1 204 No Content\r\n"
                 "Allow: GET, HEAD, OPTIONS\r\n"
@@ -801,6 +802,7 @@ private:
             return;
         }
         if (req.method != "GET" && req.method != "HEAD") {
+            tl_http_status() = 405;
             const std::string mna_hdr =
                 "HTTP/1.1 405 Method Not Allowed\r\n"
                 "Allow: GET, HEAD, OPTIONS\r\n"
@@ -1010,6 +1012,7 @@ private:
 
     void handle_channel_browser_stream(socket_t fd, const HttpRequest& req, const std::vector<std::string>& parts, bool force_download) {
         if (req.method == "OPTIONS") {
+            tl_http_status() = 204;
             const std::string opt_hdr =
                 "HTTP/1.1 204 No Content\r\n"
                 "Allow: GET, HEAD, OPTIONS\r\n"
@@ -1020,6 +1023,7 @@ private:
             return;
         }
         if (req.method != "GET" && req.method != "HEAD") {
+            tl_http_status() = 405;
             const std::string mna_hdr =
                 "HTTP/1.1 405 Method Not Allowed\r\n"
                 "Allow: GET, HEAD, OPTIONS\r\n"
@@ -1983,6 +1987,7 @@ private:
                 std::string file_name = body.value("file_name", "");
                 std::string caption = body.value("caption", "");
                 std::string send_mode = body.value("send_mode", "document");
+                bool preserve_existing_caption = body.value("preserve_existing_caption", caption.empty());
                 json ents = body.contains("entities") && body["entities"].is_array() ? body["entities"] : json::array();
                 std::string err;
                 if (ech_id == 0 || em_id == 0 || file_path.empty()) {
@@ -2002,7 +2007,8 @@ private:
                         } else if (!td_.enqueue_upload(ech_id, fname, fs_path_to_utf8(fp), caption, send_mode, fsz,
                                                        out_job, err, 0, 0, 0, 0, /*is_staged_temp=*/false, ents,
                                                        "", 0, 1, false, "Replacing Message #" + std::to_string(em_id),
-                                                       /*edit_message_id=*/em_id)) {
+                                                       /*edit_message_id=*/em_id,
+                                                       /*preserve_existing_caption=*/preserve_existing_caption)) {
                             hub_.log("ERROR", "edit-media enqueue failed for msg #" + std::to_string(em_id) + ": " + err);
                             send_json(fd, 400, {{"ok", false}, {"error", err}});
                         } else {
@@ -2652,7 +2658,8 @@ private:
 
         if (req.path == "/api/diag" || req.path == "/api/ui-event") {
             // Issue #30: Ignore hardware media volume key spam (AudioVolumeUp/Down/Mute)
-            if (req.body.find("AudioVolume") == std::string::npos) {
+            if (req.body.find("AudioVolume") == std::string::npos &&
+                req.body.find("\"repeat\":true") == std::string::npos) {
                 hub_.io_trace("IN", "ui_event", req.path, static_cast<int64_t>(req.body.size()), {{"raw", req.body.substr(0, 512)}});
             }
             send_json(fd, 200, {{"ok", true}});

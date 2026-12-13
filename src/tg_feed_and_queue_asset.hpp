@@ -452,9 +452,11 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       border: 1px solid rgba(233, 69, 96, 0.45); border-radius: 14px;
       box-shadow: 0 24px 64px rgba(0,0,0,0.65); display: flex; flex-direction: column; overflow: hidden;
     }
-    .tsb-uq-hdr { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 18px; background: #0d152a; border-bottom: 1px solid rgba(255,255,255,0.08); flex-wrap: wrap; }
-    .tsb-uq-hdr h3 { margin: 0; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-    .tsb-uq-hdr-actions { display: flex; align-items: center; gap: 8px; }
+    .tsb-uq-hdr { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; background: #0d152a; border-bottom: 1px solid rgba(255,255,255,0.08); flex-wrap: nowrap; }
+    .tsb-uq-hdr h3 { margin: 0; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 7px; flex-wrap: nowrap; min-width: 0; white-space: nowrap; }
+    .tsb-uq-hdr-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; white-space: nowrap; }
+    .tsb-uq-speed-bar { display: none; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 18px; background: rgba(13, 21, 42, 0.85); border-bottom: 1px solid rgba(100, 181, 246, 0.16); }
+    .tsb-uq-speed-bar.active { display: flex; }
     .tsb-uq-clear { background: #1c2c52; color: #cbd5e1; border: 1px solid #2e4273; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
     .tsb-uq-clear:hover { background: #263b6d; color: #fff; }
     .tsb-uq-clear-all { background: rgba(225, 29, 72, 0.18); color: #fda4af; border: 1px solid rgba(225, 29, 72, 0.55); border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 700; cursor: pointer; transition: background 0.14s, color 0.14s; }
@@ -3007,7 +3009,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           if (hasRichBlocks) row.style.maxWidth = '720px';
           const capHtml = hasRichBlocks
             ? renderTelegramPageBlocks(it.rich_message.blocks)
-            : (captionText ? formatTelegramText(captionText, it.entities) : ((!isDocOrAudio && it.file_name) ? escHtml(it.file_name) : ''));
+            : (captionText ? formatTelegramText(captionText, it.entities) : '');
           const editLabel = it.edit_date
             ? `edited on ${new Date(it.edit_date * 1000).toLocaleDateString()} at ${fmtTime(it.edit_date)}`
             : fmtTime((it.date_unix || it.date || 0));
@@ -3316,13 +3318,15 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           <span class="tsb-up-count idle" id="tsb-uq-hdr-badge">0 left</span>
           <span class="tsb-up-stat-ok" id="tsb-uq-hdr-ok">✓ 0 done</span>
           <span class="tsb-up-stat-fail" id="tsb-uq-hdr-fail">✕ 0 failed</span>
-          <span class="tsb-uq-group-speed" id="tsb-uq-hdr-speed" style="display:none;margin-left:6px;font-variant-numeric:tabular-nums;"></span>
         </h3>
         <div class="tsb-uq-hdr-actions">
           <button type="button" class="tsb-uq-clear" id="tsb-uq-clear" title="Remove completed/cancelled items">Clear Done</button>
           <button type="button" class="tsb-uq-clear-all" id="tsb-uq-clear-all" title="Force-cancel all uploads right away and clear entire queue">Clear Queue</button>
           <button type="button" class="tsb-uq-close" id="tsb-uq-close" title="Close (Esc)">${SVG_X}</button>
         </div>
+      </div>
+      <div class="tsb-uq-speed-bar" id="tsb-uq-speed-bar">
+        <span class="tsb-uq-group-speed" id="tsb-uq-hdr-speed" style="display:none;font-variant-numeric:tabular-nums;"></span>
       </div>
       <div class="tsb-uq-list" id="tsb-uq-list">
         <div class="tsb-uq-empty">No uploads in queue. Drag &amp; drop files into the Items List to start uploading.</div>
@@ -3514,41 +3518,35 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     if (hdrFail) hdrFail.textContent = `✕ ${fail} failed`;
 
     const hdrSpeed = document.getElementById('tsb-uq-hdr-speed');
+    const hdrSpeedBar = document.getElementById('tsb-uq-speed-bar');
     if (hdrSpeed) {
       const allJobs = Array.isArray(lastQueueSnap.jobs) ? lastQueueSnap.jobs : [];
       const activeJobs = allJobs.filter(j => j.status === 'uploading' || j.status === 'staging' || j.status === 'queued' || j.status === 'retrying');
       if (activeJobs.length > 0) {
         const speedSum = activeJobs.reduce((acc, j) => acc + Math.max(0, Number(j.speed_bps || 0)), 0);
         const wireBps = Math.max(0, Number(lastQueueSnap.wire_tx_bps || 0));
-        const rawBps = speedSum > 0 ? speedSum : wireBps;
-        const nowMs = Date.now();
-        if (!window.__tsbOverallSpeedEma) window.__tsbOverallSpeedEma = { ema: 0, lastText: '', lastTs: 0 };
-        const st = window.__tsbOverallSpeedEma;
-        if (rawBps > 0) st.ema = st.ema > 0 ? (0.35 * rawBps + 0.65 * st.ema) : rawBps;
+        const curBps = speedSum > 0 ? speedSum : wireBps;
         const remBytes = activeJobs.reduce((acc, j) => acc + Math.max(0, Number(j.total_bytes || 0) - Number(j.uploaded_bytes || 0)), 0);
-        if (!st.lastText || (nowMs - st.lastTs) >= 950) {
-          const fmtSp = (b) => b >= 1048576 ? (b / 1048576).toFixed(2) + ' MB/s' : (b >= 1024 ? (b / 1024).toFixed(1) + ' KB/s' : Math.round(b) + ' B/s');
-          const fmtE = (s) => {
-            if (!isFinite(s) || s <= 0) return '';
-            const sec = Math.ceil(s);
-            if (sec < 60) return `${sec}s`;
-            const m = Math.floor(sec / 60), r = sec % 60;
-            return m < 60 ? `${m}m ${r}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
-          };
-          if (st.ema > 0) {
-            const etaTxt = remBytes > 0 ? fmtE(remBytes / st.ema) : '';
-            st.lastText = etaTxt ? `Total Avg: ${fmtSp(st.ema)} • ETA ${etaTxt}` : `Total Avg: ${fmtSp(st.ema)}`;
-          } else {
-            st.lastText = 'Total Avg: starting…';
-          }
-          st.lastTs = nowMs;
+        const fmtSp = (b) => b >= 1048576 ? (b / 1048576).toFixed(2) + ' MB/s' : (b >= 1024 ? (b / 1024).toFixed(1) + ' KB/s' : Math.round(b) + ' B/s');
+        const fmtE = (s) => {
+          if (!isFinite(s) || s <= 0) return '';
+          const sec = Math.ceil(s);
+          if (sec < 60) return `${sec}s`;
+          const m = Math.floor(sec / 60), r = sec % 60;
+          return m < 60 ? `${m}m ${r}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+        };
+        if (curBps > 0) {
+          const etaTxt = remBytes > 0 ? fmtE(remBytes / curBps) : '';
+          hdrSpeed.textContent = etaTxt ? `Total Network Speed: ${fmtSp(curBps)} • ETA ${etaTxt}` : `Total Network Speed: ${fmtSp(curBps)}`;
+        } else {
+          hdrSpeed.textContent = 'Total Network Speed: starting…';
         }
-        hdrSpeed.textContent = st.lastText;
         hdrSpeed.style.display = 'inline-block';
+        if (hdrSpeedBar) hdrSpeedBar.classList.add('active');
       } else {
-        if (window.__tsbOverallSpeedEma) window.__tsbOverallSpeedEma = { ema: 0, lastText: '', lastTs: 0 };
         hdrSpeed.textContent = '';
         hdrSpeed.style.display = 'none';
+        if (hdrSpeedBar) hdrSpeedBar.classList.remove('active');
       }
     }
 
@@ -3651,7 +3649,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       } else if (ds.cls === 'uploading') {
         const sp = fmtSpeed(j.speed_bps);
         if (sp) {
-          parts.push(sp);
+          parts.push(`Current Speed: ${sp}`);
           const eta = fmtEta(j.eta_sec);
           if (eta) parts.push(eta);
         } else {
@@ -3707,35 +3705,23 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       const emaKey = grpKey || '_default';
       if (activeCount > 0) {
         if (activeSpeedSum > 0) {
-          let st = window.__tsbGroupSpeedEma[emaKey];
-          if (!st) {
-            st = { emaBps: activeSpeedSum, lastText: '', lastUpdateMs: 0 };
-            window.__tsbGroupSpeedEma[emaKey] = st;
-          } else {
-            st.emaBps = 0.78 * st.emaBps + 0.22 * activeSpeedSum;
-          }
-          if (!st.lastText || (nowMs - st.lastUpdateMs) >= 950) {
-            const smoothBps = st.emaBps;
-            st.lastText = (remainingBytes > 0)
-              ? `Avg: ${fmtSpeed(smoothBps)} • ${fmtEta(remainingBytes / smoothBps)}`
-              : `Avg: ${fmtSpeed(smoothBps)} • Finalizing…`;
-            st.lastUpdateMs = nowMs;
-          }
-          metricsText = st.lastText;
+          metricsText = (remainingBytes > 0)
+            ? `Current Speed: ${fmtSpeed(activeSpeedSum)} • ${fmtEta(remainingBytes / activeSpeedSum)}`
+            : `Current Speed: ${fmtSpeed(activeSpeedSum)} • Finalizing…`;
         } else if (wireBps > 4096) {
           if (wireSent > 0 && totalGroupBytes > wireSent) {
-            metricsText = `Uploading: ${fmtSpeed(wireBps)} • ${fmtBytes(wireSent)} / ${fmtBytes(totalGroupBytes)} • ${fmtEta((totalGroupBytes - wireSent) / wireBps)}`;
+            metricsText = `Current Speed: ${fmtSpeed(wireBps)} • ${fmtBytes(wireSent)} / ${fmtBytes(totalGroupBytes)} • ${fmtEta((totalGroupBytes - wireSent) / wireBps)}`;
           } else if (wireSent > 0) {
-            metricsText = `Uploading: ${fmtSpeed(wireBps)} • ${fmtBytes(wireSent)} sent`;
+            metricsText = `Current Speed: ${fmtSpeed(wireBps)} • ${fmtBytes(wireSent)} sent`;
           } else {
-            metricsText = `Uploading: ${fmtSpeed(wireBps)}`;
+            metricsText = `Current Speed: ${fmtSpeed(wireBps)}`;
           }
         } else if (remainingBytes === 0) {
           metricsText = wireSent > 0
             ? `Finalizing on Telegram… (${fmtBytes(wireSent)} sent)`
             : 'Finalizing on Telegram…';
         } else {
-          metricsText = 'Avg: starting…';
+          metricsText = 'Current Speed: starting…';
         }
       }
       let statText = (uploadedWaiting > 0)
@@ -4843,7 +4829,6 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
         </div>
         <div id="tsb-live-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
           <button type="button" class="tsb-btn-primary" id="tsb-live-play-inapp" style="background:#0ea5e9;">▶ Play Playlist In-App</button>
-          <button type="button" class="tsb-btn-sec" id="tsb-live-enable-srv" style="display:none;border-color:#f59e0b;color:#fde68a;">⚡ Enable Local Streaming Server Now</button>
         </div>
         <div id="tsb-live-status" style="font-size:12px;color:#34d399;min-height:16px;margin-top:6px;"></div>
       </div>
@@ -4902,7 +4887,6 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           if (st) st.textContent = 'Error: ' + (d.error || 'Failed to generate playlist URL');
         } else {
           if (inp) inp.value = fullUrl;
-          const enBtn = document.getElementById('tsb-live-enable-srv');
           const inAppBtn = document.getElementById('tsb-live-play-inapp');
           const plItems = ids.map(mid => tgItemCache.get(Number(mid))).filter(it => it && it.stream_url);
           if (inAppBtn) {
@@ -4914,42 +4898,28 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
             };
           }
           if (d.local_server_running) {
-            if (enBtn) enBtn.style.display = 'none';
             st.style.color = '#34d399';
             st.textContent = `✓ ${ids.length} item(s) ready in playlist — Local Streaming Server is ON (open URL in VLC / MPC-HC / MPV or play in-app).`;
           } else {
-            if (enBtn) {
-              enBtn.style.display = 'inline-flex';
-              enBtn.disabled = false;
-              enBtn.textContent = '⚡ Enable Local Streaming Server Now';
-              enBtn.onclick = async () => {
-                enBtn.disabled = true;
-                enBtn.textContent = 'Starting Local Server…';
-                try {
-                  const r2 = await fetch('/api/local-server/toggle', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: true })
-                  });
-                  const d2 = r2.ok ? await r2.json() : {};
-                  if (d2.local_server_running) {
-                    enBtn.style.display = 'none';
-                    st.style.color = '#34d399';
-                    st.textContent = `✓ Local Streaming Server started on port ${d2.local_server_port || 8080}! Playlist URL is now live in VLC / MPC-HC / MPV.`;
-                  } else {
-                    enBtn.disabled = false;
-                    enBtn.textContent = '⚡ Enable Local Streaming Server Now';
-                    st.style.color = '#fca5a5';
-                    st.textContent = 'Could not start Local Streaming Server: ' + (d2.error || 'check Settings');
-                  }
-                } catch (_) {
-                  enBtn.disabled = false;
-                  enBtn.textContent = '⚡ Enable Local Streaming Server Now';
-                }
-              };
+            // Issue #45: Auto-ensure hardened loopback-only read-only media server is running with zero user prompt
+            try {
+              const r2 = await fetch('/api/local-server/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: true })
+              });
+              const d2 = r2.ok ? await r2.json() : {};
+              if (d2.local_server_running) {
+                st.style.color = '#34d399';
+                st.textContent = `✓ ${ids.length} item(s) ready in playlist — Local Streaming Server is ON (port ${d2.local_server_port || 8080}).`;
+              } else {
+                st.style.color = '#34d399';
+                st.textContent = `✓ ${ids.length} item(s) ready — Play In-App or copy URL.`;
+              }
+            } catch (_) {
+              st.style.color = '#34d399';
+              st.textContent = `✓ ${ids.length} item(s) ready — Play In-App or copy URL.`;
             }
-            st.style.color = '#fbbf24';
-            st.textContent = `⚠ Local Streaming Server is OFF (zero-port mode). Click "Enable Local Streaming Server Now" for MPC-HC/VLC, or click "▶ Play Playlist In-App".`;
           }
         }
         document.getElementById('tsb-live-modal-bg').classList.add('open');
@@ -6133,9 +6103,15 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     openTelegramContextMenu(e, it);
   }, true);
 
-  // Issue #27: Telegram Desktop-grade surgical single-message live update (updates feed + search list in-place!)
+  // Issue #27 & #44: Telegram Desktop-grade surgical single-message live update with 350ms per-message dedup guard
+  const __tsbSingleSyncDedup = new Map();
   async function syncSingleMessageInPlace(chatId, messageId) {
     if (!chatId || !messageId) return;
+    const dedupKey = `${chatId}:${messageId}`;
+    const nowTs = Date.now();
+    const prevTs = __tsbSingleSyncDedup.get(dedupKey) || 0;
+    if (nowTs - prevTs < 350) return;
+    __tsbSingleSyncDedup.set(dedupKey, nowTs);
     try {
       const r = await _origFetch(`/api/channel-browser/item?chat_id=${encodeURIComponent(chatId)}&message_id=${encodeURIComponent(messageId)}`);
       if (!r.ok) {
@@ -8738,8 +8714,16 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       const it = __tsbMainComposeMode.item;
       const emid = Number(it.message_id || 0);
       const lbl = `Replace attachment on Message #${emid}: ${(it.file_name || it.text || it.caption || 'Message').slice(0, 64)}`;
-      const curCap = String(it.text || it.caption || '').trim();
-      __tsbSfbReplyCtx = { chatId: cid, replyToId: 0, replyLabel: '', editMessageId: emid, editLabel: lbl, editCaption: curCap };
+      const origCap = String(it.text || it.caption || '');
+      const composeInp = document.getElementById('channel-compose-input');
+      const composeVal = composeInp ? String(composeInp.value || '') : '';
+      const userEditedInMain = (composeVal && composeVal !== origCap);
+      const curCap = userEditedInMain ? composeVal : origCap;
+      const origEnts = Array.isArray(it.entities) ? it.entities : [];
+      __tsbSfbReplyCtx = {
+        chatId: cid, replyToId: 0, replyLabel: '', editMessageId: emid, editLabel: lbl,
+        editCaption: curCap, editEntities: origEnts, editCaptionModified: userEditedInMain
+      };
     } else if (__tsbMainComposeMode && __tsbMainComposeMode.mode === 'reply' && __tsbMainComposeMode.item) {
       const it = __tsbMainComposeMode.item;
       const rmid = Number(it.message_id || 0);
@@ -8928,8 +8912,18 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       title.textContent = `Replace Attachment (#${__tsbSfbReplyCtx.editMessageId})`;
       if (sendBtn) sendBtn.textContent = 'Replace Media';
       const capEl = bg.querySelector('#tsb-sfb-caption');
-      if (capEl && !capEl.value && __tsbSfbReplyCtx.editCaption) {
-        capEl.value = __tsbSfbReplyCtx.editCaption;
+      if (capEl) {
+        if (!capEl.dataset.tsbEditTracked) {
+          capEl.dataset.tsbEditTracked = '1';
+          capEl.addEventListener('input', () => {
+            if (__tsbSfbReplyCtx && __tsbSfbReplyCtx.editMessageId > 0) {
+              __tsbSfbReplyCtx.editCaptionModified = true;
+            }
+          });
+        }
+        if (!__tsbSfbReplyCtx.editCaptionModified && __tsbSfbReplyCtx.editCaption) {
+          capEl.value = __tsbSfbReplyCtx.editCaption;
+        }
       }
     } else {
       title.textContent = n === 1 ? '1 file selected' : `${n} files selected`;
@@ -9085,6 +9079,8 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     const chatId = Number(__tsbSfbReplyCtx.chatId || getActiveChatId() || 0);
     const replyTo = Number(__tsbSfbReplyCtx.replyToId || 0);
     const editMsgId = Number(__tsbSfbReplyCtx.editMessageId || 0);
+    const editCapModified = !!__tsbSfbReplyCtx.editCaptionModified;
+    const editOrigEntities = Array.isArray(__tsbSfbReplyCtx.editEntities) ? __tsbSfbReplyCtx.editEntities : [];
     let replyToCaption = '';
     if (replyTo > 0) {
       const rMsg = (tgMasterItems || []).find(m => Number(m.message_id) === replyTo);
@@ -9119,6 +9115,8 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
             message_id: editMsgId,
             file_path: first.nativePath,
             caption: caption,
+            entities: editCapModified ? [] : editOrigEntities,
+            preserve_existing_caption: !editCapModified,
             send_mode: first.mode || 'document'
           })
         });
