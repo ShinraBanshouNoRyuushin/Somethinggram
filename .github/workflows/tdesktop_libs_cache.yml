@@ -301,7 +301,7 @@ jobs:
 
           $archiveBase = Join-Path $outDir "$key-final.7z"
           Push-Location $env:TBUILD
-          7z a -t7z -mx=3 -mmt=on -v1800m $archiveBase "ThirdParty" "Libraries\win64"
+          7z a -t7z -m0=lzma2 -mx=7 -md=64m -ms=on -mmt=on -v1800m $archiveBase "ThirdParty" "Libraries\win64"
           Pop-Location
           $files = Get-ChildItem $outDir -File
           ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-final.sha256")
