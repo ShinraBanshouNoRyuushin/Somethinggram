@@ -200,94 +200,55 @@ inline bool extract_video_thumbnail_mf_win32(const std::string& abs_path,
         default_stride = static_cast<LONG>(stride_u32);
     }
 
-    // Seek to ~10% of video duration (clamped to [1s, 30s]) for a representative non-black frame
-    if (dur_100ns > 20000000LL) {
-        int64_t target_100ns = dur_100ns / 10;
-        const int64_t min_100ns = 10000000LL;
-        const int64_t max_100ns = 300000000LL;
-        target_100ns = std::clamp(target_100ns, min_100ns, max_100ns);
-        PROPVARIANT pos{};
-        PropVariantInit(&pos);
-        pos.vt = VT_I8;
-        pos.hVal.QuadPart = target_100ns;
-        reader->SetCurrentPosition(GUID_NULL, pos);
-        PropVariantClear(&pos);
-    }
+    // v4.48.6 Issue #47: Match official Telegram Desktop (telegramdesktop/tdesktop
+    // Telegram/SourceFiles/media/clip/media_clip_reader.cpp:1016-1041) 1:1:
+    // "Use first video frame as a thumbnail. All other apps and server do that way."
+    // Decode the exact first video frame at position = 0 (NO forward seek, NO black-frame skip).
+    PROPVARIANT zero_pos{};
+    PropVariantInit(&zero_pos);
+    zero_pos.vt = VT_I8;
+    zero_pos.hVal.QuadPart = 0;
+    reader->SetCurrentPosition(GUID_NULL, zero_pos);
+    PropVariantClear(&zero_pos);
 
     std::vector<uint8_t> best_bgra;
-    double best_luma = -1.0;
-
-    auto capture_frame = [&](int max_reads) {
-        for (int attempt = 0; attempt < max_reads; ++attempt) {
-            DWORD stream_idx = 0, flags = 0;
-            LONGLONG ts = 0;
-            IMFSample* sample = nullptr;
-            hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-                                    0, &stream_idx, &flags, &ts, &sample);
-            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-                if (sample) sample->Release();
-                break;
-            }
-            if (!sample) continue;
-
-            IMFMediaBuffer* buf = nullptr;
-            hr = sample->ConvertToContiguousBuffer(&buf);
-            if (SUCCEEDED(hr) && buf) {
-                BYTE* raw = nullptr;
-                DWORD max_len = 0, cur_len = 0;
-                if (SUCCEEDED(buf->Lock(&raw, &max_len, &cur_len)) && raw && cur_len >= fw * fh * 4) {
-                    const int abs_stride = std::abs(static_cast<int>(default_stride));
-                    const bool bottom_up = (default_stride < 0);
-                    const uint32_t row_bytes = fw * 4;
-                    if (static_cast<uint32_t>(abs_stride) >= row_bytes &&
-                        static_cast<size_t>(abs_stride) * fh <= static_cast<size_t>(cur_len)) {
-                        std::vector<uint8_t> frame_buf(static_cast<size_t>(row_bytes) * fh);
-                        for (uint32_t y = 0; y < fh; ++y) {
-                            const uint32_t src_y = bottom_up ? (fh - 1 - y) : y;
-                            std::memcpy(frame_buf.data() + static_cast<size_t>(y) * row_bytes,
-                                        raw + static_cast<size_t>(src_y) * abs_stride,
-                                        row_bytes);
-                        }
-                        // Compute sampled average luminance to skip pure-black fade frames
-                        double luma_sum = 0.0;
-                        size_t luma_cnt = 0;
-                        const uint32_t step_y = std::max<uint32_t>(1, fh / 24);
-                        const uint32_t step_x = std::max<uint32_t>(1, fw / 24);
-                        for (uint32_t y = 0; y < fh; y += step_y) {
-                            const uint8_t* row = frame_buf.data() + static_cast<size_t>(y) * row_bytes;
-                            for (uint32_t x = 0; x < fw; x += step_x) {
-                                const uint8_t b = row[x * 4 + 0];
-                                const uint8_t g = row[x * 4 + 1];
-                                const uint8_t r = row[x * 4 + 2];
-                                luma_sum += 0.299 * r + 0.587 * g + 0.114 * b;
-                                ++luma_cnt;
-                            }
-                        }
-                        const double avg_luma = luma_cnt > 0 ? (luma_sum / static_cast<double>(luma_cnt)) : 0.0;
-                        if (avg_luma > best_luma) {
-                            best_luma = avg_luma;
-                            best_bgra = std::move(frame_buf);
-                        }
-                    }
-                    buf->Unlock();
-                }
-                buf->Release();
-            }
-            sample->Release();
-            if (best_luma >= 14.0) break; // Found a crisp non-black frame
+    for (int attempt = 0; attempt < 8 && best_bgra.empty(); ++attempt) {
+        DWORD stream_idx = 0, flags = 0;
+        LONGLONG ts = 0;
+        IMFSample* sample = nullptr;
+        hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                0, &stream_idx, &flags, &ts, &sample);
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+            if (sample) sample->Release();
+            break;
         }
-    };
+        if (!sample) continue;
 
-    capture_frame(6);
-    if (best_bgra.empty()) {
-        // Fallback: rewind to 0s and grab first keyframe
-        PROPVARIANT zero_pos{};
-        PropVariantInit(&zero_pos);
-        zero_pos.vt = VT_I8;
-        zero_pos.hVal.QuadPart = 0;
-        reader->SetCurrentPosition(GUID_NULL, zero_pos);
-        PropVariantClear(&zero_pos);
-        capture_frame(4);
+        IMFMediaBuffer* buf = nullptr;
+        hr = sample->ConvertToContiguousBuffer(&buf);
+        if (SUCCEEDED(hr) && buf) {
+            BYTE* raw = nullptr;
+            DWORD max_len = 0, cur_len = 0;
+            if (SUCCEEDED(buf->Lock(&raw, &max_len, &cur_len)) && raw && cur_len >= fw * fh * 4) {
+                const int abs_stride = std::abs(static_cast<int>(default_stride));
+                const bool bottom_up = (default_stride < 0);
+                const uint32_t row_bytes = fw * 4;
+                if (static_cast<uint32_t>(abs_stride) >= row_bytes &&
+                    static_cast<size_t>(abs_stride) * fh <= static_cast<size_t>(cur_len)) {
+                    std::vector<uint8_t> frame_buf(static_cast<size_t>(row_bytes) * fh);
+                    for (uint32_t y = 0; y < fh; ++y) {
+                        const uint32_t src_y = bottom_up ? (fh - 1 - y) : y;
+                        std::memcpy(frame_buf.data() + static_cast<size_t>(y) * row_bytes,
+                                    raw + static_cast<size_t>(src_y) * abs_stride,
+                                    row_bytes);
+                    }
+                    best_bgra = std::move(frame_buf);
+                }
+                buf->Unlock();
+            }
+            buf->Release();
+        }
+        sample->Release();
     }
 
     if (best_bgra.empty()) {

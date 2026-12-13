@@ -664,6 +664,89 @@ TSB_EXPORT void td_send(int cid, const char* request) {
         return true;
     };
 
+    if (t == "editMessageText") {
+        int64_t ch_id = req.value("chat_id", kPrimaryChatId);
+        int64_t msg_id = req.value("message_id", int64_t{0});
+        std::string new_text;
+        if (req.contains("input_message_content") && req["input_message_content"].is_object() &&
+            req["input_message_content"].contains("text") && req["input_message_content"]["text"].is_object()) {
+            new_text = req["input_message_content"]["text"].value("text", "");
+        }
+        bool found = false;
+        bool is_media = false;
+        json updated_msg;
+        for (auto& m : st.messages) {
+            if (m.value("id", int64_t{0}) == msg_id) {
+                found = true;
+                std::string ctype = m.contains("content") ? m["content"].value("@type", "") : "";
+                if (!ctype.empty() && ctype != "messageText") {
+                    is_media = true;
+                } else {
+                    m["content"]["text"] = {{"@type", "formattedText"}, {"text", new_text}, {"entities", json::array()}};
+                    m["edit_date"] = static_cast<int64_t>(std::time(nullptr));
+                    updated_msg = m;
+                }
+                break;
+            }
+        }
+        if (is_media) {
+            // Exact real TDLib error when editMessageText is called on a media message!
+            reply({{"@type", "error"}, {"code", 400}, {"message", "There is no text in the message to edit"}});
+            return;
+        }
+        if (!found) {
+            reply({{"@type", "error"}, {"code", 404}, {"message", "Message not found"}});
+            return;
+        }
+        st.persist_state_locked();
+        reply(updated_msg);
+        st.out_queue.push_back({
+            {"@type", "updateMessageContent"},
+            {"chat_id", ch_id},
+            {"message_id", msg_id},
+            {"new_content", updated_msg["content"]}
+        });
+        return;
+    }
+
+    if (t == "editMessageCaption") {
+        int64_t ch_id = req.value("chat_id", kPrimaryChatId);
+        int64_t msg_id = req.value("message_id", int64_t{0});
+        std::string new_cap;
+        if (req.contains("caption") && req["caption"].is_object()) {
+            new_cap = req["caption"].value("text", "");
+        }
+        bool found = false;
+        json updated_msg;
+        for (auto& m : st.messages) {
+            if (m.value("id", int64_t{0}) == msg_id) {
+                found = true;
+                std::string ctype = m.contains("content") ? m["content"].value("@type", "") : "";
+                if (ctype == "messageText") {
+                    reply({{"@type", "error"}, {"code", 400}, {"message", "There is no caption in the message to edit"}});
+                    return;
+                }
+                m["content"]["caption"] = {{"@type", "formattedText"}, {"text", new_cap}, {"entities", json::array()}};
+                m["edit_date"] = static_cast<int64_t>(std::time(nullptr));
+                updated_msg = m;
+                break;
+            }
+        }
+        if (!found) {
+            reply({{"@type", "error"}, {"code", 404}, {"message", "Message not found"}});
+            return;
+        }
+        st.persist_state_locked();
+        reply(updated_msg);
+        st.out_queue.push_back({
+            {"@type", "updateMessageContent"},
+            {"chat_id", ch_id},
+            {"message_id", msg_id},
+            {"new_content", updated_msg["content"]}
+        });
+        return;
+    }
+
     if (t == "editMessageMedia") {
         int64_t ch_id = req.value("chat_id", kPrimaryChatId);
         int64_t msg_id = req.value("message_id", int64_t{0});
