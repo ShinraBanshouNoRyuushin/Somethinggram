@@ -1854,9 +1854,20 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
                 __tsbInHistoryWindow = false;
                 if (!committedSearchTags.length) tgSearchResults = null;
               }
-              selState.orderedIds = [];
-              selState.anchorId = 0;
-              selState.focusId = 0;
+              const __curSelChat = String(typeof getActiveChatId === 'function' ? getActiveChatId() : '');
+              if (window.__tsbLastSelChatId !== __curSelChat) {
+                window.__tsbLastSelChatId = __curSelChat;
+                selState.orderedIds = [];
+                selState.anchorId = 0;
+                selState.focusId = 0;
+              } else if (selState.orderedIds.length) {
+                // Keep valid selected IDs across silent refreshes of the same chat
+                const validSet = new Set((isQueryFetch ? tgSearchResults : tgMasterItems).map(x => Number(x.message_id)));
+                selState.orderedIds = selState.orderedIds.filter(id => validSet.has(Number(id)) || tgItemCache.has(Number(id)));
+              }
+              if (!isQueryFetch && __curSelChat && typeof window.__tsbFetchChatTotalCount === 'function') {
+                window.__tsbFetchChatTotalCount(__curSelChat);
+              }
             } else if (!isQueryFetch) {
               const seen = new Set(tgMasterItems.map(x => x.message_id));
               for (const x of arr) if (!seen.has(x.message_id)) tgMasterItems.push(x);
@@ -2043,7 +2054,11 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     const statusLine = document.getElementById('channel-status-line') ||
       Array.from(document.querySelectorAll('div, p, span')).find(el => el.children.length === 0 && /Loaded \d+ message\(s\)/.test(el.textContent));
     const qNote = terms.length ? ` matching [${terms.join(', ')}]` : '';
-    const statusText = `Loaded ${tgMasterItems.length} message(s), showing ${list.length}${qNote}.`;
+    const __actChatKey = String(typeof getActiveChatId === 'function' ? getActiveChatId() : '');
+    const __totCnt = Number((window.__tsbChatTotalCount && window.__tsbChatTotalCount[__actChatKey]) || 0);
+    const statusText = (__totCnt > tgMasterItems.length)
+      ? `Total: ${__totCnt} messages • Loaded ${tgMasterItems.length}, showing ${list.length}${qNote}.`
+      : `Loaded ${tgMasterItems.length} message(s), showing ${list.length}${qNote}.`;
     if (statusLine) statusLine.textContent = statusText;
     const box5Status = document.getElementById('tsb-box5-status');
     if (box5Status) box5Status.textContent = statusText;
@@ -2308,22 +2323,73 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     if (titleEl) titleEl.textContent = cleanTitle;
     if (subEl) subEl.textContent = [it.file_name || '', it.file_size ? fmtBytesHuman(it.file_size) : ''].filter(Boolean).join(' · ');
 
-    const isAudio = /\.(mp3|flac|ogg|wav|m4a|aac|opus)$/i.test(it.file_name || '') || (it.media_type === 'audio');
+    const isImage = /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(it.file_name || '') || (it.media_type === 'photo');
+    const isAudio = !isImage && (/\.(mp3|flac|ogg|wav|m4a|aac|opus)$/i.test(it.file_name || '') || (it.media_type === 'audio'));
     stage.innerHTML = '';
-    const mediaEl = document.createElement(isAudio ? 'audio' : 'video');
-    mediaEl.id = 'tsb-player-media';
-    mediaEl.controls = true;
-    mediaEl.autoplay = true;
-    mediaEl.preload = 'metadata';
-    if (!isAudio) mediaEl.playsInline = true;
-    mediaEl.src = it.stream_url;
-    mediaEl.addEventListener('error', () => {
-      if (stEl) stEl.textContent = '⚠ Codec unsupported in built-in player — enable Local Streaming Server to play in VLC / MPV.';
-    });
-    mediaEl.addEventListener('loadedmetadata', () => {
-      if (stEl) stEl.textContent = '▶ Playing in-app via Zero-Port Secure IPC (HTTP 206 Range Seek enabled)';
-    });
-    stage.appendChild(mediaEl);
+    if (isImage) {
+      const imgEl = document.createElement('img');
+      imgEl.id = 'tsb-player-image';
+      imgEl.alt = cleanTitle;
+      imgEl.src = it.stream_url;
+      imgEl.style.cssText = 'max-width:100%;max-height:72vh;object-fit:contain;border-radius:8px;cursor:zoom-in;transition:transform 0.18s ease;';
+      let zoomed = false;
+      imgEl.addEventListener('click', () => {
+        zoomed = !zoomed;
+        imgEl.style.transform = zoomed ? 'scale(1.85)' : 'scale(1)';
+        imgEl.style.cursor = zoomed ? 'zoom-out' : 'zoom-in';
+      });
+      imgEl.addEventListener('load', () => {
+        if (stEl) stEl.textContent = `🖼 Image preview (${imgEl.naturalWidth}×${imgEl.naturalHeight}) — click image to zoom`;
+      });
+      imgEl.addEventListener('error', () => {
+        if (stEl) stEl.textContent = '⚠ Could not load image preview — use Download to save locally.';
+      });
+      stage.appendChild(imgEl);
+    } else {
+      const mediaEl = document.createElement(isAudio ? 'audio' : 'video');
+      mediaEl.id = 'tsb-player-media';
+      mediaEl.controls = true;
+      mediaEl.autoplay = true;
+      mediaEl.preload = 'metadata';
+      if (!isAudio) mediaEl.playsInline = true;
+      mediaEl.src = it.stream_url;
+      mediaEl.addEventListener('error', () => {
+        if (stEl) stEl.textContent = '⚠ Codec unsupported in built-in player — enable Local Streaming Server to play in VLC / MPV.';
+      });
+      mediaEl.addEventListener('loadedmetadata', () => {
+        const pl = window.__tsbInAppPlaylist;
+        const plNote = (pl && pl.items && pl.items.length > 1) ? ` • Playlist ${pl.index + 1}/${pl.items.length}` : '';
+        if (stEl) stEl.textContent = '▶ Playing in-app via Zero-Port Secure IPC (HTTP 206 Range Seek enabled)' + plNote;
+      });
+      mediaEl.addEventListener('ended', () => {
+        const pl = window.__tsbInAppPlaylist;
+        if (pl && pl.items && pl.index + 1 < pl.items.length) {
+          pl.index += 1;
+          openInAppMediaPlayer(pl.items[pl.index]);
+        }
+      });
+      stage.appendChild(mediaEl);
+    }
+    // Render Prev / Next playlist controls if playing an in-app playlist
+    let plNav = bg.querySelector('#tsb-player-pl-nav');
+    const plState = window.__tsbInAppPlaylist;
+    if (plState && plState.items && plState.items.length > 1) {
+      if (!plNav) {
+        plNav = document.createElement('div');
+        plNav.id = 'tsb-player-pl-nav';
+        plNav.style.cssText = 'display:flex;align-items:center;justify-content:center;gap:10px;padding:6px 0 2px;';
+        stage.parentElement && stage.parentElement.insertBefore(plNav, stage.nextSibling);
+      }
+      plNav.innerHTML = `<button type="button" class="tsb-btn-sec" id="tsb-pl-prev" ${plState.index <= 0 ? 'disabled' : ''}>⏮ Prev</button>` +
+        `<span style="font-size:12px;color:#93aed4;font-variant-numeric:tabular-nums;">Track ${plState.index + 1} / ${plState.items.length}</span>` +
+        `<button type="button" class="tsb-btn-sec" id="tsb-pl-next" ${plState.index + 1 >= plState.items.length ? 'disabled' : ''}>Next ⏭</button>`;
+      const prevBtn = plNav.querySelector('#tsb-pl-prev');
+      const nextBtn = plNav.querySelector('#tsb-pl-next');
+      if (prevBtn) prevBtn.onclick = () => { if (plState.index > 0) { plState.index--; openInAppMediaPlayer(plState.items[plState.index]); } };
+      if (nextBtn) nextBtn.onclick = () => { if (plState.index + 1 < plState.items.length) { plState.index++; openInAppMediaPlayer(plState.items[plState.index]); } };
+    } else if (plNav) {
+      plNav.remove();
+    }
 
     if (dlBtn) {
       dlBtn.onclick = () => {
@@ -2432,7 +2498,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
         if (selState.orderedIds.length === vis.length) {
           selState.orderedIds = []; selState.anchorId = 0; selState.focusId = 0;
         } else {
-          selState.orderedIds = vis.slice().reverse();
+          selState.orderedIds = vis.slice();
           selState.anchorId = selState.orderedIds[0] || 0;
           selState.focusId = selState.orderedIds[selState.orderedIds.length - 1] || 0;
         }
@@ -2657,7 +2723,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       startContentY = (e.clientY - feedRect.top) + feed.scrollTop;
       lastClientX = e.clientX;
       lastClientY = e.clientY;
-      additiveMode = !!(e.ctrlKey || e.metaKey || e.shiftKey);
+      additiveMode = !!(e.ctrlKey || e.metaKey || e.shiftKey || window.__tsbMultiDragMode);
       baseSelection = selState.orderedIds.slice();
       baseSelectedSet = new Set(baseSelection);
       dragSelectAction = null;
@@ -3250,6 +3316,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           <span class="tsb-up-count idle" id="tsb-uq-hdr-badge">0 left</span>
           <span class="tsb-up-stat-ok" id="tsb-uq-hdr-ok">✓ 0 done</span>
           <span class="tsb-up-stat-fail" id="tsb-uq-hdr-fail">✕ 0 failed</span>
+          <span class="tsb-uq-group-speed" id="tsb-uq-hdr-speed" style="display:none;margin-left:6px;font-variant-numeric:tabular-nums;"></span>
         </h3>
         <div class="tsb-uq-hdr-actions">
           <button type="button" class="tsb-uq-clear" id="tsb-uq-clear" title="Remove completed/cancelled items">Clear Done</button>
@@ -3283,6 +3350,8 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
         return true;
       });
       await fetch('/api/channel-browser/uploads/clear', { method: 'POST' });
+      const _listEl = document.getElementById('tsb-uq-list');
+      if (_listEl) _listEl.innerHTML = '';
       await pollUploadQueue();
     } catch (_) {}
   });
@@ -3443,6 +3512,45 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     if (hdrOk) hdrOk.textContent = `✓ ${done} done`;
     const hdrFail = document.getElementById('tsb-uq-hdr-fail');
     if (hdrFail) hdrFail.textContent = `✕ ${fail} failed`;
+
+    const hdrSpeed = document.getElementById('tsb-uq-hdr-speed');
+    if (hdrSpeed) {
+      const allJobs = Array.isArray(lastQueueSnap.jobs) ? lastQueueSnap.jobs : [];
+      const activeJobs = allJobs.filter(j => j.status === 'uploading' || j.status === 'staging' || j.status === 'queued' || j.status === 'retrying');
+      if (activeJobs.length > 0) {
+        const speedSum = activeJobs.reduce((acc, j) => acc + Math.max(0, Number(j.speed_bps || 0)), 0);
+        const wireBps = Math.max(0, Number(lastQueueSnap.wire_tx_bps || 0));
+        const rawBps = speedSum > 0 ? speedSum : wireBps;
+        const nowMs = Date.now();
+        if (!window.__tsbOverallSpeedEma) window.__tsbOverallSpeedEma = { ema: 0, lastText: '', lastTs: 0 };
+        const st = window.__tsbOverallSpeedEma;
+        if (rawBps > 0) st.ema = st.ema > 0 ? (0.35 * rawBps + 0.65 * st.ema) : rawBps;
+        const remBytes = activeJobs.reduce((acc, j) => acc + Math.max(0, Number(j.total_bytes || 0) - Number(j.uploaded_bytes || 0)), 0);
+        if (!st.lastText || (nowMs - st.lastTs) >= 950) {
+          const fmtSp = (b) => b >= 1048576 ? (b / 1048576).toFixed(2) + ' MB/s' : (b >= 1024 ? (b / 1024).toFixed(1) + ' KB/s' : Math.round(b) + ' B/s');
+          const fmtE = (s) => {
+            if (!isFinite(s) || s <= 0) return '';
+            const sec = Math.ceil(s);
+            if (sec < 60) return `${sec}s`;
+            const m = Math.floor(sec / 60), r = sec % 60;
+            return m < 60 ? `${m}m ${r}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+          };
+          if (st.ema > 0) {
+            const etaTxt = remBytes > 0 ? fmtE(remBytes / st.ema) : '';
+            st.lastText = etaTxt ? `Total Avg: ${fmtSp(st.ema)} • ETA ${etaTxt}` : `Total Avg: ${fmtSp(st.ema)}`;
+          } else {
+            st.lastText = 'Total Avg: starting…';
+          }
+          st.lastTs = nowMs;
+        }
+        hdrSpeed.textContent = st.lastText;
+        hdrSpeed.style.display = 'inline-block';
+      } else {
+        if (window.__tsbOverallSpeedEma) window.__tsbOverallSpeedEma = { ema: 0, lastText: '', lastTs: 0 };
+        hdrSpeed.textContent = '';
+        hdrSpeed.style.display = 'none';
+      }
+    }
 
     const listEl = document.getElementById('tsb-uq-list');
     if (!listEl) return;
@@ -3637,9 +3745,17 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       return { done, failed, uploadedWaiting, total: items.length, metricsText, statText };
     };
 
+    const existingGroupEls = Array.from(listEl.querySelectorAll('.tsb-uq-group'));
+    const existingGroupKeys = existingGroupEls.map(el => el.getAttribute('data-group-key') || '').join('|');
+    const nextGroupKeys = groups.map(g => String(g.key)).join('|');
+    const hasEmptyGroup = existingGroupEls.some(el => el.querySelectorAll('.tsb-uq-item').length === 0);
+    if (window.__tsbGroupSpeedEma) {
+      const activeKeySet = new Set(groups.map(g => String(g.key)));
+      Object.keys(window.__tsbGroupSpeedEma).forEach(k => { if (!activeKeySet.has(k)) delete window.__tsbGroupSpeedEma[k]; });
+    }
     const existingIds = Array.from(listEl.querySelectorAll('.tsb-uq-item')).map(el => el.getAttribute('data-job-id')).join('|');
     const nextIds = jobs.map(j => String(j.id)).join('|');
-    if (existingIds === nextIds && nextIds.length > 0 && listEl.querySelector('.tsb-uq-group')) {
+    if (existingIds === nextIds && existingGroupKeys === nextGroupKeys && !hasEmptyGroup && nextIds.length > 0 && existingGroupEls.length === groups.length) {
       // In-place update preserves scroll position, collapse state & button click stability during progress ticks!
       jobs.forEach(j => {
         const row = Array.from(listEl.querySelectorAll('.tsb-uq-item')).find(el => el.getAttribute('data-job-id') === String(j.id));
@@ -4725,7 +4841,11 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           <input type="text" class="tsb-live-url-input" id="tsb-live-url-input" readonly />
           <button type="button" class="tsb-btn-primary" id="tsb-live-copy-btn">Copy URL</button>
         </div>
-        <div id="tsb-live-status" style="font-size:12px;color:#34d399;min-height:16px;"></div>
+        <div id="tsb-live-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <button type="button" class="tsb-btn-primary" id="tsb-live-play-inapp" style="background:#0ea5e9;">▶ Play Playlist In-App</button>
+          <button type="button" class="tsb-btn-sec" id="tsb-live-enable-srv" style="display:none;border-color:#f59e0b;color:#fde68a;">⚡ Enable Local Streaming Server Now</button>
+        </div>
+        <div id="tsb-live-status" style="font-size:12px;color:#34d399;min-height:16px;margin-top:6px;"></div>
       </div>
     `;
     document.body.appendChild(bg);
@@ -4782,9 +4902,55 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           if (st) st.textContent = 'Error: ' + (d.error || 'Failed to generate playlist URL');
         } else {
           if (inp) inp.value = fullUrl;
-          st.textContent = d.local_server_running
-            ? `${ids.length} item(s) added to playlist in selected order.`
-            : `${ids.length} item(s) saved (${d.filename}). Turn ON Local Streaming Server in Settings to open in VLC/MPC-HC/MPV.`;
+          const enBtn = document.getElementById('tsb-live-enable-srv');
+          const inAppBtn = document.getElementById('tsb-live-play-inapp');
+          const plItems = ids.map(mid => tgItemCache.get(Number(mid))).filter(it => it && it.stream_url);
+          if (inAppBtn) {
+            inAppBtn.style.display = plItems.length ? 'inline-flex' : 'none';
+            inAppBtn.onclick = () => {
+              document.getElementById('tsb-live-modal-bg').classList.remove('open');
+              window.__tsbInAppPlaylist = { items: plItems, index: 0 };
+              openInAppMediaPlayer(plItems[0]);
+            };
+          }
+          if (d.local_server_running) {
+            if (enBtn) enBtn.style.display = 'none';
+            st.style.color = '#34d399';
+            st.textContent = `✓ ${ids.length} item(s) ready in playlist — Local Streaming Server is ON (open URL in VLC / MPC-HC / MPV or play in-app).`;
+          } else {
+            if (enBtn) {
+              enBtn.style.display = 'inline-flex';
+              enBtn.disabled = false;
+              enBtn.textContent = '⚡ Enable Local Streaming Server Now';
+              enBtn.onclick = async () => {
+                enBtn.disabled = true;
+                enBtn.textContent = 'Starting Local Server…';
+                try {
+                  const r2 = await fetch('/api/config/local-server', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ local_server_enabled: true })
+                  });
+                  const d2 = r2.ok ? await r2.json() : {};
+                  if (d2.local_server_running) {
+                    enBtn.style.display = 'none';
+                    st.style.color = '#34d399';
+                    st.textContent = `✓ Local Streaming Server started on port ${d2.local_server_port || 8080}! Playlist URL is now live in VLC / MPC-HC / MPV.`;
+                  } else {
+                    enBtn.disabled = false;
+                    enBtn.textContent = '⚡ Enable Local Streaming Server Now';
+                    st.style.color = '#fca5a5';
+                    st.textContent = 'Could not start Local Streaming Server: ' + (d2.error || 'check Settings');
+                  }
+                } catch (_) {
+                  enBtn.disabled = false;
+                  enBtn.textContent = '⚡ Enable Local Streaming Server Now';
+                }
+              };
+            }
+            st.style.color = '#fbbf24';
+            st.textContent = `⚠ Local Streaming Server is OFF (zero-port mode). Click "Enable Local Streaming Server Now" for MPC-HC/VLC, or click "▶ Play Playlist In-App".`;
+          }
         }
         document.getElementById('tsb-live-modal-bg').classList.add('open');
       } catch (err) {
@@ -5718,24 +5884,69 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     }
   }
 
-  document.addEventListener('mousedown', (e) => {
-    const t = e.target;
-    if (!t || !t.closest) return;
-    if (t.closest('#channel-items') ||
-        t.closest('#tsb-tg-sel-bar') ||
-        t.closest('#tsb-tg-ctx-wrap') ||
-        t.closest('#tsb-tg-dialog-bg') ||
-        t.closest('#tsb-live-modal-bg') ||
-        t.closest('#tsb-comments-inpane') ||
-        t.closest('#tsb-main-compose-bar') ||
-        t.closest('#channel-btn-livestream') ||
-        t.closest('#channel-btn-playlist') ||
-        t.closest('#channel-btn-play') ||
-        t.closest('#channel-btn-select-all')) {
+  // Issue #36: Non-destructive Windows Explorer selection semantics!
+  // Clicking outside #channel-items (header, search, sidebar, pinned bar, toolbar) NEVER wipes selection.
+  // Only an unmodified left-click on empty whitespace INSIDE #channel-items (or pressing Escape) clears selection.
+  document.addEventListener('click', (e) => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || window.__tsbMultiDragMode) return;
+    const feed = document.getElementById('channel-items');
+    if (!feed || !feed.contains(e.target)) return;
+    if (feed.dataset.tsbSuppressClick) return;
+    if (e.target.closest('.tg-msg-row[data-message-id], button, a, input, textarea, select')) return;
+    clearAllItemSelection();
+  });
+
+  // Issue #36: Full Windows Explorer Keyboard Selection (ArrowUp/Down, Shift+Arrow, Ctrl+Arrow, Ctrl+Space, Home/End, Escape)
+  document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) return;
+    if (document.querySelector('.tsb-modal-bg.open, #tsb-upload-popup-bg.open, #tsb-live-modal-bg.open, #tsb-player-modal-bg.open, #tsb-tg-dialog-bg.open')) return;
+    const feed = document.getElementById('channel-items');
+    if (!feed || feed.offsetParent === null) return;
+    const vis = getVisibleMessageIds();
+    if (!vis.length) return;
+
+    if (e.key === 'Escape') {
+      if (selState.orderedIds.length) {
+        e.preventDefault();
+        clearAllItemSelection();
+      }
       return;
     }
-    clearAllItemSelection();
-  }, true);
+    if (e.key === ' ' && (e.ctrlKey || e.metaKey)) {
+      const fid = selState.focusId || selState.anchorId || vis[0];
+      if (fid) {
+        e.preventDefault();
+        const idx = selState.orderedIds.indexOf(fid);
+        if (idx >= 0) selState.orderedIds.splice(idx, 1);
+        else selState.orderedIds.push(fid);
+        selState.focusId = fid;
+        if (!selState.anchorId) selState.anchorId = fid;
+        syncSelectionUI();
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      let curIdx = selState.focusId ? vis.indexOf(selState.focusId) : (selState.orderedIds.length ? vis.indexOf(selState.orderedIds[selState.orderedIds.length - 1]) : -1);
+      let nextIdx = curIdx;
+      if (e.key === 'ArrowDown') nextIdx = curIdx < 0 ? 0 : Math.min(vis.length - 1, curIdx + 1);
+      else if (e.key === 'ArrowUp') nextIdx = curIdx < 0 ? vis.length - 1 : Math.max(0, curIdx - 1);
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = vis.length - 1;
+      const nextId = vis[nextIdx];
+      if (!nextId) return;
+      if (e.ctrlKey && !e.shiftKey) {
+        // Windows Explorer Ctrl+Arrow: move focus ring ONLY without altering selection!
+        selState.focusId = nextId;
+        syncSelectionUI();
+      } else {
+        applyExplorerClick(nextId, { shiftKey: e.shiftKey, ctrlKey: e.ctrlKey || e.metaKey });
+      }
+      const rowEl = feed.querySelector(`.tg-msg-row[data-message-id="${nextId}"]`);
+      if (rowEl && rowEl.scrollIntoView) rowEl.scrollIntoView({ block: 'nearest' });
+    }
+  });
 
   // =========================================================================
   // 18. v4.15.0 Authentic 1:1 Telegram Desktop Right-Click Context Menu +
@@ -6016,7 +6227,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
                 }
               } else if (kind === 'updateMessageIsPinned') {
                 if (matchesCur && cur) refreshPinnedMessageBar(cur);
-              } else if (kind === 'updateDeleteMessages' && matchesCur && Array.isArray(d.message_ids) && d.message_ids.length) {
+              } else if (kind === 'updateDeleteMessages' && matchesCur && !d.from_cache && d.is_permanent !== false && Array.isArray(d.message_ids) && d.message_ids.length) {
                 const delSet = new Set(d.message_ids.map(Number));
                 delSet.forEach(id => tgItemCache.delete(id));
                 tgMasterItems = (tgMasterItems || []).filter(x => !delSet.has(Number(x.message_id)));
@@ -9254,6 +9465,11 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     const bar = document.getElementById('tsb-pinned-bar');
     if (!bar) return;
     if (!chatId) { bar.classList.remove('visible'); return; }
+    const _now = Date.now();
+    if (window.__tsbLastPinnedFetch && window.__tsbLastPinnedFetch.chatId === String(chatId) && (_now - window.__tsbLastPinnedFetch.ts) < 1500) {
+      return;
+    }
+    window.__tsbLastPinnedFetch = { chatId: String(chatId), ts: _now };
     let pin = null;
     try {
       const r = await _origFetch(`/api/channel-browser/pinned?chat_id=${encodeURIComponent(chatId)}`);
@@ -10218,7 +10434,8 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
             tgVisibleItems = base.sort((a, b) => (a.date_unix || a.date || 0) - (b.date_unix || b.date || 0) || (a.message_id - b.message_id));
             renderFeedView(true, { skipAutoScroll: true });
             if (!scrollExactToRow()) showTgToast(`Loaded history around #${mid}`);
-            setTimeout(scrollExactToRow, 120);
+            const __cKey = String(chatId);
+            if (typeof window.__tsbFetchChatTotalCount === 'function') window.__tsbFetchChatTotalCount(__cKey);
             return;
           }
         }
@@ -10240,6 +10457,69 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           showTgToast(`Message #${mid} could not be loaded`);
         }
       }
+    };
+
+    window.__tsbChatTotalCount = window.__tsbChatTotalCount || {};
+    window.__tsbFetchChatTotalCount = async function(chatId) {
+      if (!chatId) return;
+      const key = String(chatId);
+      const now = Date.now();
+      window.__tsbChatTotalFetchTs = window.__tsbChatTotalFetchTs || {};
+      if (window.__tsbChatTotalFetchTs[key] && (now - window.__tsbChatTotalFetchTs[key]) < 15000) return;
+      window.__tsbChatTotalFetchTs[key] = now;
+      try {
+        const r = await _origFetch(`/api/channel-browser/chat-stats?chat_id=${encodeURIComponent(key)}`);
+        if (r.ok) {
+          const d = await r.json();
+          if (d && Number(d.total_count) > 0) {
+            window.__tsbChatTotalCount[key] = Number(d.total_count);
+            if (typeof applyLiveFilterSortAndRender === 'function') applyLiveFilterSortAndRender(false);
+          }
+        }
+      } catch (_) {}
+    };
+
+    let __tsbLoadingNewer = false;
+    window.__tsbLoadNewerAtBottom = async function() {
+      if (__tsbLoadingNewer || !__tsbInHistoryWindow || committedSearchTags.length > 0) return;
+      const chatId = getActiveChatId();
+      if (!chatId || !tgMasterItems.length) return;
+      let newestId = 0;
+      for (const x of tgMasterItems) {
+        const m = Number(x.message_id || 0);
+        if (m > newestId) newestId = m;
+      }
+      if (newestId <= 0) return;
+      __tsbLoadingNewer = true;
+      try {
+        const r = await _origFetch(`/api/channel-browser/items?chat_id=${encodeURIComponent(chatId)}&limit=40&offset_id=${encodeURIComponent(newestId)}&direction=newer`);
+        if (r.ok) {
+          const arr = await r.json();
+          if (Array.isArray(arr) && arr.length > 0) {
+            const seen = new Set(tgMasterItems.map(x => Number(x.message_id)));
+            let added = 0;
+            for (const x of arr) {
+              const id = Number(x.message_id);
+              if (!seen.has(id)) {
+                seen.add(id);
+                tgMasterItems.push(x);
+                tgItemCache.set(id, x);
+                added++;
+              }
+            }
+            if (added > 0) {
+              const base = (tgSearchResults !== null) ? tgSearchResults : tgMasterItems;
+              tgVisibleItems = base.slice().sort((a, b) => (a.date_unix || a.date || 0) - (b.date_unix || b.date || 0) || (a.message_id - b.message_id));
+              renderFeedView(true, { preserveScrollAnchor: true });
+            } else {
+              __tsbInHistoryWindow = false;
+            }
+          } else {
+            __tsbInHistoryWindow = false;
+          }
+        }
+      } catch (_) {}
+      __tsbLoadingNewer = false;
     };
 
     window.__tsbLoadOlderAtTop = async function() {
@@ -10340,6 +10620,9 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       }
       if (!__tsbAtBottomPinned && Date.now() >= __tsbChatOpenUntil && feed.scrollTop < 100 && feed.scrollHeight > feed.clientHeight + 160 && dist > 120) {
         window.__tsbLoadOlderAtTop();
+      }
+      if (__tsbInHistoryWindow && Date.now() >= __tsbChatOpenUntil && dist < 120 && feed.scrollHeight > feed.clientHeight + 80) {
+        window.__tsbLoadNewerAtBottom();
       }
     });
     sbBtn?.addEventListener('click', async () => {

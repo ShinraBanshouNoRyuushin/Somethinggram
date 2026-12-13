@@ -636,10 +636,43 @@ TSB_EXPORT void td_send(int cid, const char* request) {
         reply({{"@type", "messages"}, {"total_count", fwd_msgs.size()}, {"messages", fwd_msgs}});
         return;
     }
+    auto validate_tdlib_1871_imc = [](const json& imc, std::string& out_err) -> bool {
+        std::string itype = imc.value("@type", "");
+        auto check_wrapped = [&](const char* outer_key, const char* expected_wrap_type, const char* inner_key) -> bool {
+            if (!imc.contains(outer_key) || !imc[outer_key].is_object()) {
+                out_err = "InputFile is not specified";
+                return false;
+            }
+            const auto& obj = imc[outer_key];
+            if (obj.value("@type", "") != expected_wrap_type) {
+                out_err = "InputFile is not specified";
+                return false;
+            }
+            if (!obj.contains(inner_key) || !obj[inner_key].is_object() ||
+                obj[inner_key].value("@type", "") != "inputFileLocal" ||
+                obj[inner_key].value("path", "").empty()) {
+                out_err = "InputFile is not specified";
+                return false;
+            }
+            return true;
+        };
+        if (itype == "inputMessageVideo") return check_wrapped("video", "inputVideo", "video");
+        if (itype == "inputMessageDocument") return check_wrapped("document", "inputDocument", "document");
+        if (itype == "inputMessageAudio") return check_wrapped("audio", "inputAudio", "audio");
+        if (itype == "inputMessagePhoto") return check_wrapped("photo", "inputPhoto", "photo");
+        if (itype == "inputMessageAnimation") return check_wrapped("animation", "inputAnimation", "animation");
+        return true;
+    };
+
     if (t == "editMessageMedia") {
         int64_t ch_id = req.value("chat_id", kPrimaryChatId);
         int64_t msg_id = req.value("message_id", int64_t{0});
         json imc = req.value("input_message_content", json::object());
+        std::string v_err;
+        if (!validate_tdlib_1871_imc(imc, v_err)) {
+            reply({{"@type", "error"}, {"code", 400}, {"message", v_err}});
+            return;
+        }
         std::string fpath = extract_input_file_path(imc);
         std::string cap;
         if (imc.contains("caption") && imc["caption"].is_object()) {
@@ -807,6 +840,11 @@ TSB_EXPORT void td_send(int cid, const char* request) {
             st.chat_messages[ch_id].push_back(m);
             st.persist_state_locked();
         } else {
+            std::string v_err;
+            if (!validate_tdlib_1871_imc(imc, v_err)) {
+                reply({{"@type", "error"}, {"code", 400}, {"message", v_err}});
+                return;
+            }
             std::string fpath = extract_input_file_path(imc);
             int fid = st.fid_by_path.count(fpath) ? st.fid_by_path[fpath] : st.next_fid.fetch_add(1);
             json fobj = st.files_by_id.count(fid)
