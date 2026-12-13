@@ -1291,7 +1291,7 @@ def main():
                     t_path = tok.split("=", 1)[1]
             assert t_path and Path(t_path).exists(), f"Issue #47 FAILED: thumbnail not created ({p_out})"
             tim = Image.open(t_path).convert("RGB")
-            r_avg, g_avg, b_avg = [sum(tim.getdata(c)) / (tim.width * tim.height) for c in range(3)]
+            r_avg, g_avg, b_avg = [sum(tim.getchannel(c).tobytes()) / (tim.width * tim.height) for c in range(3)]
             log(f"[ISSUE #47 FRAME-0 RGB] R={r_avg:.1f}, G={g_avg:.1f}, B={b_avg:.1f} (size={tim.width}x{tim.height})")
             assert r_avg > 180 and b_avg < 60, f"Issue #47 FAILED: expected RED Frame 0, got RGB=({r_avg:.1f},{g_avg:.1f},{b_avg:.1f})"
             assert tim.width <= 320 and tim.height <= 320, f"Issue #47 FAILED: thumbnail exceeds 320px ({tim.width}x{tim.height})"
@@ -1312,7 +1312,8 @@ def main():
         #    WITHOUT manual chat/window switch (even when search filter is active!)
         if cdp:
             items_resp = http_json("http://127.0.0.1:18099/api/channel-browser/items?chat_id=1792163365&limit=20")
-            media_items = [x for x in (items_resp.get("items") or []) if x.get("has_media")]
+            items_list = items_resp if isinstance(items_resp, list) else (items_resp.get("items") or [])
+            media_items = [x for x in items_list if x.get("has_media")]
             assert media_items, f"Issue #49 FAILED: no media message found in mock chat: {items_resp}"
             target_mid = int(media_items[0]["message_id"])
             new_cap = f"v4.48.6 Live Caption Edit Verified #{target_mid}"
