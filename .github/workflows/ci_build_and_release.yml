@@ -66,7 +66,7 @@ jobs:
           g++ -std=c++23 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -Wno-unknown-pragmas `
             -Ithird_party -pthread -static -static-libgcc -static-libstdc++ `
             tests/test_tsb_cpp.cpp `
-            -lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt `
+            -lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs `
             -o test_tsb_cpp.exe
           .\test_tsb_cpp.exe
           python tests/test_github_sync_lbbdsa.py
@@ -85,7 +85,7 @@ jobs:
           g++ -std=c++23 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -Wno-unknown-pragmas `
             -Ithird_party -mwindows -pthread -static -static-libgcc -static-libstdc++ `
             src/main.cpp build/app_icon.o `
-            -lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt `
+            -lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs `
             -o tsb-cpp-.exe
 
           python -m pip install --quiet pillow
@@ -362,7 +362,7 @@ jobs:
           g++ -std=c++23 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -Wno-unknown-pragmas `
             -Ithird_party -mwindows -pthread -static -static-libgcc -static-libstdc++ `
             src/main.cpp build/app_icon.o `
-            -lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt `
+            -lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs `
             -o tsb-cpp-.exe
           Get-Item tsb-cpp-.exe | Format-Table Name, Length
 

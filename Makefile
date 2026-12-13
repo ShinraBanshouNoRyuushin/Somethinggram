@@ -17,7 +17,7 @@ build/app_icon.o: src/app.rc winres/app_icon.ico
 windows: build/app_icon.o
 	$(CXX_WIN) $(CXXFLAGS) -mwindows -pthread -static -static-libgcc -static-libstdc++ \
 		src/main.cpp build/app_icon.o \
-		-lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt \
+		-lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs \
 		-o tsb-cpp-.exe
 
 test:

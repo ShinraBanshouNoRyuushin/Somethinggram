@@ -559,6 +559,50 @@ def main():
                 saw_uploaded_waiting = True
                 log(f"[ISSUE 4a CHECK] Uploaded-waiting state observed live: {ui_state}")
                 assert "uploaded" in ui_state["stat"].lower(), f"Counter did not show uploaded count: {ui_state}"
+                # [BEFORE-FIX REPRO v4.48.5] Probe header button wrapping & Total Avg label on unmodified v4.48.4
+                repro_hdr = cdp.eval_js("""(() => {
+                    const h3 = document.querySelector('.tsb-uq-hdr h3');
+                    const clr = document.getElementById('tsb-uq-clear');
+                    const spd = document.getElementById('tsb-uq-hdr-speed');
+                    const h3r = h3 ? h3.getBoundingClientRect() : null;
+                    const clrr = clr ? clr.getBoundingClientRect() : null;
+                    return {
+                        h3Top: h3r ? Math.round(h3r.top) : -1,
+                        clearBtnTop: clrr ? Math.round(clrr.top) : -1,
+                        wrapped: (h3r && clrr) ? (clrr.top - h3r.top > 18) : false,
+                        speedText: spd ? spd.textContent.trim() : ''
+                    };
+                })()""")
+                log(f"[BEFORE-FIX REPRO #43] Upload Queue header geometry on unmodified v4.48.4: {repro_hdr}")
+                # Issue #43: Verify Upload Queue header buttons NEVER wrap & Total/Current Network Speed labels
+                uq_geom = cdp.eval_js("""(() => {
+                    const h3 = document.querySelector('.tsb-uq-hdr h3');
+                    const clr = document.getElementById('tsb-uq-clear');
+                    const clrAll = document.getElementById('tsb-uq-clear-all');
+                    const cls = document.getElementById('tsb-uq-close');
+                    const spd = document.getElementById('tsb-uq-hdr-speed');
+                    const bar = document.getElementById('tsb-uq-speed-bar');
+                    const grpSpd = document.querySelector('.tsb-uq-group .tsb-uq-group-speed');
+                    const h3r = h3 ? h3.getBoundingClientRect() : null;
+                    const clrr = clr ? clr.getBoundingClientRect() : null;
+                    const allr = clrAll ? clrAll.getBoundingClientRect() : null;
+                    const clsr = cls ? cls.getBoundingClientRect() : null;
+                    return {
+                        h3Top: h3r ? Math.round(h3r.top) : -1,
+                        clearBtnTop: clrr ? Math.round(clrr.top) : -1,
+                        clearAllTop: allr ? Math.round(allr.top) : -1,
+                        closeTop: clsr ? Math.round(clsr.top) : -1,
+                        wrapped: (h3r && clrr) ? (Math.abs(clrr.top - h3r.top) > 14) : true,
+                        speedBarActive: !!(bar && bar.classList.contains('active')),
+                        hdrSpeedText: spd ? spd.textContent.trim() : '',
+                        grpSpeedText: grpSpd ? grpSpd.textContent.trim() : ''
+                    };
+                })()""")
+                log(f"[ISSUE #43 CHECK] Upload Queue single-row header & speed labels: {uq_geom}")
+                assert not uq_geom.get("wrapped"), f"Issue #43 FAILED: Upload Queue buttons wrapped! {uq_geom}"
+                assert uq_geom.get("speedBarActive"), f"Issue #43 FAILED: #tsb-uq-speed-bar not active! {uq_geom}"
+                assert "Total Network Speed:" in uq_geom.get("hdrSpeedText", ""), f"Issue #43 FAILED: wrong parent speed label: {uq_geom}"
+                assert "Avg:" not in uq_geom.get("hdrSpeedText", "") and "Avg:" not in uq_geom.get("grpSpeedText", ""), f"Issue #43 FAILED: legacy Avg label still present: {uq_geom}"
                 cdp.screenshot(root / "ci_shot_03_upload_queue_10x500mb.png")
                 log("[VISUAL] Captured ci_shot_03_upload_queue_10x500mb.png (Live 10x500MB Upload Queue with zero-flicker Avg pill, cyan UPLOADED & crimson UPLOADING bars)")
 

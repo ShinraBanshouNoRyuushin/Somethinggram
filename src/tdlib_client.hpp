@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "console_hub.hpp"
 #include "adapter_proxy.hpp"
+#include "video_thumb_extractor.hpp"
 #include "crypto_utils.hpp"
 #include "crypto_utils.hpp"
 #include "../third_party/json.hpp"
@@ -268,6 +269,10 @@ struct UploadJob {
     int64_t td_message_id = 0;
     int64_t reply_to_message_id = 0;
     int64_t edit_message_id = 0;
+    bool preserve_existing_caption = false;
+    std::string thumb_path;
+    int thumb_width = 0;
+    int thumb_height = 0;
     bool is_staged_temp = true;
     json caption_entities = json::array();
     int64_t created_at = 0;
@@ -1319,7 +1324,7 @@ public:
                         if (fit != failed_chat_lookups_.end()) {
                             auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
                                 std::chrono::steady_clock::now() - fit->second).count();
-                            if (age_s < 60) continue;
+                            if (age_s < 600) continue;
                             failed_chat_lookups_.erase(fit);
                         }
                     }
@@ -3693,7 +3698,7 @@ public:
                         bool is_staged_temp = true, const json& caption_entities = json::array(),
                         const std::string& group_id = "", int group_index = 0, int group_total = 0,
                         bool group_media = false, const std::string& reply_to_caption = "",
-                        int64_t edit_message_id = 0) {
+                        int64_t edit_message_id = 0, bool preserve_existing_caption = false) {
         if (!cfg_.userbot_mutate) {
             err = "Uploads require USERBOT_ENABLE_MUTATIONS=true";
             return false;
@@ -3737,6 +3742,7 @@ public:
             job.duration = duration;
             job.reply_to_message_id = reply_to_message_id;
             job.edit_message_id = edit_message_id;
+            job.preserve_existing_caption = preserve_existing_caption;
             job.is_staged_temp = is_staged_temp;
             job.caption_entities = caption_entities.is_array() ? caption_entities : json::array();
             job.uploaded_bytes = 0;
@@ -4704,9 +4710,18 @@ public:
                 };
             }
             if (ext == "mp4" || ext == "mkv" || ext == "mov" || ext == "webm" || ext == "avi" || ext == "m4v") {
-                // Issue #33: Exact upstream td_api.tl v1.8.71 schema: inputMessageVideo -> video:inputVideo
+                // Issue #33 & #42: Exact upstream td_api.tl v1.8.71 schema + native Windows Media Foundation inputThumbnail
+                json thumb_obj = nullptr;
+                if (!snapshot.thumb_path.empty()) {
+                    thumb_obj = json{
+                        {"@type", "inputThumbnail"},
+                        {"thumbnail", {{"@type", "inputFileLocal"}, {"path", snapshot.thumb_path}}},
+                        {"width", snapshot.thumb_width > 0 ? snapshot.thumb_width : 320},
+                        {"height", snapshot.thumb_height > 0 ? snapshot.thumb_height : 180}
+                    };
+                }
                 if (legacy_unwrapped) {
-                    return json{
+                    json res = {
                         {"@type", "inputMessageVideo"},
                         {"video", file_obj},
                         {"duration", snapshot.duration},
@@ -4715,17 +4730,21 @@ public:
                         {"supports_streaming", true},
                         {"caption", cap_obj}
                     };
+                    if (!thumb_obj.is_null()) res["thumbnail"] = thumb_obj;
+                    return res;
                 }
+                json inner = {
+                    {"@type", "inputVideo"},
+                    {"video", file_obj},
+                    {"duration", snapshot.duration},
+                    {"width", snapshot.width},
+                    {"height", snapshot.height},
+                    {"supports_streaming", true}
+                };
+                if (!thumb_obj.is_null()) inner["thumbnail"] = thumb_obj;
                 return json{
                     {"@type", "inputMessageVideo"},
-                    {"video", {
-                        {"@type", "inputVideo"},
-                        {"video", file_obj},
-                        {"duration", snapshot.duration},
-                        {"width", snapshot.width},
-                        {"height", snapshot.height},
-                        {"supports_streaming", true}
-                    }},
+                    {"video", inner},
                     {"caption", cap_obj}
                 };
             }
@@ -4852,11 +4871,38 @@ public:
             send_sync(cid, {{"@type", "getMessage"}, {"chat_id", snapshot.td_chat_id}, {"message_id", rtd}}, 3000);
         }
 
-        // Issue #24: Auto-probe real MP4/MOV/M4V dimensions & duration when sending playable video media
-        if (snapshot.send_mode == "media" && (snapshot.width <= 0 || snapshot.height <= 0 || snapshot.duration <= 0)) {
+        // Issue #24 & #42: Auto-probe video dimensions/duration & extract real JPEG thumbnail via Windows Native Media Foundation + WIC (0 KB external exe)
+        std::string cleanup_thumb_path;
+        struct ThumbCleanupGuard {
+            std::string* p = nullptr;
+            ~ThumbCleanupGuard() {
+                if (p && !p->empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove(utf8_to_fs_path(*p), ec);
+                }
+            }
+        } thumb_cleanup_guard{&cleanup_thumb_path};
+        {
             const std::string ext_p = ext_lower_of(snapshot.file_name);
-            if (ext_p == "mp4" || ext_p == "m4v" || ext_p == "mov") {
-                probe_mp4_metadata(abs_path, snapshot.width, snapshot.height, snapshot.duration);
+            const bool is_vid_ext = (ext_p == "mp4" || ext_p == "m4v" || ext_p == "mov" || ext_p == "mkv" || ext_p == "webm" || ext_p == "avi");
+            if (is_vid_ext && snapshot.send_mode == "media") {
+                if (snapshot.width <= 0 || snapshot.height <= 0 || snapshot.duration <= 0) {
+                    if (ext_p == "mp4" || ext_p == "m4v" || ext_p == "mov") {
+                        probe_mp4_metadata(abs_path, snapshot.width, snapshot.height, snapshot.duration);
+                    }
+                }
+                tsb::ExtractedVideoThumb vt;
+                if (tsb::extract_video_thumbnail_jpeg(abs_path, vt) && !vt.thumb_path.empty()) {
+                    snapshot.thumb_path = vt.thumb_path;
+                    snapshot.thumb_width = vt.thumb_width;
+                    snapshot.thumb_height = vt.thumb_height;
+                    cleanup_thumb_path = vt.thumb_path;
+                    if (snapshot.width <= 0 && vt.video_width > 0) snapshot.width = vt.video_width;
+                    if (snapshot.height <= 0 && vt.video_height > 0) snapshot.height = vt.video_height;
+                    if (snapshot.duration <= 0 && vt.video_duration_sec > 0) snapshot.duration = vt.video_duration_sec;
+                    hub_.log("INFO", "Extracted native video thumbnail (" + std::to_string(vt.thumb_width) + "x" +
+                                     std::to_string(vt.thumb_height) + ", " + vt.method + ") for " + snapshot.file_name);
+                }
             }
         }
 
@@ -4952,6 +4998,20 @@ public:
 
             // Now commit editMessageMedia (file bytes are already on Telegram DC -> completes instantaneously!)
             int64_t td_msg_id = snapshot.edit_message_id << 20;
+            // Issue #41: NEVER automatically wipe or overwrite an existing message caption on Replace Media!
+            if (snapshot.preserve_existing_caption) {
+                auto orig_msg = send_sync(cid, {{"@type", "getMessage"}, {"chat_id", snapshot.td_chat_id}, {"message_id", td_msg_id}}, 5000);
+                if (orig_msg && orig_msg->value("@type", "") == "message" &&
+                    orig_msg->contains("content") && (*orig_msg)["content"].is_object()) {
+                    const auto& content = (*orig_msg)["content"];
+                    if (content.contains("caption") && content["caption"].is_object()) {
+                        snapshot.caption = content["caption"].value("text", "");
+                        if (content["caption"].contains("entities") && content["caption"]["entities"].is_array()) {
+                            snapshot.caption_entities = content["caption"]["entities"];
+                        }
+                    }
+                }
+            }
             auto make_edit_req = [&](bool legacy_unwrapped) {
                 return json{
                     {"@type", "editMessageMedia"},
@@ -5778,7 +5838,7 @@ public:
                     {
                         auto r_now = cfg_.get_runtime();
                         if (r_now.net_iface_upload != r_now.net_iface_download && !r_now.net_iface_download.empty() && r_now.net_iface_download != "auto") {
-                            activate_role_proxy_on_client(browser_client_id(), "general");
+                            activate_role_proxy_on_client(browser_client_id(), "download");
                         }
                     }
                     upload_worker_running_.store(false);
