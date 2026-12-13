@@ -183,7 +183,7 @@ jobs:
         shell: pwsh
         run: ./scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
 
-      - name: Hydrate Stage 1 checkpoint & shallow-clone pinned tdesktop
+      - name: Hydrate Stage 1 or partial Stage 2 checkpoint & shallow-clone pinned tdesktop
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -196,11 +196,29 @@ jobs:
           if ($msbVer -match '^4\.') { throw "FATAL: Resolved legacy .NET 4.x MSBuild ($msbVer) instead of Visual Studio MSBuild!" }
           $tbuild = Join-Path $env:USERPROFILE 'TBuild'
           New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
-          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_stage1'
+          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_checkpoint'
           New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $tag = "${{ steps.meta.outputs.cache_release_tag }}"
           $key = "${{ needs.stage1_core_media.outputs.cache_key }}"
-          gh release download "${{ steps.meta.outputs.cache_release_tag }}" --pattern "$key-stage1.*" --dir $dlDir
-          $firstPart = Get-ChildItem $dlDir -Filter "$key-stage1.7z.001" | Select-Object -First 1
+          $force = "${{ github.event.inputs.force_rebuild }}"
+
+          $checkpointPrefix = "$key-stage1"
+          if ($force -ne 'true') {
+            try {
+              $hdr = @{ Authorization = "Bearer $($env:GH_TOKEN)"; Accept = 'application/vnd.github+json' }
+              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/tags/$tag" -Headers $hdr -ErrorAction Stop
+              $hasPartial = ($rel.assets | Where-Object { $_.name -eq "$key-stage2-partial.sha256" }) -ne $null
+              if ($hasPartial) {
+                $checkpointPrefix = "$key-stage2-partial"
+                Write-Host "[OK] Found saved Stage 2 partial checkpoint ($checkpointPrefix) — resuming mid-Stage-2!"
+              }
+            } catch {
+              Write-Host "[INFO] Release query fallback: using Stage 1 checkpoint ($checkpointPrefix)"
+            }
+          }
+
+          gh release download $tag --pattern "$checkpointPrefix.*" --dir $dlDir
+          $firstPart = Get-ChildItem $dlDir -Filter "$checkpointPrefix.7z.001" | Select-Object -First 1
           7z x -y "-o$tbuild" $firstPart.FullName
           Remove-Item $dlDir -Recurse -Force
           if ((Test-Path "$tbuild\win64") -and -not (Test-Path "$tbuild\Libraries\win64")) {
@@ -214,6 +232,7 @@ jobs:
           Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
 
       - name: Build Stage 2 libraries (qt6_windows7..tdesktop_rust)
+        id: build_stage2
         shell: cmd
         env:
           CARGO_INCREMENTAL: "0"
@@ -223,6 +242,44 @@ jobs:
           nuget sources Add -Source https://api.nuget.org/v3/index.json || ver >nul
           set PSModulePath=
           call %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Save partial Stage 2 checkpoint on failure
+        if: failure() && steps.build_stage2.outcome == 'failure' && env.TBUILD != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.cache_release_tag }}"
+          $key = "${{ needs.stage1_core_media.outputs.cache_key }}"
+          $libDir = Join-Path $env:TBUILD 'Libraries\win64'
+          if (-not (Test-Path $libDir)) {
+            Write-Host "[WARN] $libDir not found; skipping partial checkpoint upload."
+            exit 0
+          }
+          $outDir = Join-Path $env:RUNNER_TEMP 'cache_stage2_partial'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # Remove stale partial assets from previous crashes so volume counts stay consistent
+          try {
+            $hdr = @{ Authorization = "Bearer $($env:GH_TOKEN)"; Accept = 'application/vnd.github+json' }
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/tags/$tag" -Headers $hdr -ErrorAction Stop
+            foreach ($a in ($rel.assets | Where-Object { $_.name -like "$key-stage2-partial.*" })) {
+              Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/assets/$($a.id)" -Headers $hdr -ErrorAction SilentlyContinue | Out-Null
+            }
+          } catch {}
+
+          $archiveBase = Join-Path $outDir "$key-stage2-partial.7z"
+          Push-Location $env:TBUILD
+          7z a -t7z -mx=1 -mmt=on -v1800m $archiveBase "ThirdParty" "Libraries\win64"
+          Pop-Location
+          $files = Get-ChildItem $outDir -File
+          ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-stage2-partial.sha256")
+
+          gh release upload $tag (Get-ChildItem $outDir -File | ForEach-Object { $_.FullName }) --clobber
+          $keysDir = Join-Path $libDir 'cache_keys'
+          $savedKeys = if (Test-Path $keysDir) { (Get-ChildItem $keysDir -File | Select-Object -ExpandProperty Name) -join ', ' } else { 'none' }
+          Write-Host "[OK] Saved partial Stage 2 checkpoint ($key-stage2-partial) to $tag"
+          "### Partial Stage 2 Checkpoint Saved on Failure`n- Release: \`$tag\``n- Prefix: \`$key-stage2-partial.*\``n- Preserved cache_keys: $savedKeys" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Prune intermediate build objects (official libraries_prune.sh)
         shell: bash
@@ -250,4 +307,11 @@ jobs:
           ($files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }) | Set-Content (Join-Path $outDir "$key-final.sha256")
 
           gh release upload $tag (Get-ChildItem $outDir -File | ForEach-Object { $_.FullName }) --clobber
+          try {
+            $hdr = @{ Authorization = "Bearer $($env:GH_TOKEN)"; Accept = 'application/vnd.github+json' }
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/tags/$tag" -Headers $hdr -ErrorAction Stop
+            foreach ($a in ($rel.assets | Where-Object { $_.name -like "$key-stage2-partial.*" })) {
+              Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/assets/$($a.id)" -Headers $hdr -ErrorAction SilentlyContinue | Out-Null
+            }
+          } catch {}
           Write-Host "[OK] Permanent final tdesktop-libs-cache published for $key"
