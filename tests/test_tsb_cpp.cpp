@@ -169,7 +169,7 @@ int main() {
         auto j = rs.to_json();
         assert(j.value("local_server_enabled", true) == false);
         assert(!j.contains("net_iface_general"));
-        assert(std::string(tsb::kVersionString) == "4.48.3-cpp23-tdlib");
+        assert(std::string(tsb::kVersionString) == "4.48.4-cpp23-tdlib");
     }
     std::cout << "[PASS] 12. v4.48.1 RuntimeSettings (local_server_enabled=false default, no general_interface, version 4.48.1)\n";
 
@@ -267,11 +267,41 @@ int main() {
         vj.caption = "Episode 21";
         auto content = tsb::TdEngine::build_tdlib_upload_content(vj, "/tmp/Episode_21.mp4", false);
         assert(content.value("@type", "") == "inputMessageVideo");
-        assert(content.value("supports_streaming", false) == true);
-        assert(content.value("width", 0) == 1920 && content.value("height", 0) == 1080 && content.value("duration", 0) == 1440);
-    }
-    std::cout << "[PASS] 15. Issue #24 MP4 metadata probe (1920x1080, 1440s) & inputMessageVideo supports_streaming=true\n";
+        assert(content.contains("video") && content["video"].value("@type", "") == "inputVideo");
+        assert(content["video"].value("supports_streaming", false) == true);
+        assert(content["video"].value("width", 0) == 1920 && content["video"].value("height", 0) == 1080 && content["video"].value("duration", 0) == 1440);
+        assert(content["video"]["video"].value("@type", "") == "inputFileLocal");
 
-    std::cout << "ALL 15 C++23 + TDLIB TESTS PASSED\n";
+        tsb::UploadJob dj;
+        dj.file_name = "archive.zip"; dj.send_mode = "file";
+        auto dcontent = tsb::TdEngine::build_tdlib_upload_content(dj, "/tmp/archive.zip", false);
+        assert(dcontent.value("@type", "") == "inputMessageDocument");
+        assert(dcontent.contains("document") && dcontent["document"].value("@type", "") == "inputDocument");
+        assert(dcontent["document"]["document"].value("@type", "") == "inputFileLocal");
+
+        tsb::UploadJob aj;
+        aj.file_name = "track.mp3"; aj.send_mode = "media"; aj.duration = 210;
+        auto acontent = tsb::TdEngine::build_tdlib_upload_content(aj, "/tmp/track.mp3", false);
+        assert(acontent.value("@type", "") == "inputMessageAudio");
+        assert(acontent.contains("audio") && acontent["audio"].value("@type", "") == "inputAudio");
+        assert(acontent["audio"]["audio"].value("@type", "") == "inputFileLocal");
+    }
+    std::cout << "[PASS] 15. Issue #33 TDLib v1.8.71 exact wrapped schemas (inputVideo, inputDocument, inputAudio) + MP4 metadata probe\n";
+
+    {
+        // Issue #38: Streaming-only air-gap route whitelist allows read-only /api/channel-browser/stream/ & /thumbnail/
+        // while keeping auth/config/UI/WS/mutations strictly forbidden!
+        assert(tsb::HttpServer::is_streaming_only_allowed_route("GET", "/api/channel-browser/stream/123/456/video.mp4"));
+        assert(tsb::HttpServer::is_streaming_only_allowed_route("HEAD", "/api/channel-browser/stream/123/456/video.mp4"));
+        assert(tsb::HttpServer::is_streaming_only_allowed_route("GET", "/api/channel-browser/thumbnail/123/456"));
+        assert(tsb::HttpServer::is_streaming_only_allowed_route("GET", "/playlist/playlist_1.m3u8"));
+        assert(!tsb::HttpServer::is_streaming_only_allowed_route("POST", "/api/channel-browser/stream/123/456/video.mp4"));
+        assert(!tsb::HttpServer::is_streaming_only_allowed_route("GET", "/api/config"));
+        assert(!tsb::HttpServer::is_streaming_only_allowed_route("GET", "/api/channel-browser/items"));
+        assert(!tsb::HttpServer::is_streaming_only_allowed_route("GET", "/ws"));
+    }
+    std::cout << "[PASS] 16. Issue #38 Streaming-Only Air-Gap allows read-only channel-browser stream/thumb & blocks auth/config/WS\n";
+
+    std::cout << "ALL 16 C++23 + TDLIB TESTS PASSED\n";
     return 0;
 }

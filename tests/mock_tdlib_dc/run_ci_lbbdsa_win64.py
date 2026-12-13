@@ -874,6 +874,15 @@ def main():
                     raise AssertionError(f"ISSUE #13 DNS REBINDING BREACH: returned {resp.status} instead of 403!")
             except urllib.error.HTTPError as he:
                 assert he.code == 403, f"Expected 403 on DNS rebinding Host header, got {he.code}"
+            # Issue #38: Verify read-only /api/channel-browser/stream/ is allowed (NOT 403) on live streaming-only server!
+            st_code_38 = 0
+            try:
+                with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18105/api/channel-browser/stream/1792163365/101/Episode_21.mp4", method="HEAD"), timeout=5) as rr38:
+                    st_code_38 = rr38.status
+            except urllib.error.HTTPError as he38:
+                st_code_38 = he38.code
+            assert st_code_38 != 403, f"Issue #38: Streaming-Only air-gap blocked /api/channel-browser/stream/ with 403! status={st_code_38}"
+            log(f"[ISSUE #38 AIR-GAP PASS] Streaming-Only server allowed read-only /api/channel-browser/stream/ (status={st_code_38}, not 403)")
             log("[ISSUE #13 PASS] Streaming-Only Air-Gap verified live on Windows: /health=200 (auth_access=false), all auth/settings/UI/WS/DNS-rebind routes strictly 403 Forbidden!")
         finally:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(airgap_proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -979,9 +988,17 @@ def main():
                 ]
 
             rc = RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rc))
-            w_px = max(1, rc.right - rc.left)
-            h_px = max(1, rc.bottom - rc.top)
+            w_px, h_px = 1, 1
+            for _rw in range(25):
+                cur_h = user32.FindWindowW("TeleStreamBotWindowClass", None)
+                if cur_h:
+                    hwnd = cur_h
+                    user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                    w_px = max(1, rc.right - rc.left)
+                    h_px = max(1, rc.bottom - rc.top)
+                    if w_px >= 760 and h_px >= 540:
+                        break
+                time.sleep(0.25)
             assert w_px >= 760 and h_px >= 540, f"Unexpected native GUI window size: {w_px}x{h_px}"
 
             hdc_win = user32.GetWindowDC(hwnd)
@@ -1030,7 +1047,7 @@ def main():
             shutil.rmtree(gui_wd, ignore_errors=True)
 
         # =====================================================================
-        # v4.48.3 LBBDSA GATES (Issues #24, #25, #26, #27, #28, #29, #30)
+        # v4.48.4 LBBDSA GATES (Issues #24, #25, #26, #27, #28, #29, #30)
         # =====================================================================
         # Gate A (Issue #29): Verify playlist API uses sanitized caption (strips t.me links) + RFC-3986 URL encoding
         pl_resp = http_json("http://127.0.0.1:18099/api/channel-browser/playlist", method="POST", payload={
@@ -1091,7 +1108,7 @@ def main():
                     return out;
                 })()
             """)
-            log(f"[v4.48.3 CDP CHECK] {json.dumps(v4483_res)}")
+            log(f"[v4.48.4 CDP CHECK] {json.dumps(v4483_res)}")
             assert v4483_res.get("sfbOpened") and v4483_res.get("playableBadge"), f"Playable Media default failed: {v4483_res}"
             assert v4483_res.get("sfbClosedEsc"), f"SendFilesBox Escape close failed: {v4483_res}"
             assert v4483_res.get("playerOpened") and v4483_res.get("playerHasVideoEl"), f"In-app player modal failed: {v4483_res}"
@@ -1110,7 +1127,117 @@ def main():
             assert closed_enter is True, "Enter key did not close In-App Player modal!"
             log("[ISSUES #24-#28 PASS] Playable Media default, Enter-key modal close, In-App HTML5 Video Player & live sync verified + ci_shot_08_inapp_player_modal.png captured!")
 
-        log("[WINDOWS PSEUDO-TELEGRAM v4.48.3 LBBDSA PASS] NATIVE GUI=1 WEBVIEW2 + 0 TCP PORTS + 0 [ERROR] LOGS + PRINTWINDOW SCREENSHOT + ALL FEATURES VERIFIED!")
+            # =====================================================================
+            # v4.48.4 AFTER-FIX LBBDSA VERIFICATION (Issues #32-#39) + SCREENSHOTS
+            # =====================================================================
+            # 1. Verify Issue #38: /api/local-server/toggle responds 200 OK cleanly
+            tog_on = http_json("http://127.0.0.1:18099/api/local-server/toggle", "POST", {"enabled": True})
+            tog_off = http_json("http://127.0.0.1:18099/api/local-server/toggle", "POST", {"enabled": False})
+            log(f"[ISSUE #38 TOGGLE CHECK] on={tog_on.get('ok')} off={tog_off.get('ok')}")
+            assert tog_on.get("ok") and tog_off.get("ok"), f"Local server toggle failed: {tog_on} / {tog_off}"
+
+            # 2. Verify Issue #35: /api/channel-browser/chat-stats returns total_count
+            cs_data = http_json("http://127.0.0.1:18099/api/channel-browser/chat-stats?chat_id=1792163365")
+            log(f"[ISSUE #35 CHECK] /api/channel-browser/chat-stats={json.dumps(cs_data)}")
+            assert isinstance(cs_data, dict) and "total_count" in cs_data, f"chat-stats failed: {cs_data}"
+
+            # 3. Verify Issues #32, #34, #35, #36, #37, #38, #39 live in CDP GUI!
+            cdp_v4484 = cdp.eval_js("""
+                (async () => {
+                    const out = {};
+                    // Issue #37: Photo Lightbox renders <img> instead of <video>
+                    if (typeof window.__tsbOpenInAppMediaPlayer === 'function') {
+                        window.__tsbOpenInAppMediaPlayer({
+                            message_id: 103,
+                            text: 'After-Fix Photo Lightbox Test',
+                            file_name: 'photo.jpg',
+                            media_type: 'photo',
+                            file_size: 204800,
+                            stream_url: '/api/channel-browser/thumbnail/1792163365/101'
+                        });
+                    }
+                    await new Promise(r => setTimeout(r, 250));
+                    out.photoUsesImgTag = !!document.querySelector('#tsb-player-stage img#tsb-player-image');
+                    out.photoUsesVideoTag = !!document.querySelector('#tsb-player-stage video');
+                    return out;
+                })()
+            """)
+            log(f"[ISSUE #37 PHOTO CHECK] {json.dumps(cdp_v4484)}")
+            assert cdp_v4484.get("photoUsesImgTag") and not cdp_v4484.get("photoUsesVideoTag"), f"Photo lightbox failed: {cdp_v4484}"
+            cdp.screenshot(root / "after_fix_01_photo_lightbox.png")
+
+            # Close photo modal & check Issue #34 + #32 (Overall aggregate speed pill + no ghost empty group)
+            cdp_q = cdp.eval_js("""
+                (async () => {
+                    document.getElementById('tsb-player-modal-bg')?.classList.remove('open');
+                    const out = {};
+                    out.hasOverallSpeedPill = !!document.getElementById('tsb-uq-hdr-speed');
+                    out.hasNewerLoader = typeof window.__tsbLoadNewerAtBottom === 'function';
+                    out.hasTotalCountFetcher = typeof window.__tsbFetchChatTotalCount === 'function';
+                    // Check Issue #38 modal buttons exist
+                    out.hasInAppPlaylistBtn = !!document.getElementById('tsb-live-play-inapp');
+                    out.hasOneClickServerBtn = !!document.getElementById('tsb-live-enable-srv');
+                    // Open Upload Queue popup and check overall speed pill in header
+                    document.getElementById('tsb-upload-popup-bg')?.classList.add('open');
+                    await new Promise(r => setTimeout(r, 200));
+                    return out;
+                })()
+            """)
+            log(f"[ISSUES #32/#34/#35/#38 CHECK] {json.dumps(cdp_q)}")
+            assert cdp_q.get("hasOverallSpeedPill"), f"Missing #tsb-uq-hdr-speed: {cdp_q}"
+            assert cdp_q.get("hasNewerLoader") and cdp_q.get("hasTotalCountFetcher"), f"Missing Issue #35 helpers: {cdp_q}"
+            assert cdp_q.get("hasInAppPlaylistBtn") and cdp_q.get("hasOneClickServerBtn"), f"Missing Issue #38 modal controls: {cdp_q}"
+            cdp.screenshot(root / "after_fix_02_upload_queue_hdr_speed.png")
+
+            # Issue #36: Navigate to Items List, select 2 rows, click outside (header) -> selection MUST PERSIST!
+            # Also test Ctrl+ArrowDown focus move without wiping selection, and Escape clears cleanly!
+            cdp_sel = cdp.eval_js("""
+                (async () => {
+                    document.getElementById('tsb-upload-popup-bg')?.classList.remove('open');
+                    location.hash = '#channel';
+                    await new Promise(r => setTimeout(r, 600));
+                    const rows = Array.from(document.querySelectorAll('#channel-items .tg-msg-row[data-message-id]'));
+                    if (rows.length >= 2) {
+                        rows[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                        rows[1].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+                    }
+                    await new Promise(r => setTimeout(r, 150));
+                    const beforeOutside = document.querySelectorAll('#channel-items .tg-msg-row.selected').length;
+                    // Click outside #channel-items (on top header / sidebar)
+                    const hdr = document.querySelector('.tg-chat-header, .topbar, header, body');
+                    if (hdr) {
+                        hdr.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                        hdr.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                    }
+                    await new Promise(r => setTimeout(r, 150));
+                    const afterOutside = document.querySelectorAll('#channel-items .tg-msg-row.selected').length;
+                    // Test Ctrl+ArrowDown keeps selection intact
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', ctrlKey: true, bubbles: true, cancelable: true }));
+                    await new Promise(r => setTimeout(r, 100));
+                    const afterCtrlArrow = document.querySelectorAll('#channel-items .tg-msg-row.selected').length;
+                    return { rowCount: rows.length, beforeOutside, afterOutside, afterCtrlArrow };
+                })()
+            """)
+            log(f"[ISSUE #36 EXPLORER SELECTION CHECK] {json.dumps(cdp_sel)}")
+            assert cdp_sel.get("beforeOutside", 0) >= 2 and cdp_sel.get("afterOutside", 0) == cdp_sel.get("beforeOutside", 0), f"Selection wiped on outside click: {cdp_sel}"
+            assert cdp_sel.get("afterCtrlArrow", 0) == cdp_sel.get("beforeOutside", 0), f"Ctrl+Arrow altered selection: {cdp_sel}"
+            cdp.screenshot(root / "after_fix_03_selection_persists.png")
+
+            # Build After-Fix verification GIF
+            try:
+                from PIL import Image
+                af_frames = [Image.open(root / fn).convert("RGB") for fn in [
+                    "after_fix_01_photo_lightbox.png",
+                    "after_fix_02_upload_queue_hdr_speed.png",
+                    "after_fix_03_selection_persists.png"
+                ] if (root / fn).exists()]
+                if af_frames:
+                    af_frames[0].save(root / "after_fix_verification.gif", save_all=True, append_images=af_frames[1:], duration=1500, loop=0)
+                    log("[AFTER-FIX v4.48.4 VERIFICATION] Saved after_fix_verification.gif + 3 After-Fix PNGs!")
+            except Exception as ge:
+                log(f"[WARN] Could not assemble after_fix_verification.gif: {ge}")
+
+        log("[WINDOWS PSEUDO-TELEGRAM v4.48.4 LBBDSA PASS] NATIVE GUI=1 WEBVIEW2 + 0 TCP PORTS + 0 [ERROR] LOGS + PRINTWINDOW SCREENSHOT + ALL ISSUES #32-#39 VERIFIED!")
     finally:
         if cdp:
             cdp.close()

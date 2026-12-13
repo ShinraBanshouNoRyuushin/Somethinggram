@@ -486,6 +486,7 @@ private:
         return false;
     }
 
+public:
     static bool is_streaming_only_allowed_route(const std::string& method, const std::string& path) {
         if (method != "GET" && method != "HEAD" && method != "OPTIONS") return false;
         if (path == "/health" || path == "/") return true;
@@ -493,8 +494,13 @@ private:
         if (path.rfind("/dl/", 0) == 0) return true;
         if (path.rfind("/playlist/", 0) == 0) return true;
         if (path.rfind("/thumb/", 0) == 0) return true;
+        // Issue #38: Playlist M3U8 entries point to read-only /api/channel-browser/stream/<chat>/<msg>/<file>
+        // Allow ONLY read-only media stream & thumbnail endpoints (zero auth/config/UI/WS/mutation access!)
+        if (path.rfind("/api/channel-browser/stream/", 0) == 0) return true;
+        if (path.rfind("/api/channel-browser/thumbnail/", 0) == 0) return true;
         return false;
     }
+private:
 
     static bool send_all(socket_t fd, const char* data, size_t len) {
         if (fd == kInvalidSocket) {
@@ -1075,6 +1081,7 @@ private:
         }
         int64_t content_len = (fi->file_size > 0) ? (end - start + 1) : 0;
         std::string mime = fi->mime_type.empty() ? "application/octet-stream" : fi->mime_type;
+        tl_http_status() = status;
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
             << "Content-Type: " << mime << "\r\n"
@@ -1625,6 +1632,25 @@ private:
             return;
         }
 
+        if (req.path == "/api/channel-browser/chat-stats" && req.method == "GET") {
+            int64_t chat_id = 0;
+            try { chat_id = std::stoll(req.query.count("chat_id") ? req.query["chat_id"] : "0"); } catch (...) {}
+            if (chat_id == 0) {
+                send_json(fd, 400, {{"error", "invalid chat_id"}});
+                close_socket(fd);
+                return;
+            }
+            int64_t total_count = 0;
+            std::string err;
+            if (!td_.userbot_get_chat_total_count(chat_id, total_count, err)) {
+                send_json(fd, 200, {{"chat_id", chat_id}, {"total_count", 0}, {"error", err}});
+            } else {
+                send_json(fd, 200, {{"chat_id", chat_id}, {"total_count", total_count}});
+            }
+            close_socket(fd);
+            return;
+        }
+
         if (req.path == "/api/channel-browser/items" && req.method == "GET") {
             int64_t chat_id = 0;
             try { chat_id = std::stoll(req.query.count("chat_id") ? req.query["chat_id"] : "0"); } catch (...) {}
@@ -1638,9 +1664,16 @@ private:
             try { if (req.query.count("limit")) limit = std::stoi(req.query["limit"]); } catch (...) {}
             try { if (req.query.count("offset_id")) offset_id = std::stoll(req.query["offset_id"]); } catch (...) {}
             std::string q = req.query.count("q") ? req.query["q"] : "";
+            std::string direction = req.query.count("direction") ? req.query["direction"] : "";
             json items;
             std::string err;
-            if (!td_.userbot_list_items(chat_id, q, limit, offset_id, items, err)) {
+            bool ok = false;
+            if (direction == "newer" && offset_id > 0 && q.empty()) {
+                ok = td_.userbot_list_items_newer(chat_id, offset_id, limit, items, err);
+            } else {
+                ok = td_.userbot_list_items(chat_id, q, limit, offset_id, items, err);
+            }
+            if (!ok) {
                 send_json(fd, 400, {{"error", err}});
             } else {
                 send_json(fd, 200, items);

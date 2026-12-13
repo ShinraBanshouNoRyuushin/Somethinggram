@@ -1313,11 +1313,24 @@ public:
                     candidates.push_back(-raw_id);                          // basic group
                 }
                 for (int64_t cand : candidates) {
+                    {
+                        std::lock_guard<std::mutex> lk(perf_cache_mu_);
+                        auto fit = failed_chat_lookups_.find(cand);
+                        if (fit != failed_chat_lookups_.end()) {
+                            auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::steady_clock::now() - fit->second).count();
+                            if (age_s < 60) continue;
+                            failed_chat_lookups_.erase(fit);
+                        }
+                    }
                     auto res = send_sync(cid, {{"@type", "getChat"}, {"chat_id", cand}}, 4000);
                     if (res && res->value("@type", "") == "chat") {
                         ch = res;
                         resolved_td_id = cand;
                         break;
+                    } else if (res && res->value("@type", "") == "error" && res->value("code", 0) == 400) {
+                        std::lock_guard<std::mutex> lk(perf_cache_mu_);
+                        failed_chat_lookups_[cand] = std::chrono::steady_clock::now();
                     }
                 }
             } else {
@@ -2630,9 +2643,51 @@ public:
         return !out_bytes.empty();
     }
 
+    // Issue #35: Fetch real total message count for a chat via searchChatMessages(query="", limit=1)
+    bool userbot_get_chat_total_count(int64_t chat_id, int64_t& out_total, std::string& err) {
+        int cid = browser_client_id();
+        if (cid < 0) { err = "TDLib client not connected"; return false; }
+        int64_t td_chat_id = resolve_td_chat_id(chat_id);
+        if (!is_chat_allowed_for_browser(td_chat_id)) { err = "chat_id is not in USERBOT_ALLOWED_CHATS"; return false; }
+        {
+            std::lock_guard<std::mutex> lk(perf_cache_mu_);
+            auto it = chat_total_count_cache_.find(td_chat_id);
+            if (it != chat_total_count_cache_.end()) {
+                auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - it->second.second).count();
+                if (age_s < 30 && it->second.first > 0) {
+                    out_total = it->second.first;
+                    return true;
+                }
+            }
+        }
+        auto res = send_sync(cid, {
+            {"@type", "searchChatMessages"},
+            {"chat_id", td_chat_id},
+            {"query", ""},
+            {"from_message_id", 0},
+            {"offset", 0},
+            {"limit", 1}
+        }, 8000);
+        if (res && res->contains("total_count")) {
+            out_total = res->value("total_count", int64_t{0});
+            std::lock_guard<std::mutex> lk(perf_cache_mu_);
+            chat_total_count_cache_[td_chat_id] = {out_total, std::chrono::steady_clock::now()};
+            return true;
+        }
+        err = res ? res->value("message", "failed to query chat stats") : "searchChatMessages timed out";
+        return false;
+    }
+
+    // Issue #35: Bidirectional newer pagination after jumping to pinned/tagged/searched message
+    bool userbot_list_items_newer(int64_t chat_id, int64_t from_msg_id, int limit,
+                                  json& out_items, std::string& err) {
+        return userbot_list_items_around(chat_id, from_msg_id, limit, out_items, err, true);
+    }
+
     // Instant jump around target_msg_id using TDLib getChatHistory(offset < 0) - 1:1 with Telegram Desktop
     bool userbot_list_items_around(int64_t chat_id, int64_t target_msg_id, int limit,
-                                   json& out_items, std::string& err) {
+                                   json& out_items, std::string& err, bool newer_only = false) {
         int cid = browser_client_id();
         if (cid < 0) { err = "TDLib client not connected"; return false; }
         int64_t td_chat_id = resolve_td_chat_id(chat_id);
@@ -2647,43 +2702,53 @@ public:
             {"@type", "getChatHistory"},
             {"chat_id", td_chat_id},
             {"from_message_id", target_td_mid},
-            {"offset", -half},
+            {"offset", newer_only ? -limit : -half},
             {"limit", limit},
             {"only_local", false}
         }, 12000);
         if (res && res->contains("messages") && (*res)["messages"].is_array()) {
             msgs_arr = (*res)["messages"];
         }
-        // Guarantee target message itself is present even if getChatHistory window shifted
-        bool has_target = false;
-        for (const auto& m : msgs_arr) {
-            if (m.is_object() && (m.value("id", int64_t{0}) >> 20) == target_msg_id) {
-                has_target = true;
-                break;
+        if (newer_only) {
+            json filtered = json::array();
+            for (const auto& m : msgs_arr) {
+                if (m.is_object() && (m.value("id", int64_t{0}) >> 20) > target_msg_id) {
+                    filtered.push_back(m);
+                }
             }
-        }
-        if (!has_target) {
-            auto gm = send_sync(cid, {
-                {"@type", "getMessage"},
-                {"chat_id", td_chat_id},
-                {"message_id", target_td_mid}
-            }, 6000);
-            if (gm && gm->value("@type", "") == "message") {
-                msgs_arr.push_back(*gm);
+            msgs_arr = std::move(filtered);
+        } else {
+            // Guarantee target message itself is present even if getChatHistory window shifted
+            bool has_target = false;
+            for (const auto& m : msgs_arr) {
+                if (m.is_object() && (m.value("id", int64_t{0}) >> 20) == target_msg_id) {
+                    has_target = true;
+                    break;
+                }
             }
-        }
-        // Also fetch older messages right below target if window was thin
-        if (msgs_arr.size() < 10) {
-            auto older = send_sync(cid, {
-                {"@type", "getChatHistory"},
-                {"chat_id", td_chat_id},
-                {"from_message_id", target_td_mid},
-                {"offset", 0},
-                {"limit", half},
-                {"only_local", false}
-            }, 8000);
-            if (older && older->contains("messages") && (*older)["messages"].is_array()) {
-                for (const auto& m : (*older)["messages"]) msgs_arr.push_back(m);
+            if (!has_target) {
+                auto gm = send_sync(cid, {
+                    {"@type", "getMessage"},
+                    {"chat_id", td_chat_id},
+                    {"message_id", target_td_mid}
+                }, 6000);
+                if (gm && gm->value("@type", "") == "message") {
+                    msgs_arr.push_back(*gm);
+                }
+            }
+            // Also fetch older messages right below target if window was thin
+            if (msgs_arr.size() < 10) {
+                auto older = send_sync(cid, {
+                    {"@type", "getChatHistory"},
+                    {"chat_id", td_chat_id},
+                    {"from_message_id", target_td_mid},
+                    {"offset", 0},
+                    {"limit", half},
+                    {"only_local", false}
+                }, 8000);
+                if (older && older->contains("messages") && (*older)["messages"].is_array()) {
+                    for (const auto& m : (*older)["messages"]) msgs_arr.push_back(m);
+                }
             }
         }
 
@@ -4639,7 +4704,7 @@ public:
                 };
             }
             if (ext == "mp4" || ext == "mkv" || ext == "mov" || ext == "webm" || ext == "avi" || ext == "m4v") {
-                // Issue #24: Canonical TDLib inputMessageVideo with real width/height/duration + supports_streaming: true
+                // Issue #33: Exact upstream td_api.tl v1.8.71 schema: inputMessageVideo -> video:inputVideo
                 if (legacy_unwrapped) {
                     return json{
                         {"@type", "inputMessageVideo"},
@@ -4653,15 +4718,19 @@ public:
                 }
                 return json{
                     {"@type", "inputMessageVideo"},
-                    {"video", file_obj},
-                    {"duration", snapshot.duration},
-                    {"width", snapshot.width},
-                    {"height", snapshot.height},
-                    {"supports_streaming", true},
+                    {"video", {
+                        {"@type", "inputVideo"},
+                        {"video", file_obj},
+                        {"duration", snapshot.duration},
+                        {"width", snapshot.width},
+                        {"height", snapshot.height},
+                        {"supports_streaming", true}
+                    }},
                     {"caption", cap_obj}
                 };
             }
             if (ext == "mp3" || ext == "flac" || ext == "ogg" || ext == "wav" || ext == "m4a" || ext == "aac" || ext == "opus") {
+                // Issue #33: Exact upstream td_api.tl v1.8.71 schema: inputMessageAudio -> audio:inputAudio
                 if (legacy_unwrapped) {
                     return json{
                         {"@type", "inputMessageAudio"},
@@ -4672,13 +4741,16 @@ public:
                 }
                 return json{
                     {"@type", "inputMessageAudio"},
-                    {"audio", file_obj},
-                    {"duration", snapshot.duration},
+                    {"audio", {
+                        {"@type", "inputAudio"},
+                        {"audio", file_obj},
+                        {"duration", snapshot.duration}
+                    }},
                     {"caption", cap_obj}
                 };
             }
         }
-        // Default / non-media extensions (.txt, .apk, .pdf, .zip, etc.) ALWAYS use inputMessageDocument
+        // Issue #33: Exact upstream td_api.tl v1.8.71 schema: inputMessageDocument -> document:inputDocument
         if (legacy_unwrapped) {
             return json{
                 {"@type", "inputMessageDocument"},
@@ -4688,8 +4760,11 @@ public:
         }
         return json{
             {"@type", "inputMessageDocument"},
-            {"document", file_obj},
-            {"disable_content_type_detection", false},
+            {"document", {
+                {"@type", "inputDocument"},
+                {"document", file_obj},
+                {"disable_content_type_detection", false}
+            }},
             {"caption", cap_obj}
         };
     }
@@ -4706,10 +4781,22 @@ public:
                 std::chrono::system_clock::now().time_since_epoch()).count();
         };
         const std::string cur_id = snapshot.id;
+        auto is_permanent_upload_error = [](const std::string& m) -> bool {
+            return m.find("InputFile is not specified") != std::string::npos ||
+                   m.find("Unexpected type") != std::string::npos ||
+                   m.find("Failed to parse") != std::string::npos ||
+                   m.find("FILE_TOO_BIG") != std::string::npos ||
+                   m.find("FILE_PARTS_INVALID") != std::string::npos ||
+                   m.find("MEDIA_INVALID") != std::string::npos ||
+                   m.find("MEDIA_EMPTY") != std::string::npos ||
+                   m.find("CHAT_WRITE_FORBIDDEN") != std::string::npos ||
+                   m.find("MESSAGE_ID_INVALID") != std::string::npos;
+        };
         auto schedule_retry_or_fail = [&](const std::string& err_msg) {
             auto rs = cfg_.get_runtime();
             int retry_iv = std::clamp(rs.upload_retry_interval_sec, 3, 600);
             int max_ret = std::clamp(rs.upload_max_retries, 0, 100);
+            const bool permanent = is_permanent_upload_error(err_msg);
             {
                 std::lock_guard<std::mutex> lk(uploads_mu_);
                 for (auto& j : upload_jobs_) {
@@ -4717,10 +4804,11 @@ public:
                         j.retry_count += 1;
                         j.retry_interval_sec = retry_iv;
                         j.error = err_msg;
-                        if (max_ret > 0 && j.retry_count >= max_ret) {
+                        if (permanent || (max_ret > 0 && j.retry_count >= max_ret)) {
                             j.status = "failed";
                             j.next_retry_at = 0;
-                            hub_.log("ERROR", "Upload #" + std::to_string(j.seq) + " (" + j.file_name + ") failed after " + std::to_string(j.retry_count) + " attempts: " + err_msg);
+                            hub_.log("ERROR", "Upload #" + std::to_string(j.seq) + " (" + j.file_name + ") failed" +
+                                     (permanent ? " (permanent error, not retrying): " : (" after " + std::to_string(j.retry_count) + " attempts: ")) + err_msg);
                         } else {
                             j.status = "retrying";
                             j.next_retry_at = now_sec() + retry_iv;
@@ -5869,6 +5957,15 @@ private:
                 });
             } else if (type == "updateMessageContent" || type == "updateMessageEdited" ||
                        type == "updateDeleteMessages" || type == "updateMessageIsPinned") {
+                // Issue #39: TDLib emits updateDeleteMessages(from_cache=true, is_permanent=false) when evicting
+                // older messages from RAM cache. NEVER wipe visible feed items on non-permanent cache evictions!
+                if (type == "updateDeleteMessages") {
+                    const bool from_cache = msg.value("from_cache", false);
+                    const bool is_permanent = msg.value("is_permanent", true);
+                    if (from_cache || !is_permanent) {
+                        continue;
+                    }
+                }
                 int64_t ch_id = msg.value("chat_id", int64_t{0});
                 if (ch_id == 0 && msg.contains("message") && msg["message"].is_object()) {
                     ch_id = msg["message"].value("chat_id", int64_t{0});
@@ -6247,6 +6344,8 @@ private:
     struct CachedThumb { std::string bytes; std::string mime; };
     mutable std::mutex perf_cache_mu_;
     std::unordered_set<int64_t> known_chats_;
+    std::unordered_map<int64_t, std::chrono::steady_clock::time_point> failed_chat_lookups_;
+    std::unordered_map<int64_t, std::pair<int64_t, std::chrono::steady_clock::time_point>> chat_total_count_cache_;
     std::unordered_map<std::string, CachedItems> items_cache_;
     std::unordered_map<std::string, CachedThumb> thumb_cache_;
 };
