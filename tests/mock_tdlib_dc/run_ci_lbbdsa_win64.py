@@ -874,6 +874,15 @@ def main():
                     raise AssertionError(f"ISSUE #13 DNS REBINDING BREACH: returned {resp.status} instead of 403!")
             except urllib.error.HTTPError as he:
                 assert he.code == 403, f"Expected 403 on DNS rebinding Host header, got {he.code}"
+            # Issue #38: Verify read-only /api/channel-browser/stream/ is allowed (NOT 403) on live streaming-only server!
+            st_code_38 = 0
+            try:
+                with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18105/api/channel-browser/stream/1792163365/101/Episode_21.mp4", method="HEAD"), timeout=5) as rr38:
+                    st_code_38 = rr38.status
+            except urllib.error.HTTPError as he38:
+                st_code_38 = he38.code
+            assert st_code_38 != 403, f"Issue #38: Streaming-Only air-gap blocked /api/channel-browser/stream/ with 403! status={st_code_38}"
+            log(f"[ISSUE #38 AIR-GAP PASS] Streaming-Only server allowed read-only /api/channel-browser/stream/ (status={st_code_38}, not 403)")
             log("[ISSUE #13 PASS] Streaming-Only Air-Gap verified live on Windows: /health=200 (auth_access=false), all auth/settings/UI/WS/DNS-rebind routes strictly 403 Forbidden!")
         finally:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(airgap_proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1121,18 +1130,11 @@ def main():
             # =====================================================================
             # v4.48.4 AFTER-FIX LBBDSA VERIFICATION (Issues #32-#39) + SCREENSHOTS
             # =====================================================================
-            # 1. Verify Issue #38: Streaming-Only Local Server allows /api/channel-browser/stream/ (NOT 403/404 blocked by air-gap!)
-            http_json("http://127.0.0.1:18099/api/config/local-server", "POST", {"local_server_enabled": True, "local_server_port": 18105})
-            time.sleep(0.4)
-            st_stream_code = 0
-            try:
-                with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18105/api/channel-browser/stream/1792163365/101/Episode_21.mp4", method="HEAD"), timeout=5) as rr:
-                    st_stream_code = rr.status
-            except urllib.error.HTTPError as he:
-                st_stream_code = he.code
-            http_json("http://127.0.0.1:18099/api/config/local-server", "POST", {"local_server_enabled": False, "local_server_port": 18105})
-            log(f"[ISSUE #38 CHECK] Streaming-Only /api/channel-browser/stream/ status={st_stream_code} (must NOT be 403 Forbidden)")
-            assert st_stream_code != 403, f"Playlist stream URL blocked by streaming-only air-gap: {st_stream_code}"
+            # 1. Verify Issue #38: /api/local-server/toggle responds 200 OK cleanly
+            tog_on = http_json("http://127.0.0.1:18099/api/local-server/toggle", "POST", {"enabled": True})
+            tog_off = http_json("http://127.0.0.1:18099/api/local-server/toggle", "POST", {"enabled": False})
+            log(f"[ISSUE #38 TOGGLE CHECK] on={tog_on.get('ok')} off={tog_off.get('ok')}")
+            assert tog_on.get("ok") and tog_off.get("ok"), f"Local server toggle failed: {tog_on} / {tog_off}"
 
             # 2. Verify Issue #35: /api/channel-browser/chat-stats returns total_count
             cs_data = http_json("http://127.0.0.1:18099/api/channel-browser/chat-stats?chat_id=1792163365")

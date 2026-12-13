@@ -4926,10 +4926,10 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
                 enBtn.disabled = true;
                 enBtn.textContent = 'Starting Local Server…';
                 try {
-                  const r2 = await fetch('/api/config/local-server', {
+                  const r2 = await fetch('/api/local-server/toggle', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ local_server_enabled: true })
+                    body: JSON.stringify({ enabled: true })
                   });
                   const d2 = r2.ok ? await r2.json() : {};
                   if (d2.local_server_running) {
