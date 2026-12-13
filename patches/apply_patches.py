@@ -32,12 +32,12 @@ def patch_prepare_stop_stage(tdesktop_dir: pathlib.Path) -> None:
         print('[OK] prepare.py stage-stop hook already applied')
         return
 
-    anchor = "            writeCacheKey(stage)"
+    anchor = "        writeCacheKey(stage)"
     if anchor not in text:
         raise RuntimeError('Could not locate writeCacheKey(stage) anchor in prepare.py')
 
     replacement = (
-        "            writeCacheKey(stage)\n"
+        "        writeCacheKey(stage)\n"
         f"        {marker}\n"
         "        stopAfter = os.environ.get('TSB_STOP_AFTER_STAGE', '').strip()\n"
         "        if stopAfter and stage['name'] == stopAfter:\n"
