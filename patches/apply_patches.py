@@ -24,7 +24,7 @@ def verify_upstream_commit(tdesktop_dir: pathlib.Path, expected_sha: str) -> Non
 
 
 def patch_prepare_stop_stage(tdesktop_dir: pathlib.Path) -> None:
-    """Adds TSB_STOP_AFTER_STAGE env var support and live weighted IST ETA reporting to prepare.py."""
+    """Adds TSB_STOP_AFTER_STAGE env var support, live weighted IST ETA reporting, and periodic heartbeat."""
     prep = tdesktop_dir / 'Telegram' / 'build' / 'prepare' / 'prepare.py'
     text = prep.read_text(encoding='utf-8')
     marker = '# [TSB_STOP_AFTER_STAGE_AND_ETA_HOOK]'
@@ -32,14 +32,24 @@ def patch_prepare_stop_stage(tdesktop_dir: pathlib.Path) -> None:
         print('[OK] prepare.py stage-stop & ETA hook already applied')
         return
 
-    anchor = "        writeCacheKey(stage)"
-    if anchor not in text:
+    anchor_done = "        writeCacheKey(stage)"
+    anchor_build = "        print('BUILDING:')"
+    anchor_skip = (
+        "        if checkResult == 'Good':\n"
+        "            print('SKIPPING')\n"
+        "            continue"
+    )
+    if anchor_done not in text:
         raise RuntimeError('Could not locate writeCacheKey(stage) anchor in prepare.py')
+    if anchor_build not in text:
+        raise RuntimeError("Could not locate print('BUILDING:') anchor in prepare.py")
 
     eta_helper = """
 # [TSB_ETA_TRACKER_INIT]
-import time as _tsb_time
+import atexit as _tsb_atexit
 import datetime as _tsb_dt
+import threading as _tsb_threading
+import time as _tsb_time
 
 _TSB_START_TS = _tsb_time.time()
 _TSB_STAGE_WEIGHTS = {
@@ -54,51 +64,145 @@ _TSB_STAGE_WEIGHTS = {
     'wallet-engine': 1.0, 'tinyasr': 1.0, 'tinylid': 1.0, 'tmath': 1.0,
     'tmarkdown': 1.0, 'tdesktop_rust': 8.0,
 }
+_TSB_LOCK = _tsb_threading.Lock()
+_TSB_STOP_EVENT = _tsb_threading.Event()
+_TSB_HEARTBEAT_THREAD = None
 _TSB_DONE_WEIGHT = 0.0
+_TSB_BUILT_WEIGHT = 0.0
 _TSB_DONE_COUNT = 0
 _TSB_STAGE_LAST_TS = _TSB_START_TS
+_TSB_ACTIVE_STAGE = None
+_TSB_ACTIVE_STAGE_START = _TSB_START_TS
+_TSB_ALL_STAGES = []
 
 def _tsb_stage_weight(name):
     if name.startswith('qt_'):
         return 75.0
     return _TSB_STAGE_WEIGHTS.get(name, 2.0)
 
-def _tsb_emit_eta(stage_name, all_stages):
-    global _TSB_DONE_WEIGHT, _TSB_DONE_COUNT, _TSB_STAGE_LAST_TS
-    now = _tsb_time.time()
-    stage_sec = max(0.0, now - _TSB_STAGE_LAST_TS)
-    _TSB_STAGE_LAST_TS = now
-    elapsed_sec = max(1.0, now - _TSB_START_TS)
-
+def _tsb_target_names(all_stages):
     stop_after = os.environ.get('TSB_STOP_AFTER_STAGE', '').strip()
-    target_names = []
+    names = []
     for st in all_stages:
         n = st['name']
-        target_names.append(n)
+        names.append(n)
         if stop_after and n == stop_after:
             break
+    return names
 
-    total_weight = sum(_tsb_stage_weight(n) for n in target_names) or 1.0
-    _TSB_DONE_WEIGHT += _tsb_stage_weight(stage_name)
-    _TSB_DONE_COUNT += 1
-    pct = min(100.0, (_TSB_DONE_WEIGHT / total_weight) * 100.0)
-    rem_weight = max(0.0, total_weight - _TSB_DONE_WEIGHT)
+def _tsb_fmt_hms(sec):
+    m, s = divmod(max(0, int(sec)), 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}h {m:02d}m {s:02d}s"
 
-    pace = (elapsed_sec / 60.0) / max(_TSB_DONE_WEIGHT, 0.5)
-    pace = max(0.5, min(2.5, pace))
-    rem_sec = int(rem_weight * pace * 60.0)
+def _tsb_fmt_hm(sec):
+    m = max(0, int(sec)) // 60
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m"
 
-    ist = _tsb_dt.timezone(_tsb_dt.timedelta(hours=5, minutes=30))
-    eta_ist = _tsb_dt.datetime.fromtimestamp(now + rem_sec, tz=ist).strftime('%H:%M IST')
-    el_m, el_s = divmod(int(elapsed_sec), 60)
-    el_h, el_m = divmod(el_m, 60)
-    rm_m = rem_sec // 60
-    rm_h, rm_m = divmod(rm_m, 60)
+def _tsb_compute_pace(elapsed_sec, active_stage_sec=0.0):
+    if _TSB_BUILT_WEIGHT >= 0.5:
+        pace = (elapsed_sec / 60.0) / _TSB_BUILT_WEIGHT
+    elif active_stage_sec > 0.0 and _TSB_ACTIVE_STAGE:
+        pace = max(1.0, (active_stage_sec / 60.0) / max(_tsb_stage_weight(_TSB_ACTIVE_STAGE), 1.0))
+    else:
+        pace = 1.0
+    return max(0.5, min(2.5, pace))
+
+def _tsb_stop_heartbeat():
+    global _TSB_ACTIVE_STAGE
+    with _TSB_LOCK:
+        _TSB_ACTIVE_STAGE = None
+    _TSB_STOP_EVENT.set()
+
+_tsb_atexit.register(_tsb_stop_heartbeat)
+
+def _tsb_heartbeat_loop():
+    try:
+        interval = max(1, int(os.environ.get('TSB_ETA_HEARTBEAT_SEC', '300').strip() or '300'))
+    except Exception:
+        interval = 300
+    while not _TSB_STOP_EVENT.wait(interval):
+        with _TSB_LOCK:
+            active = _TSB_ACTIVE_STAGE
+            if not active:
+                continue
+            now = _tsb_time.time()
+            stage_sec = max(0.0, now - _TSB_ACTIVE_STAGE_START)
+            elapsed_sec = max(1.0, now - _TSB_START_TS)
+            target_names = _tsb_target_names(_TSB_ALL_STAGES)
+            total_weight = sum(_tsb_stage_weight(n) for n in target_names) or 1.0
+            active_w = _tsb_stage_weight(active)
+            pace = _tsb_compute_pace(elapsed_sec, stage_sec)
+            est_active_done = min(active_w * 0.95, (stage_sec / 60.0) / pace)
+            effective_done = min(total_weight, _TSB_DONE_WEIGHT + est_active_done)
+            pct = min(99.9, (effective_done / total_weight) * 100.0)
+            rem_weight = max(0.0, total_weight - effective_done)
+            rem_sec = int(rem_weight * pace * 60.0)
+            ist = _tsb_dt.timezone(_tsb_dt.timedelta(hours=5, minutes=30))
+            eta_ist = _tsb_dt.datetime.fromtimestamp(now + rem_sec, tz=ist).strftime('%H:%M IST')
+            done_cnt = _TSB_DONE_COUNT
+            total_cnt = len(target_names)
+        line = (
+            f"[TSB ETA HEARTBEAT] Building {active} ({_tsb_fmt_hms(stage_sec)}) | "
+            f"Job Progress: {pct:.1f}% ({done_cnt}/{total_cnt}) | "
+            f"Elapsed: {_tsb_fmt_hms(elapsed_sec)} | "
+            f"Est. Remaining: ~{_tsb_fmt_hm(rem_sec)} | Projected Finish: {eta_ist}"
+        )
+        print(line, flush=True)
+
+def _tsb_mark_skipped(stage_name):
+    global _TSB_DONE_WEIGHT, _TSB_DONE_COUNT
+    with _TSB_LOCK:
+        _TSB_DONE_WEIGHT += _tsb_stage_weight(stage_name)
+        _TSB_DONE_COUNT += 1
+
+def _tsb_begin_stage(stage_name, all_stages):
+    global _TSB_ACTIVE_STAGE, _TSB_ACTIVE_STAGE_START, _TSB_ALL_STAGES, _TSB_HEARTBEAT_THREAD
+    with _TSB_LOCK:
+        _TSB_ACTIVE_STAGE = stage_name
+        _TSB_ACTIVE_STAGE_START = _tsb_time.time()
+        _TSB_ALL_STAGES = all_stages
+        if _TSB_HEARTBEAT_THREAD is None or not _TSB_HEARTBEAT_THREAD.is_alive():
+            _TSB_STOP_EVENT.clear()
+            _TSB_HEARTBEAT_THREAD = _tsb_threading.Thread(
+                target=_tsb_heartbeat_loop, name='tsb-eta-heartbeat', daemon=True
+            )
+            _TSB_HEARTBEAT_THREAD.start()
+
+def _tsb_emit_eta(stage_name, all_stages):
+    global _TSB_DONE_WEIGHT, _TSB_BUILT_WEIGHT, _TSB_DONE_COUNT, _TSB_STAGE_LAST_TS, _TSB_ACTIVE_STAGE
+    with _TSB_LOCK:
+        now = _tsb_time.time()
+        stage_sec = max(0.0, now - _TSB_ACTIVE_STAGE_START)
+        _TSB_STAGE_LAST_TS = now
+        _TSB_ACTIVE_STAGE = None
+        elapsed_sec = max(1.0, now - _TSB_START_TS)
+
+        target_names = _tsb_target_names(all_stages)
+        total_weight = sum(_tsb_stage_weight(n) for n in target_names) or 1.0
+        w = _tsb_stage_weight(stage_name)
+        _TSB_DONE_WEIGHT += w
+        _TSB_BUILT_WEIGHT += w
+        _TSB_DONE_COUNT += 1
+        pct = min(100.0, (_TSB_DONE_WEIGHT / total_weight) * 100.0)
+        rem_weight = max(0.0, total_weight - _TSB_DONE_WEIGHT)
+
+        pace = _tsb_compute_pace(elapsed_sec)
+        rem_sec = int(rem_weight * pace * 60.0)
+
+        ist = _tsb_dt.timezone(_tsb_dt.timedelta(hours=5, minutes=30))
+        eta_ist = _tsb_dt.datetime.fromtimestamp(now + rem_sec, tz=ist).strftime('%H:%M IST')
+        el_h, el_m_rem = divmod(int(elapsed_sec), 3600)
+        el_m = el_m_rem // 60
+        done_cnt = _TSB_DONE_COUNT
+        total_cnt = len(target_names)
+
     line = (
         f"[TSB ETA] Done {stage_name} ({int(stage_sec)}s) | "
-        f"Job Progress: {pct:.1f}% ({_TSB_DONE_COUNT}/{len(target_names)}) | "
-        f"Elapsed: {el_h:02d}h {el_m:02d}m {el_s:02d}s | "
-        f"Est. Remaining: ~{rm_h}h {rm_m:02d}m | Projected Finish: {eta_ist}"
+        f"Job Progress: {pct:.1f}% ({done_cnt}/{total_cnt}) | "
+        f"Elapsed: {_tsb_fmt_hms(elapsed_sec)} | "
+        f"Est. Remaining: ~{_tsb_fmt_hm(rem_sec)} | Projected Finish: {eta_ist}"
     )
     print(line, flush=True)
 
@@ -113,28 +217,46 @@ def _tsb_emit_eta(stage_name, all_stages):
                     sf.write('| :--- | ---: | ---: | ---: | ---: | ---: |\\n')
                 sf.write(
                     f"| `{stage_name}` | {int(stage_sec)}s | {pct:.1f}% | "
-                    f"{el_h:02d}h {el_m:02d}m | ~{rm_h}h {rm_m:02d}m | **{eta_ist}** |\\n"
+                    f"{el_h:02d}h {el_m:02d}m | ~{_tsb_fmt_hm(rem_sec)} | **{eta_ist}** |\\n"
                 )
         except Exception:
             pass
 """
 
-    replacement = (
+    if anchor_skip in text:
+        text = text.replace(
+            anchor_skip,
+            "        if checkResult == 'Good':\n"
+            "            print('SKIPPING')\n"
+            "            _tsb_mark_skipped(stage['name'])\n"
+            "            continue",
+            1,
+        )
+
+    text = text.replace(
+        anchor_build,
+        "        print('BUILDING:')\n"
+        "        _tsb_begin_stage(stage['name'], stages)",
+        1,
+    )
+
+    replacement_done = (
         "        writeCacheKey(stage)\n"
         f"        {marker}\n"
         "        _tsb_emit_eta(stage['name'], stages)\n"
         "        stopAfter = os.environ.get('TSB_STOP_AFTER_STAGE', '').strip()\n"
         "        if stopAfter and stage['name'] == stopAfter:\n"
+        "            _tsb_stop_heartbeat()\n"
         "            print(f'[TSB] Cleanly stopping after stage: {stopAfter}')\n"
         "            return"
     )
-    text = text.replace(anchor, replacement, 1)
+    text = text.replace(anchor_done, replacement_done, 1)
     if 'import os\n' in text:
         text = text.replace('import os\n', 'import os\n' + eta_helper + '\n', 1)
     else:
         text = eta_helper + '\n' + text
     prep.write_text(text, encoding='utf-8')
-    print('[OK] Patched prepare.py with TSB_STOP_AFTER_STAGE & live IST ETA hook')
+    print('[OK] Patched prepare.py with TSB_STOP_AFTER_STAGE, live IST ETA & periodic heartbeat')
 
 
 def patch_msvc_hardening(tdesktop_dir: pathlib.Path) -> None:
