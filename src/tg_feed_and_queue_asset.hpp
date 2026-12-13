@@ -2844,7 +2844,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
         const midKey = String(it.message_id);
         const rxSig = Array.isArray(it.reactions) ? it.reactions.map(r => r.emoji + r.count).join(',') : '';
         const rmSig = (it.rich_message && Array.isArray(it.rich_message.blocks)) ? ('rm:' + it.rich_message.blocks.length) : '';
-        const rowSig = `${it.text || ''}|${it.edit_date || 0}|${it.reply_count || 0}|${it.views || 0}|${rxSig}|${it.file_name || ''}|${rmSig}|r:${it.reply_to_message_id || 0}:${it.reply_to_preview || ''}`;
+        const rowSig = `${it.text || ''}|${it.edit_date || 0}|${it.reply_count || 0}|${it.views || 0}|${rxSig}|${it.file_name || ''}|${it.file_size || 0}|${it.duration || 0}|${it.mime_type || ''}|th:${it.has_thumbnail === false ? 0 : 1}|rev:${it._syncRev || 0}|${rmSig}|r:${it.reply_to_message_id || 0}:${it.reply_to_preview || ''}`;
         const cachedRow = existingRowMap.get(midKey);
         if (cachedRow && cachedRow.dataset.tsbSig === rowSig) {
           frag.appendChild(cachedRow);
@@ -2893,7 +2893,12 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
           const szBytes = it.file_size || it.size || 0;
           const szStr = szBytes ? fmtBytes(szBytes) : '';
           const fallbackUri = makeExtThumbDataUri(it);
-          const tUrl = it.thumbnail_url || it.thumb_url || '';
+          const rawTUrl = it.thumbnail_url || it.thumb_url || '';
+          const thumbBust = it._syncRev || it.edit_date || 0;
+          const tUrl = (rawTUrl && thumbBust)
+            ? (rawTUrl + (rawTUrl.includes('?') ? '&' : '?') + 'v=' + encodeURIComponent(String(thumbBust)))
+            : rawTUrl;
+          const hasThumbFlag = (it.has_thumbnail !== false && it.has_thumb !== false);
 
           row.classList.add('tg-bubble-card');
           if (isPhoto) row.classList.add('is-photo');
@@ -2938,7 +2943,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
             img.loading = 'lazy';
             img.decoding = 'async';
             img.alt = it.file_name || 'photo';
-            img.src = (tUrl && it.has_thumb !== false) ? tUrl : fallbackUri;
+            img.src = (tUrl && hasThumbFlag) ? tUrl : fallbackUri;
             img.onerror = function() {
               if (this.dataset.tsbFallbackApplied) return;
               this.dataset.tsbFallbackApplied = '1';
@@ -2959,7 +2964,7 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
             img.loading = 'lazy';
             img.decoding = 'async';
             img.alt = it.file_name || 'video';
-            img.src = (tUrl && it.has_thumb !== false) ? tUrl : fallbackUri;
+            img.src = (tUrl && hasThumbFlag) ? tUrl : fallbackUri;
             img.onerror = function() {
               if (this.dataset.tsbFallbackApplied) return;
               this.dataset.tsbFallbackApplied = '1';
@@ -6103,14 +6108,26 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
     openTelegramContextMenu(e, it);
   }, true);
 
-  // Issue #27 & #44: Telegram Desktop-grade surgical single-message live update with 350ms per-message dedup guard
+  // Issue #27, #44 & #48: Telegram Desktop-grade surgical single-message live update with
+  // trailing-coalescing debounce (never drops final updateMessageContent/updateMessageEdited),
+  // updates BOTH tgMasterItems AND tgSearchResults, and busts cached thumbnail URLs in-place!
   const __tsbSingleSyncDedup = new Map();
+  const __tsbSingleSyncTrailing = new Map();
   async function syncSingleMessageInPlace(chatId, messageId) {
     if (!chatId || !messageId) return;
     const dedupKey = `${chatId}:${messageId}`;
     const nowTs = Date.now();
     const prevTs = __tsbSingleSyncDedup.get(dedupKey) || 0;
-    if (nowTs - prevTs < 350) return;
+    if (nowTs - prevTs < 300) {
+      if (!__tsbSingleSyncTrailing.has(dedupKey)) {
+        const tmr = setTimeout(() => {
+          __tsbSingleSyncTrailing.delete(dedupKey);
+          syncSingleMessageInPlace(chatId, messageId);
+        }, 320);
+        __tsbSingleSyncTrailing.set(dedupKey, tmr);
+      }
+      return;
+    }
     __tsbSingleSyncDedup.set(dedupKey, nowTs);
     try {
       const r = await _origFetch(`/api/channel-browser/item?chat_id=${encodeURIComponent(chatId)}&message_id=${encodeURIComponent(messageId)}`);
@@ -6122,6 +6139,13 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       const fresh = d && d.item ? d.item : null;
       if (!fresh || !fresh.message_id) return;
       const mid = Number(fresh.message_id);
+      const revTs = Date.now();
+      fresh._syncRev = revTs;
+      if (fresh.thumbnail_url) {
+        const baseT = String(fresh.thumbnail_url).split('?')[0];
+        __tsbFailedThumbUrls.delete(fresh.thumbnail_url);
+        __tsbFailedThumbUrls.delete(baseT);
+      }
       tgItemCache.set(mid, fresh);
       const idx = (tgMasterItems || []).findIndex(x => Number(x.message_id) === mid);
       if (idx >= 0) {
@@ -6129,18 +6153,41 @@ inline constexpr char kTgFeedAndQueueJsBuf[] = R"TSBTG(
       } else if (!__tsbInHistoryWindow) {
         tgMasterItems.unshift(fresh);
       }
+      // Issue #48: Also update tgSearchResults in-place so active search/hashtag views repaint immediately without chat switch!
+      if (Array.isArray(tgSearchResults)) {
+        const sIdx = tgSearchResults.findIndex(x => Number(x.message_id) === mid);
+        if (sIdx >= 0) {
+          tgSearchResults[sIdx] = fresh;
+        }
+      }
       const feed = document.getElementById('channel-items');
       const prevScroll = feed ? feed.scrollTop : 0;
       if (typeof applyLiveFilterSortAndRender === 'function') {
         applyLiveFilterSortAndRender(true);
         if (feed) feed.scrollTop = prevScroll;
       }
-      // Also surgically refresh matching search result row thumbnail & snippet if visible
+      if (typeof renderDetailsInspector === 'function') {
+        try { renderDetailsInspector(); } catch (_) {}
+      }
+      // Also surgically refresh matching sidebar search result row thumbnail & snippet if visible
       document.querySelectorAll(`.tsb-srch-row[data-mid="${mid}"], [data-search-mid="${mid}"]`).forEach(row => {
         const sn = row.querySelector('.tsb-srch-snip, .tsb-srch-text');
         if (sn) sn.textContent = (fresh.text || fresh.caption || fresh.file_name || '').slice(0, 120);
-        const th = row.querySelector('img.tsb-srch-thumb');
-        if (th && fresh.thumbnail_url) th.src = fresh.thumbnail_url + (fresh.thumbnail_url.includes('?') ? '&' : '?') + 'v=' + Date.now();
+        const th = row.querySelector('img.tsb-srch-row-thumb, img.tsb-srch-thumb');
+        if (fresh.thumbnail_url && fresh.has_thumbnail !== false) {
+          const busted = fresh.thumbnail_url + (fresh.thumbnail_url.includes('?') ? '&' : '?') + 'v=' + revTs;
+          if (th) {
+            th.src = busted;
+          } else if (sn && sn.parentElement) {
+            const newImg = document.createElement('img');
+            newImg.className = 'tsb-srch-row-thumb';
+            newImg.src = busted;
+            newImg.loading = 'lazy';
+            newImg.alt = '';
+            newImg.onerror = function() { this.remove(); };
+            sn.parentElement.insertBefore(newImg, sn);
+          }
+        }
       });
     } catch (_) {}
   }

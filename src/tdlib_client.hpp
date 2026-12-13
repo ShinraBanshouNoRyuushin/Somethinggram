@@ -2211,18 +2211,58 @@ public:
         int cid = browser_client_id();
         if (cid < 0) { err = "TDLib client not connected"; return false; }
         int64_t td_chat_id = resolve_td_chat_id(chat_id);
-        json req = {
-            {"@type", "editMessageText"},
+        int64_t td_msg_id = msg_id << 20;
+
+        // v4.48.6 Issue #49: Inspect message content type via getMessage so media messages
+        // (messageVideo, messageDocument, messagePhoto, messageAudio, messageAnimation, etc.)
+        // call TDLib editMessageCaption instead of editMessageText (which fails with HTTP 400
+        // "There is no text in the message to edit").
+        bool is_media_msg = false;
+        auto cur_msg = send_sync(cid, {
+            {"@type", "getMessage"},
             {"chat_id", td_chat_id},
-            {"message_id", msg_id << 20},
-            {"input_message_content", {
-                {"@type", "inputMessageText"},
-                {"text", make_formatted_text(text, entities)}
-            }}
+            {"message_id", td_msg_id}
+        }, 4000);
+        if (cur_msg && cur_msg->value("@type", "") == "message" &&
+            cur_msg->contains("content") && (*cur_msg)["content"].is_object()) {
+            const std::string ctype = (*cur_msg)["content"].value("@type", "");
+            if (!ctype.empty() && ctype != "messageText") {
+                is_media_msg = true;
+            }
+        }
+
+        auto make_caption_req = [&]() {
+            return json{
+                {"@type", "editMessageCaption"},
+                {"chat_id", td_chat_id},
+                {"message_id", td_msg_id},
+                {"caption", make_formatted_text(text, entities)}
+            };
         };
-        auto res = send_sync(cid, req, 10000);
+        auto make_text_req = [&]() {
+            return json{
+                {"@type", "editMessageText"},
+                {"chat_id", td_chat_id},
+                {"message_id", td_msg_id},
+                {"input_message_content", {
+                    {"@type", "inputMessageText"},
+                    {"text", make_formatted_text(text, entities)}
+                }}
+            };
+        };
+
+        auto res = send_sync(cid, is_media_msg ? make_caption_req() : make_text_req(), 10000);
+        if (res && res->value("@type", "") == "error") {
+            const std::string em = res->value("message", "");
+            if (!is_media_msg && em.find("no text in the message") != std::string::npos) {
+                res = send_sync(cid, make_caption_req(), 10000);
+            } else if (is_media_msg && em.find("no caption") != std::string::npos) {
+                res = send_sync(cid, make_text_req(), 10000);
+            }
+        }
         if (!res || res->value("@type", "") == "error") {
-            err = res ? res->value("message", "editMessageText failed") : "editMessageText timed out";
+            err = res ? res->value("message", is_media_msg ? "editMessageCaption failed" : "editMessageText failed")
+                      : (is_media_msg ? "editMessageCaption timed out" : "editMessageText timed out");
             return false;
         }
         return true;
@@ -2284,7 +2324,7 @@ public:
         }
         invalidate_items_cache();
         hub_.log("INFO", "Replaced attachment on message #" + std::to_string(msg_id) + " with " + tmp.file_name);
-        hub_.broadcast_event("tg_sync", {{"kind", "updateMessageContent"}, {"chat_id", to_positive_chat_id(td_chat_id)}, {"td_chat_id", td_chat_id}});
+        hub_.broadcast_event("tg_sync", {{"kind", "updateMessageContent"}, {"chat_id", to_positive_chat_id(td_chat_id)}, {"td_chat_id", td_chat_id}, {"message_id", msg_id}});
         return true;
     }
 
@@ -2889,6 +2929,7 @@ public:
                 if (media_h > 0) item["media_height"] = media_h;
                 if (thumb_w > 0) item["thumbnail_width"] = thumb_w;
                 if (thumb_h > 0) item["thumbnail_height"] = thumb_h;
+                item["has_thumbnail"] = (thumb_w > 0 && thumb_h > 0) || (m.contains("content") && m["content"].is_object() && m["content"].value("@type", "") == "messagePhoto");
                 item["stream_url"] = "/api/channel-browser/stream/" + std::to_string(pos_id) + "/" + std::to_string(msg_id) + "/" + fi->file_name;
                 item["download_url"] = "/api/channel-browser/download/" + std::to_string(pos_id) + "/" + std::to_string(msg_id) + "/" + fi->file_name;
                 item["thumbnail_url"] = "/api/channel-browser/thumbnail/" + std::to_string(pos_id) + "/" + std::to_string(msg_id);
@@ -4529,7 +4570,7 @@ public:
                 }
             }
             broadcast_upload_sync(was_done || reupload_reset);
-        } else if (is_up_active) {
+        } else if (is_up_active && lpath.find("tsb_vthumb_") == std::string::npos) {
             static std::mutex unmatched_mu;
             static std::unordered_set<int> unmatched_logged;
             bool log_it = false;

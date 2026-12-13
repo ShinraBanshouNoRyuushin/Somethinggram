@@ -169,7 +169,7 @@ int main() {
         auto j = rs.to_json();
         assert(j.value("local_server_enabled", false) == true);
         assert(!j.contains("net_iface_general"));
-        assert(std::string(tsb::kVersionString) == "4.48.5-cpp23-tdlib");
+        assert(std::string(tsb::kVersionString) == "4.48.6-cpp23-tdlib");
     }
     std::cout << "[PASS] 12. v4.48.1 RuntimeSettings (local_server_enabled=true default (hardened loopback read-only), no general_interface, version 4.48.1)\n";
 

@@ -88,7 +88,22 @@ jobs:
             -lws2_32 -liphlpapi -lpsapi -lshell32 -lole32 -luuid -luser32 -lgdi32 -ldwmapi -lcomdlg32 -lbcrypt -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs `
             -o tsb-cpp-.exe
 
-          python -m pip install --quiet pillow
+          python -m pip install --quiet pillow imageio-ffmpeg
+          @'
+          #include "src/video_thumb_extractor.hpp"
+          #include <iostream>
+          int main(int argc, char** argv) {
+              if (argc < 2) return 2;
+              tsb::ExtractedVideoThumb out;
+              bool ok = tsb::extract_video_thumbnail_jpeg(argv[1], out);
+              std::cout << "ok=" << (ok ? 1 : 0) << " path=" << out.thumb_path
+                        << " w=" << out.thumb_width << " h=" << out.thumb_height
+                        << " dur=" << out.video_duration_sec << "\n";
+              return ok ? 0 : 1;
+          }
+          '@ | Set-Content build\thumb_probe_v4486.cpp -Encoding UTF8
+          g++ -std=c++23 -O2 -I. -Ithird_party -static -static-libgcc -static-libstdc++ build\thumb_probe_v4486.cpp -o build\thumb_probe_v4486.exe -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs -lole32 -loleaut32 -luuid
+          if ($LASTEXITCODE -ne 0) { throw "thumb_probe_v4486 build failed" }
           python tests/mock_tdlib_dc/run_ci_lbbdsa_win64.py
 
           $lingering = Get-Process -Name "tsb-cpp-" -ErrorAction SilentlyContinue

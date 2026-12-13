@@ -723,7 +723,14 @@ public:
 
             g_gui.server_ready = true;
             navigate_if_ready();
-            if (g_gui.hub) g_gui.hub->log("INFO", "Native Win32 WebView2 Control Room initialized via in-process IPC (0 open TCP ports).");
+            if (g_gui.hub) {
+                const bool srv_on = g_gui.server && g_gui.server->is_running();
+                if (srv_on) {
+                    g_gui.hub->log("INFO", "Native Win32 WebView2 Control Room initialized via in-process IPC (Streaming-Only Loopback Server active on 127.0.0.1:" + std::to_string(g_gui.port) + ").");
+                } else {
+                    g_gui.hub->log("INFO", "Native Win32 WebView2 Control Room initialized via in-process IPC (0 open TCP ports).");
+                }
+            }
         }
         return S_OK;
     }
