@@ -28,6 +28,8 @@ target_include_directories(lib_telestream
 if (MSVC)
     target_compile_options(lib_telestream PRIVATE
         /std:c++latest
+        /Zc:__cplusplus
+        /permissive-
         /EHsc
         /GS
         /guard:cf
