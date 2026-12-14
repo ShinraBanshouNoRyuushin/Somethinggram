@@ -306,16 +306,18 @@ def _tsb_emit_eta(stage_name, all_stages):
 
 
 def patch_msvc_hardening(tdesktop_dir: pathlib.Path) -> None:
-    """Enforces MSVC anti-exploit hardening flags (/guard:cf, /DYNAMICBASE, /HIGHENTROPYVA, /NXCOMPAT, /CETCOMPAT, /GS)."""
+    """Enforces MSVC anti-exploit hardening flags & links isolated /std:c++latest lib_telestream into Telegram.exe."""
     cmake_file = tdesktop_dir / 'Telegram' / 'CMakeLists.txt'
     text = cmake_file.read_text(encoding='utf-8')
     marker = '# [TSB_MSVC_SECURITY_HARDENING]'
     if marker in text:
-        print('[OK] Telegram/CMakeLists.txt MSVC security hardening already applied')
+        print('[OK] Telegram/CMakeLists.txt MSVC security hardening & lib_telestream already applied')
         return
 
     block = f"""
 {marker}
+add_subdirectory(SourceFiles/telestream)
+target_link_libraries(Telegram PRIVATE lib_telestream)
 if (MSVC)
     target_compile_options(Telegram PRIVATE /GS /guard:cf)
     target_link_options(Telegram PRIVATE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT)
@@ -323,17 +325,61 @@ if (MSVC)
 endif()
 """
     cmake_file.write_text(text + block, encoding='utf-8')
-    print('[OK] Patched Telegram/CMakeLists.txt with MSVC security hardening & telestream include path')
+    print('[OK] Patched Telegram/CMakeLists.txt with MSVC security hardening & lib_telestream')
 
 
 def stage_telestream_module(tdesktop_dir: pathlib.Path) -> None:
+    import shutil
     src = ROOT / 'telestream'
     dst = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'telestream'
-    dst.mkdir(parents=True, exist_ok=True)
-    for item in src.iterdir():
-        if item.is_file():
-            (dst / item.name).write_bytes(item.read_bytes())
-    print(f'[OK] Staged telestream/ headers into {dst}')
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+    count = sum(1 for _ in dst.rglob('*') if _.is_file())
+    print(f'[OK] Staged telestream/ module tree ({count} files) into {dst}')
+
+
+def patch_tsb_lifecycle_hooks(tdesktop_dir: pathlib.Path) -> None:
+    """Surgically hooks ONLY main.cpp and core/sandbox.cpp (2 .cpp files) so warm sccache stays >99% intact."""
+    # 1. Hook Telegram/SourceFiles/main.cpp
+    main_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'main.cpp'
+    mtxt = main_cpp.read_text(encoding='utf-8')
+    if 'tsb_bootstrap.hpp' not in mtxt:
+        inc_anchor = '#include "core/launcher.h"'
+        run_anchor = 'const auto launcher = Core::Launcher::Create(argc, argv);'
+        if inc_anchor not in mtxt or run_anchor not in mtxt:
+            raise RuntimeError('Could not locate expected anchors in Telegram/SourceFiles/main.cpp')
+        mtxt = mtxt.replace(inc_anchor, inc_anchor + '\n#include "telestream/tsb_bootstrap.hpp"', 1)
+        mtxt = mtxt.replace(
+            run_anchor,
+            'TeleStream::Bootstrap::ScopedRuntime tsb_runtime(argc, argv);\n\t' + run_anchor,
+            1,
+        )
+        main_cpp.write_text(mtxt, encoding='utf-8')
+        print('[OK] Hooked TeleStream::Bootstrap::ScopedRuntime into Telegram/SourceFiles/main.cpp')
+
+    # 2. Hook Telegram/SourceFiles/core/sandbox.cpp
+    sb_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'core' / 'sandbox.cpp'
+    stxt = sb_cpp.read_text(encoding='utf-8')
+    if 'tsb_bootstrap.hpp' not in stxt:
+        inc_anchor = '#include "core/sandbox.h"'
+        start_anchor = '_application->run();'
+        stop_anchor = '_application = nullptr;'
+        if inc_anchor not in stxt or start_anchor not in stxt or stop_anchor not in stxt:
+            raise RuntimeError('Could not locate expected anchors in Telegram/SourceFiles/core/sandbox.cpp')
+        stxt = stxt.replace(inc_anchor, inc_anchor + '\n#include "telestream/tsb_bootstrap.hpp"', 1)
+        stxt = stxt.replace(
+            start_anchor,
+            start_anchor + '\n\t\tTeleStream::Bootstrap::attachQtUi(this);',
+            1,
+        )
+        stxt = stxt.replace(
+            stop_anchor,
+            'TeleStream::Bootstrap::detachQtUi();\n\t' + stop_anchor,
+            1,
+        )
+        sb_cpp.write_text(stxt, encoding='utf-8')
+        print('[OK] Hooked TeleStream::Bootstrap::attachQtUi/detachQtUi into Telegram/SourceFiles/core/sandbox.cpp')
 
 
 def main() -> int:
@@ -347,6 +393,7 @@ def main() -> int:
     patch_prepare_stop_stage(td)
     patch_msvc_hardening(td)
     stage_telestream_module(td)
+    patch_tsb_lifecycle_hooks(td)
     return 0
 
 

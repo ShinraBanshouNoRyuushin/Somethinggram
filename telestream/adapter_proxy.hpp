@@ -1,0 +1,370 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "network_interfaces.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace tsb {
+
+// ============================================================================
+// Local Adapter-Bound SOCKS5 Proxy (Routes TDLib TCP Traffic over Exact OS Adapter)
+// ============================================================================
+class LocalAdapterSocks5Proxy {
+public:
+#ifdef _WIN32
+    using sock_t = SOCKET;
+    static constexpr sock_t kInvalidSock = INVALID_SOCKET;
+    static void close_sock(sock_t s) { if (s != INVALID_SOCKET) ::closesocket(s); }
+#else
+    using sock_t = int;
+    static constexpr sock_t kInvalidSock = -1;
+    static void close_sock(sock_t s) { if (s >= 0) ::close(s); }
+#endif
+
+    using LogFn = std::function<void(const std::string& level, const std::string& msg)>;
+    using TraceFn = std::function<void(const std::string& dir, const std::string& target, int64_t bytes,
+                                       const std::string& adapter, const std::string& bind_ip,
+                                       int64_t tx_bytes, int64_t rx_bytes, const std::string& detail)>;
+
+    LocalAdapterSocks5Proxy() = default;
+    ~LocalAdapterSocks5Proxy() { stop(); }
+
+    void set_trace_callback(TraceFn cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        trace_cb_ = std::move(cb);
+    }
+
+    bool start(const NetworkInterfaceInfo& iface, LogFn logger = nullptr) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_.load() && port_.load() > 0 && iface_.id == iface.id && iface_.ipv4 == iface.ipv4) {
+                if (logger) logger_ = std::move(logger);
+                return true;
+            }
+        }
+        stop();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            iface_ = iface;
+            logger_ = std::move(logger);
+        }
+        sock_t lfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (lfd == kInvalidSock) return false;
+
+        int one = 1;
+        int init_buf = 4 * 1024 * 1024; // 4 MB TCP window for 200-400+ Mbps BDP saturation
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        setsockopt(lfd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&init_buf), sizeof(init_buf));
+        setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&init_buf), sizeof(init_buf));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0; // OS assigns ephemeral port
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            close_sock(lfd);
+            return false;
+        }
+        socklen_t alen = sizeof(addr);
+        if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) {
+            close_sock(lfd);
+            return false;
+        }
+        if (::listen(lfd, 64) != 0) {
+            close_sock(lfd);
+            return false;
+        }
+        port_.store(ntohs(addr.sin_port));
+        listen_fd_.store(lfd);
+        running_.store(true);
+        accept_thread_ = std::thread([this]() { accept_loop(); });
+        {
+            TraceFn tcb;
+            NetworkInterfaceInfo ic;
+            { std::lock_guard<std::mutex> lk(mu_); tcb = trace_cb_; ic = iface_; }
+            if (tcb) tcb("START", "127.0.0.1:" + std::to_string(port_.load()), 0, ic.name, ic.ipv4, 0, 0, "socks5_listen_ok");
+        }
+        return true;
+    }
+
+    void stop() {
+        running_.store(false);
+        sock_t lfd = listen_fd_.exchange(kInvalidSock);
+        if (lfd != kInvalidSock) {
+            close_sock(lfd);
+        }
+        if (accept_thread_.joinable()) {
+            accept_thread_.join();
+        }
+        uint16_t old_port = port_.exchange(0);
+        if (old_port > 0) {
+            TraceFn tcb;
+            NetworkInterfaceInfo ic;
+            { std::lock_guard<std::mutex> lk(mu_); tcb = trace_cb_; ic = iface_; }
+            if (tcb) tcb("STOP", "127.0.0.1:" + std::to_string(old_port), 0, ic.name, ic.ipv4,
+                         static_cast<int64_t>(bytes_tx_.load()), static_cast<int64_t>(bytes_rx_.load()), "socks5_stopped");
+        }
+    }
+
+    bool is_running() const { return running_.load() && port_.load() > 0; }
+    uint16_t port() const { return port_.load(); }
+    uint64_t routed_connections() const { return routed_conns_.load(); }
+    uint64_t active_connections() const { return active_conns_.load(); }
+    uint64_t bytes_tx() const { return bytes_tx_.load(); }
+    uint64_t bytes_rx() const { return bytes_rx_.load(); }
+    std::vector<std::string> recent_targets() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return recent_targets_;
+    }
+
+    NetworkInterfaceInfo bound_interface() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return iface_;
+    }
+
+private:
+    static bool recv_exact(sock_t s, uint8_t* buf, size_t n) {
+        size_t got = 0;
+        while (got < n) {
+            int r = ::recv(s, reinterpret_cast<char*>(buf + got), static_cast<int>(n - got), 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    static bool send_all(sock_t s, const uint8_t* buf, size_t n) {
+        size_t sent = 0;
+        while (sent < n) {
+            int r = ::send(s, reinterpret_cast<const char*>(buf + sent), static_cast<int>(n - sent), 0);
+            if (r <= 0) return false;
+            sent += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    static void pipe_one_way(sock_t src, sock_t dst, std::atomic<uint64_t>* counter, std::atomic<uint64_t>* conn_counter = nullptr) {
+        std::vector<uint8_t> buf(262144); // 256 KB relay buffer for high-BDP throughput
+        while (true) {
+            int r = ::recv(src, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+            if (r <= 0) break;
+            if (!send_all(dst, buf.data(), static_cast<size_t>(r))) break;
+            if (counter) counter->fetch_add(static_cast<uint64_t>(r), std::memory_order_relaxed);
+            if (conn_counter) conn_counter->fetch_add(static_cast<uint64_t>(r), std::memory_order_relaxed);
+        }
+#ifdef _WIN32
+        ::shutdown(dst, SD_SEND);
+#else
+        ::shutdown(dst, SHUT_WR);
+#endif
+    }
+
+    void accept_loop() {
+        while (running_.load()) {
+            sock_t lfd = listen_fd_.load();
+            if (lfd == kInvalidSock) break;
+            sockaddr_in cli{};
+            socklen_t clen = sizeof(cli);
+            sock_t cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &clen);
+            if (cfd == kInvalidSock) {
+                if (!running_.load()) break;
+                continue;
+            }
+            std::thread([this, cfd]() { handle_client(cfd); }).detach();
+        }
+    }
+
+    void handle_client(sock_t cfd) {
+        // 1. SOCKS5 Greeting
+        uint8_t hdr[2];
+        if (!recv_exact(cfd, hdr, 2) || hdr[0] != 0x05) { close_sock(cfd); return; }
+        uint8_t nmethods = hdr[1];
+        std::vector<uint8_t> methods(nmethods);
+        if (nmethods > 0 && !recv_exact(cfd, methods.data(), nmethods)) { close_sock(cfd); return; }
+        uint8_t auth_reply[2] = {0x05, 0x00}; // No auth
+        if (!send_all(cfd, auth_reply, 2)) { close_sock(cfd); return; }
+
+        // 2. SOCKS5 CONNECT Request
+        uint8_t req[4];
+        if (!recv_exact(cfd, req, 4) || req[0] != 0x05 || req[1] != 0x01) {
+            uint8_t fail[10] = {0x05, 0x07, 0x00, 0x01, 0,0,0,0, 0,0};
+            send_all(cfd, fail, 10);
+            close_sock(cfd);
+            return;
+        }
+        uint8_t atyp = req[3];
+        std::string target_host;
+        sockaddr_in dest4{};
+        bool have_v4 = false;
+
+        if (atyp == 0x01) { // IPv4
+            uint8_t ip4[4];
+            if (!recv_exact(cfd, ip4, 4)) { close_sock(cfd); return; }
+            dest4.sin_family = AF_INET;
+            std::memcpy(&dest4.sin_addr, ip4, 4);
+            char buf[INET_ADDRSTRLEN] = {};
+            inet_ntop(AF_INET, &dest4.sin_addr, buf, sizeof(buf));
+            target_host = buf;
+            have_v4 = true;
+        } else if (atyp == 0x03) { // Domain
+            uint8_t dlen = 0;
+            if (!recv_exact(cfd, &dlen, 1)) { close_sock(cfd); return; }
+            target_host.resize(dlen);
+            if (dlen > 0 && !recv_exact(cfd, reinterpret_cast<uint8_t*>(target_host.data()), dlen)) {
+                close_sock(cfd); return;
+            }
+        } else if (atyp == 0x04) { // IPv6 (consume 16 bytes)
+            uint8_t ip6[16];
+            if (!recv_exact(cfd, ip6, 16)) { close_sock(cfd); return; }
+            char buf[INET6_ADDRSTRLEN] = {};
+            inet_ntop(AF_INET6, ip6, buf, sizeof(buf));
+            target_host = buf;
+        } else {
+            close_sock(cfd);
+            return;
+        }
+
+        uint8_t pbuf[2];
+        if (!recv_exact(cfd, pbuf, 2)) { close_sock(cfd); return; }
+        uint16_t target_port = static_cast<uint16_t>((pbuf[0] << 8) | pbuf[1]);
+
+        if (!have_v4) {
+            addrinfo hints{}, *res = nullptr;
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            std::string port_str = std::to_string(target_port);
+            if (::getaddrinfo(target_host.c_str(), port_str.c_str(), &hints, &res) == 0 && res) {
+                std::memcpy(&dest4, res->ai_addr, sizeof(sockaddr_in));
+                have_v4 = true;
+                ::freeaddrinfo(res);
+            }
+        } else {
+            dest4.sin_port = htons(target_port);
+        }
+
+        if (!have_v4) {
+            uint8_t fail[10] = {0x05, 0x04, 0x00, 0x01, 0,0,0,0, 0,0};
+            send_all(cfd, fail, 10);
+            close_sock(cfd);
+            return;
+        }
+
+        sock_t rfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (rfd == kInvalidSock) { close_sock(cfd); return; }
+
+        NetworkInterfaceInfo iface_copy;
+        LogFn log_cb;
+        TraceFn trace_cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            iface_copy = iface_;
+            log_cb = logger_;
+            trace_cb = trace_cb_;
+        }
+
+        const std::string target_ep = target_host + ":" + std::to_string(target_port);
+        // v4.37.0 Bandwidth Saturation Fix: Configure 4 MB TCP send & receive buffers BEFORE ::connect()
+        // so RFC 7323 TCP Window Scaling negotiates a multi-megabyte window on both 200 Mbps upload & 400 Mbps download!
+        {
+            int nodelay_pre = 1;
+            int big_buf = 4 * 1024 * 1024; // 4 MB
+            setsockopt(rfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay_pre), sizeof(nodelay_pre));
+            setsockopt(rfd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big_buf), sizeof(big_buf));
+            setsockopt(rfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big_buf), sizeof(big_buf));
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay_pre), sizeof(nodelay_pre));
+            setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big_buf), sizeof(big_buf));
+            setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big_buf), sizeof(big_buf));
+        }
+
+        // Explicitly bind outbound TCP socket to the chosen OS Network Adapter!
+        bool bound = bind_outbound_socket_to_interface(rfd, &iface_copy);
+
+        if (::connect(rfd, reinterpret_cast<sockaddr*>(&dest4), sizeof(dest4)) != 0) {
+            if (trace_cb) trace_cb("CONNECT_ERR", target_ep, 0, iface_copy.name, iface_copy.ipv4, 0, 0,
+                                   bound ? "connect_failed_bound" : "connect_failed_unbound");
+            uint8_t fail[10] = {0x05, 0x05, 0x00, 0x01, 0,0,0,0, 0,0};
+            send_all(cfd, fail, 10);
+            close_sock(rfd);
+            close_sock(cfd);
+            return;
+        }
+
+        ++routed_conns_;
+        ++active_conns_;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            recent_targets_.push_back(target_ep);
+            if (recent_targets_.size() > 12) recent_targets_.erase(recent_targets_.begin());
+        }
+        if (log_cb) {
+            log_cb("TRACE", "[adapter_proxy] Routed TCP -> " + target_ep +
+                            " via adapter '" + iface_copy.name + "' (" + iface_copy.ipv4 + ", bound=" + (bound ? "true" : "false") + ")");
+        }
+        if (trace_cb) {
+            trace_cb("CONNECT_OK", target_ep, 0, iface_copy.name, iface_copy.ipv4, 0, 0,
+                     bound ? "bound_ok" : "unbound_fallback");
+        }
+
+        // Buffers (4 MB SO_SNDBUF & SO_RCVBUF) and TCP_NODELAY already configured pre-connect above.
+
+        uint8_t ok[10] = {0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0};
+        if (!send_all(cfd, ok, 10)) {
+            --active_conns_;
+            close_sock(rfd);
+            close_sock(cfd);
+            return;
+        }
+
+        std::atomic<uint64_t> conn_tx{0};
+        std::atomic<uint64_t> conn_rx{0};
+        std::thread t1(pipe_one_way, cfd, rfd, &bytes_tx_, &conn_tx);
+        pipe_one_way(rfd, cfd, &bytes_rx_, &conn_rx);
+        if (t1.joinable()) t1.join();
+        --active_conns_;
+        if (trace_cb) {
+            int64_t txv = static_cast<int64_t>(conn_tx.load());
+            int64_t rxv = static_cast<int64_t>(conn_rx.load());
+            trace_cb("RELAY_CLOSE", target_ep, txv + rxv, iface_copy.name, iface_copy.ipv4, txv, rxv, "relay_done");
+        }
+        close_sock(rfd);
+        close_sock(cfd);
+    }
+
+    mutable std::mutex mu_;
+    NetworkInterfaceInfo iface_;
+    LogFn logger_;
+    TraceFn trace_cb_;
+    std::atomic<sock_t> listen_fd_{kInvalidSock};
+    std::atomic<uint16_t> port_{0};
+    std::atomic<bool> running_{false};
+    std::atomic<uint64_t> routed_conns_{0};
+    std::atomic<uint64_t> active_conns_{0};
+    std::atomic<uint64_t> bytes_tx_{0};
+    std::atomic<uint64_t> bytes_rx_{0};
+    std::vector<std::string> recent_targets_;
+    std::thread accept_thread_;
+};
+
+} // namespace tsb

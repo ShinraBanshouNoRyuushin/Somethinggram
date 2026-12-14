@@ -31,9 +31,32 @@ if (Test-Path (Join-Path $releaseDir 'modules')) {
     Copy-Item (Join-Path $releaseDir 'modules') -Destination (Join-Path $cleanDir 'modules') -Recurse -Force
 }
 
+# Launch with TSB_SHOW_PANEL=1 so LBBDSA captures BOTH Telegram Desktop AND the native Qt6 TeleStream Control Room
+$env:TSB_SHOW_PANEL = '1'
 $proc = Start-Process -FilePath (Join-Path $cleanDir 'TeleStreamClient.exe') -WorkingDirectory $cleanDir -PassThru
-Start-Sleep -Seconds 6
+Start-Sleep -Seconds 8
 if ($proc.HasExited) { throw "TeleStreamClient.exe exited prematurely with code $($proc.ExitCode)" }
+
+# Programmatic Zero-Trust Loopback API & DNS-Rebinding Security Verification
+try {
+    $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8080/api/health' -TimeoutSec 5
+    if (-not $health.ok) { throw 'TeleStream /api/health returned ok=false' }
+    Write-Host "[TELEMETRY PASS] /api/health -> service=$($health.service) version=$($health.version) loopback_only=$($health.loopback_only) port=$($health.port)"
+
+    # Verify DNS-rebinding rejection (non-loopback Host header MUST return HTTP 403)
+    $client = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 8080)
+    $stream = $client.GetStream()
+    $reqBytes = [System.Text.Encoding]::ASCII.GetBytes("GET /api/health HTTP/1.1`r`nHost: evil.example`r`nConnection: close`r`n`r`n")
+    $stream.Write($reqBytes, 0, $reqBytes.Length)
+    $reader = New-Object System.IO.StreamReader($stream)
+    $respLine = $reader.ReadLine()
+    $client.Close()
+    if ($respLine -notmatch '403') { throw "DNS-rebinding guard failed! Expected HTTP 403, got: $respLine" }
+    Write-Host "[SECURITY PASS] DNS-rebinding guard verified ($respLine)"
+} catch {
+    taskkill /F /T /PID $proc.Id | Out-Null
+    throw $_
+}
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -47,7 +70,7 @@ taskkill /F /T /PID $proc.Id | Out-Null
 Start-Sleep -Seconds 2
 $lingering = Get-Process -Name 'TeleStreamClient' -ErrorAction SilentlyContinue
 if ($lingering) { throw 'Lingering process detected after teardown!' }
-Write-Host '[LBBDSA PASS] Clean-room GUI launch, screenshot capture, and 0-orphan teardown verified!'
+Write-Host '[LBBDSA PASS] Clean-room dual-window GUI launch, Zero-Trust loopback API audit, screenshot capture, and 0-orphan teardown verified!'
 
 $pkgDir = Join-Path $env:RUNNER_TEMP 'telegram_release_pkg'
 New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null

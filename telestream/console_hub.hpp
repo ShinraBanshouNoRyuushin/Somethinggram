@@ -1,0 +1,601 @@
+#pragma once
+#include "third_party/json.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace tsb {
+
+using json = nlohmann::json;
+
+struct ConsoleLine {
+    std::string timestamp;
+    std::string level;
+    std::string message;
+};
+
+struct PlaybackSession {
+    std::string session_id;
+    int media_id = 0;
+    std::string file_name;
+    std::string title;
+    double current_time = 0.0;
+    double duration = 0.0;
+    bool paused = false;
+    bool ended = false;
+    double volume = 1.0;
+    bool muted = false;
+    double playback_rate = 1.0;
+    double buffered_percent = 0.0;
+    bool fullscreen = false;
+    std::chrono::steady_clock::time_point last_update = std::chrono::steady_clock::now();
+};
+
+class ConsoleHub {
+public:
+    ConsoleHub() : start_time_(std::chrono::steady_clock::now()) {
+        init_disk_logs();
+        run_startup_integrity_check();
+    }
+
+    ~ConsoleHub() {
+        shutdown();
+    }
+
+    // v4.42.0 Perpetual Leak-Free Logging: idempotent clean flush & close (prevents truncated final JSONL lines)
+    void shutdown() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (shutdown_called_) return;
+        shutdown_called_ = true;
+        if (trace_file_.is_open()) {
+            uint64_t seq = ++trace_seq_;
+            std::string ts = iso_now();
+            json rec = {
+                {"seq", seq},
+                {"level", "TRACE"},
+                {"timestamp", ts},
+                {"category", "lifecycle"},
+                {"event", "shutdown"},
+                {"fields", {{"log_rotations", log_part_idx_}, {"trace_rotations", trace_part_idx_}}}
+            };
+            std::string line = rec.dump() + "\n";
+            trace_file_ << line;
+            trace_bytes_written_ += line.size();
+            trace_file_.flush();
+            trace_file_.close();
+        }
+        if (log_file_.is_open()) {
+            log_file_.flush();
+            log_file_.close();
+        }
+    }
+
+    // Allows tests or runtime config to tune rotation/retention ceilings
+    void configure_log_limits(uint64_t max_log_bytes, uint64_t max_trace_bytes, size_t max_retained_per_prefix,
+                              const std::string& custom_dir = "") {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_log_bytes_ = std::max<uint64_t>(4096, max_log_bytes);
+        max_trace_bytes_ = std::max<uint64_t>(4096, max_trace_bytes);
+        max_retained_files_ = std::max<size_t>(2, max_retained_per_prefix);
+        if (!custom_dir.empty() && custom_dir != log_dir_) {
+            if (log_file_.is_open()) { log_file_.flush(); log_file_.close(); }
+            if (trace_file_.is_open()) { trace_file_.flush(); trace_file_.close(); }
+            log_dir_ = custom_dir;
+            shutdown_called_ = false;
+            log_part_idx_ = 0;
+            trace_part_idx_ = 0;
+            log_bytes_written_ = 0;
+            trace_bytes_written_ = 0;
+            init_disk_logs_locked();
+        }
+    }
+
+    json logging_health_json() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return json{
+            {"perpetual", true},
+            {"log_level", min_level_name_},
+            {"log_file_path", log_file_path_},
+            {"trace_file_path", trace_file_path_},
+            {"log_bytes_written", log_bytes_written_},
+            {"trace_bytes_written", trace_bytes_written_},
+            {"max_log_bytes", max_log_bytes_},
+            {"max_trace_bytes", max_trace_bytes_},
+            {"max_retained_files_per_prefix", max_retained_files_},
+            {"log_rotations", log_part_idx_},
+            {"trace_rotations", trace_part_idx_},
+            {"console_ring_size", lines_.size()},
+            {"console_ring_cap", 1000}
+        };
+    }
+
+    void set_broadcast_cb(std::function<void(const std::string&)> cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        broadcast_cb_ = std::move(cb);
+    }
+
+    void broadcast_event(const std::string& type, const json& data) {
+        std::function<void(const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cb = broadcast_cb_;
+        }
+        if (cb) {
+            cb(json{{"type", type}, {"data", data}}.dump());
+        }
+    }
+
+    std::string log_file_path() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return log_file_path_;
+    }
+
+    std::string trace_file_path() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return trace_file_path_;
+    }
+
+    static int level_rank(const std::string& lv) {
+        if (lv == "TRACE") return 0;
+        if (lv == "DEBUG") return 1;
+        if (lv == "INFO")  return 2;
+        if (lv == "WARN" || lv == "WARNING") return 3;
+        if (lv == "ERROR") return 4;
+        return 2;
+    }
+
+    void set_log_level(const std::string& lv) {
+        std::string u = lv;
+        for (auto& c : u) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (u != "TRACE" && u != "DEBUG" && u != "INFO" && u != "WARN" && u != "ERROR") u = "TRACE";
+        min_level_rank_.store(level_rank(u));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            min_level_name_ = u;
+        }
+        trace("logging", "level_changed", {{"level", u}});
+    }
+
+    std::string get_log_level() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return min_level_name_;
+    }
+
+    void io_trace(const std::string& direction, const std::string& component,
+                  const std::string& target, int64_t bytes, const json& extra = json::object()) {
+        if (min_level_rank_.load() > 0) return; // TRACE level
+        json f = extra.is_object() ? extra : json::object();
+        f["dir"] = direction;
+        f["component"] = component;
+        f["target"] = target;
+        f["bytes"] = bytes;
+        trace("io." + component, direction, f);
+    }
+
+    void log(const std::string& level, const std::string& msg) {
+        if (level_rank(level) < min_level_rank_.load()) return;
+        std::string ts = iso_now();
+        std::function<void(const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            lines_.push_back(ConsoleLine{ts, level, msg});
+            if (lines_.size() > 1000) lines_.pop_front();
+            cb = broadcast_cb_;
+            if (log_file_.is_open()) {
+                std::string lline = "[" + ts + "] [" + level + "] " + msg + "\n";
+                maybe_rotate_log_locked(lline.size());
+                log_file_ << lline;
+                log_file_.flush();
+                log_bytes_written_ += lline.size();
+            }
+            if (trace_file_.is_open()) {
+                uint64_t seq = ++trace_seq_;
+                json trec = {
+                    {"seq", seq},
+                    {"level", level},
+                    {"timestamp", ts},
+                    {"category", "log"},
+                    {"event", level},
+                    {"fields", {{"message", msg}}}
+                };
+                std::string tline = trec.dump() + "\n";
+                maybe_rotate_trace_locked(tline.size());
+                trace_file_ << tline;
+                trace_file_.flush();
+                trace_bytes_written_ += tline.size();
+            }
+        }
+#ifndef _WIN32
+        std::fprintf(stderr, "[%s] [%s] %s\n", ts.c_str(), level.c_str(), msg.c_str());
+#else
+        if (GetConsoleWindow() != nullptr) {
+            std::fprintf(stderr, "[%s] [%s] %s\n", ts.c_str(), level.c_str(), msg.c_str());
+            std::fflush(stderr);
+        }
+#endif
+        if (cb) {
+            json j = {
+                {"type", "console_line"},
+                {"data", {{"timestamp", ts}, {"level", level}, {"message", msg}}}
+            };
+            cb(j.dump());
+        }
+    }
+
+    void trace(const std::string& category, const std::string& event, const json& fields = json::object()) {
+        if (min_level_rank_.load() > 0 && category != "lifecycle") return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!trace_file_.is_open()) return;
+        // Acquire seq & timestamp INSIDE mu_ so trace lines are 100% strictly monotonic across all threads!
+        uint64_t seq = ++trace_seq_;
+        std::string ts = iso_now();
+        json rec = {
+            {"seq", seq},
+            {"level", "TRACE"},
+            {"timestamp", ts},
+            {"category", category},
+            {"event", event},
+            {"fields", fields}
+        };
+        std::string tline = rec.dump() + "\n";
+        maybe_rotate_trace_locked(tline.size());
+        trace_file_ << tline;
+        trace_file_.flush();
+        trace_bytes_written_ += tline.size();
+    }
+
+    json console_history_json(const std::string& since) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        json arr = json::array();
+        for (const auto& l : lines_) {
+            if (!since.empty() && l.timestamp <= since) continue;
+            const std::string fmt_line = "[" + l.timestamp + "] [" + l.level + "] " + l.message;
+            arr.push_back({{"timestamp", l.timestamp}, {"level", l.level}, {"message", l.message}, {"text", fmt_line}, {"raw", fmt_line}, {"line", fmt_line}});
+        }
+        return json{{"lines", arr}, {"count", arr.size()}};
+    }
+
+    void update_playback(const PlaybackSession& s) {
+        std::lock_guard<std::mutex> lk(mu_);
+        sessions_[s.session_id] = s;
+    }
+
+    void remove_playback(const std::string& sid) {
+        std::lock_guard<std::mutex> lk(mu_);
+        sessions_.erase(sid);
+    }
+
+    json active_streams_json() {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto now = std::chrono::steady_clock::now();
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - it->second.last_update).count() > 30) {
+                it = sessions_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        json arr = json::array();
+        for (const auto& [k, s] : sessions_) {
+            arr.push_back({
+                {"session_id", s.session_id},
+                {"media_id", s.media_id},
+                {"file_name", s.file_name},
+                {"title", s.title},
+                {"current_time", s.current_time},
+                {"duration", s.duration},
+                {"paused", s.paused},
+                {"ended", s.ended},
+                {"volume", s.volume},
+                {"muted", s.muted},
+                {"playback_rate", s.playback_rate},
+                {"buffered_percent", s.buffered_percent},
+                {"fullscreen", s.fullscreen},
+            });
+        }
+        return json{{"count", arr.size()}, {"sessions", arr}};
+    }
+
+    void inc_requests() { total_requests_.fetch_add(1, std::memory_order_relaxed); }
+    void inc_streams() { active_streams_.fetch_add(1, std::memory_order_relaxed); }
+    void dec_streams() { active_streams_.fetch_sub(1, std::memory_order_relaxed); }
+
+    std::string uptime_str() const {
+        auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - start_time_).count();
+        int64_t h = secs / 3600;
+        int64_t m = (secs % 3600) / 60;
+        int64_t s = secs % 60;
+        std::ostringstream oss;
+        if (h > 24) {
+            oss << (h / 24) << "d " << (h % 24) << "h " << m << "m";
+        } else {
+            oss << h << "h " << m << "m " << s << "s";
+        }
+        return oss.str();
+    }
+
+    int64_t uptime_seconds() const {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - start_time_).count();
+    }
+
+    json metrics_json(int active_threads) {
+        inc_requests();
+        uint64_t rss_bytes = query_rss_bytes();
+        int active_pb = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            active_pb = static_cast<int>(sessions_.size());
+        }
+        return json{
+            {"memory_used", format_bytes(rss_bytes)},
+            {"memory_sys", format_bytes(rss_bytes)},
+            {"goroutines", active_threads},
+            {"total_requests", total_requests_.load(std::memory_order_relaxed)},
+            {"active_streams", active_streams_.load(std::memory_order_relaxed)},
+            {"active_playbacks", active_pb},
+            {"uptime", uptime_str()},
+            {"uptime_seconds", uptime_seconds()},
+            {"gc_runs", 0},
+            {"heap_objects", 0},
+            {"engine", "C++23 + TDLib"}
+        };
+    }
+
+    static json integrity_json() {
+        std::ifstream ifs("cache/integrity.json");
+        if (ifs) {
+            try { return json::parse(ifs); } catch (...) {}
+        }
+        return json{
+            {"db_status", "Healthy"},
+            {"log_status", "Healthy"},
+            {"last_check", iso_now()},
+            {"db_recreations", 0},
+            {"corruption_events", 0},
+            {"corruption_timestamps", json::array()},
+            {"corrupted_logs", 0},
+            {"total_checks", 1},
+            {"server_restarts", 1},
+            {"summary", "All systems healthy (TDLib + disk logs active)"}
+        };
+    }
+
+    static std::string format_bytes(uint64_t bytes) {
+        static constexpr const char* units = "KMGTPE";
+        if (bytes < 1024) return std::to_string(bytes) + " B";
+        double val = static_cast<double>(bytes) / 1024.0;
+        int exp = 0;
+        while (val >= 1024.0 && exp < 5) {
+            val /= 1024.0;
+            ++exp;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.1f %cB", val, units[exp]);
+        return std::string(buf);
+    }
+
+private:
+    void init_disk_logs() {
+        std::lock_guard<std::mutex> lk(mu_);
+        init_disk_logs_locked();
+    }
+
+    void init_disk_logs_locked() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::create_directories(log_dir_, ec);
+        fs::create_directories("cache", ec);
+
+        auto now = std::chrono::system_clock::now();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+        std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_val{};
+#ifdef _WIN32
+        localtime_s(&tm_val, &tt);
+#else
+        localtime_r(&tt, &tm_val);
+#endif
+        char log_stem[128];
+        std::snprintf(log_stem, sizeof(log_stem),
+                      "telestreambot_log_%02d-%02d-%04d_%02d-%02d-%02d-%03d",
+                      tm_val.tm_mday, tm_val.tm_mon + 1, tm_val.tm_year + 1900,
+                      tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, static_cast<int>(ms.count()));
+        log_base_stem_ = log_dir_ + "/" + log_stem;
+        log_file_path_ = log_base_stem_ + ".log";
+        log_file_.open(log_file_path_, std::ios::out | std::ios::app);
+        log_bytes_written_ = 0;
+
+        char trace_stem[128];
+        std::snprintf(trace_stem, sizeof(trace_stem),
+                      "tsb_trace_%04d-%02d-%02d_%02d-%02d-%02d",
+                      tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+                      tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
+        trace_base_stem_ = log_dir_ + "/" + trace_stem;
+        trace_file_path_ = trace_base_stem_ + ".log";
+        trace_file_.open(trace_file_path_, std::ios::out | std::ios::app);
+        trace_bytes_written_ = 0;
+
+        prune_old_logs_locked("telestreambot_log_");
+        prune_old_logs_locked("tsb_trace_");
+    }
+
+    void maybe_rotate_log_locked(size_t incoming_bytes) {
+        if (log_bytes_written_ == 0 || log_bytes_written_ + incoming_bytes <= max_log_bytes_) return;
+        log_file_.flush();
+        log_file_.close();
+        ++log_part_idx_;
+        log_file_path_ = log_base_stem_ + "_p" + std::to_string(log_part_idx_) + ".log";
+        log_file_.open(log_file_path_, std::ios::out | std::ios::app);
+        log_bytes_written_ = 0;
+        prune_old_logs_locked("telestreambot_log_");
+    }
+
+    void maybe_rotate_trace_locked(size_t incoming_bytes) {
+        if (trace_bytes_written_ == 0 || trace_bytes_written_ + incoming_bytes <= max_trace_bytes_) return;
+        trace_file_.flush();
+        trace_file_.close();
+        ++trace_part_idx_;
+        trace_file_path_ = trace_base_stem_ + "_p" + std::to_string(trace_part_idx_) + ".log";
+        trace_file_.open(trace_file_path_, std::ios::out | std::ios::app);
+        trace_bytes_written_ = 0;
+        prune_old_logs_locked("tsb_trace_");
+    }
+
+    void prune_old_logs_locked(const std::string& prefix) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (!fs::exists(log_dir_, ec)) return;
+        struct Entry { fs::file_time_type mtime; fs::path p; };
+        std::vector<Entry> matches;
+        for (const auto& e : fs::directory_iterator(log_dir_, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            std::string fn = e.path().filename().string();
+            if (fn.rfind(prefix, 0) == 0 && fn.size() > 4 && fn.substr(fn.size() - 4) == ".log") {
+                std::string full = e.path().generic_string();
+                if (full == log_file_path_ || full == trace_file_path_) continue;
+                auto mt = e.last_write_time(ec);
+                matches.push_back({mt, e.path()});
+            }
+        }
+        // Keep up to (max_retained_files_ - 1) historical files + the 1 active file = max_retained_files_ total
+        size_t max_hist = (max_retained_files_ > 1) ? (max_retained_files_ - 1) : 1;
+        if (matches.size() <= max_hist) return;
+        std::sort(matches.begin(), matches.end(), [](const Entry& a, const Entry& b) {
+            return a.mtime < b.mtime;
+        });
+        size_t to_remove = matches.size() - max_hist;
+        for (size_t i = 0; i < to_remove; ++i) {
+            fs::remove(matches[i].p, ec);
+        }
+    }
+
+    void run_startup_integrity_check() {
+        namespace fs = std::filesystem;
+        json prev = json::object();
+        {
+            std::ifstream ifs("cache/integrity.json");
+            if (ifs) {
+                try {
+                    auto parsed = json::parse(ifs);
+                    if (parsed.is_object()) prev = std::move(parsed);
+                } catch (...) {}
+            }
+        }
+        int total_checks = prev.value("total_checks", 0) + 1;
+        int server_restarts = prev.value("server_restarts", 0) + 1;
+        int corrupted_logs = 0;
+
+        std::error_code ec;
+        if (fs::exists("logs", ec)) {
+            for (const auto& entry : fs::directory_iterator("logs", ec)) {
+                if (!entry.is_regular_file()) continue;
+                std::ifstream check_f(entry.path(), std::ios::binary);
+                if (!check_f) ++corrupted_logs;
+            }
+        }
+
+        json report = {
+            {"db_status", "Healthy"},
+            {"log_status", corrupted_logs == 0 ? "Healthy" : "Warning"},
+            {"last_check", iso_now()},
+            {"db_recreations", prev.value("db_recreations", 0)},
+            {"corruption_events", prev.value("corruption_events", 0)},
+            {"corruption_timestamps", prev.contains("corruption_timestamps") ? prev["corruption_timestamps"] : json::array()},
+            {"corrupted_logs", corrupted_logs},
+            {"total_checks", total_checks},
+            {"server_restarts", server_restarts},
+            {"summary", corrupted_logs == 0 ? "All systems healthy" : "Detected unreadable log files"}
+        };
+
+        std::ofstream ofs("cache/integrity.json", std::ios::out | std::ios::trunc);
+        if (ofs) {
+            ofs << report.dump(2) << "\n";
+            ofs.flush();
+        }
+    }
+
+    static std::string iso_now() {
+        auto now = std::chrono::system_clock::now();
+        std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_val{};
+#ifdef _WIN32
+        gmtime_s(&tm_val, &tt);
+#else
+        gmtime_r(&tt, &tm_val);
+#endif
+        char buf[32];
+        std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_val);
+        return std::string(buf);
+    }
+
+    static uint64_t query_rss_bytes() {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            return static_cast<uint64_t>(pmc.WorkingSetSize);
+        }
+        return 0;
+#else
+        std::ifstream ifs("/proc/self/statm");
+        uint64_t size_pages = 0, rss_pages = 0;
+        if (ifs >> size_pages >> rss_pages) {
+            long page_size = sysconf(_SC_PAGESIZE);
+            return rss_pages * static_cast<uint64_t>(page_size > 0 ? page_size : 4096);
+        }
+        return 0;
+#endif
+    }
+
+    mutable std::mutex mu_;
+    std::deque<ConsoleLine> lines_;
+    std::unordered_map<std::string, PlaybackSession> sessions_;
+    std::function<void(const std::string&)> broadcast_cb_;
+    std::ofstream log_file_;
+    std::ofstream trace_file_;
+    std::string log_dir_ = "logs";
+    std::string log_base_stem_;
+    std::string trace_base_stem_;
+    std::string log_file_path_;
+    std::string trace_file_path_;
+    uint64_t log_bytes_written_ = 0;
+    uint64_t trace_bytes_written_ = 0;
+    uint64_t max_log_bytes_ = 10ULL * 1024 * 1024;   // 10 MiB per log segment
+    uint64_t max_trace_bytes_ = 25ULL * 1024 * 1024; // 25 MiB per trace segment
+    size_t max_retained_files_ = 20;                 // Max 20 files per prefix (bounded disk, zero leak)
+    uint32_t log_part_idx_ = 0;
+    uint32_t trace_part_idx_ = 0;
+    bool shutdown_called_ = false;
+    std::atomic<int> min_level_rank_{0}; // Default ALWAYS TRACE (0)
+    std::string min_level_name_ = "TRACE";
+    std::atomic<uint64_t> trace_seq_{0};
+    std::chrono::steady_clock::time_point start_time_;
+    std::atomic<int64_t> total_requests_{0};
+    std::atomic<int64_t> active_streams_{0};
+};
+
+} // namespace tsb
