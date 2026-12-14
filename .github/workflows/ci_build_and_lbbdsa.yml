@@ -37,9 +37,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Free ~35 GB on C:\ (60s ETA)
+      - name: Windows VM Disk Guard on C:\ (>= 45 GB, 60s ETA)
         shell: pwsh
-        run: python scripts/step_eta.py --step "Free ~35 GB on C:" --est-sec 360 -- pwsh -NoProfile -File scripts/purge_runner_disk.ps1
+        run: python scripts/step_eta.py --step "Windows VM Disk Guard (C:)" --est-sec 90 -- pwsh -NoProfile -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 45 -CriticalMinGb 15
 
       - name: Resolve pinned upstream metadata & CACHE_KEY (60s ETA)
         id: meta
@@ -96,7 +96,15 @@ jobs:
           if ($hdr -notmatch 'kLoopbackBindAddress = "127\.0\.0\.1"' -or $hdr -notmatch 'kAllowNonLoopbackBind = false') {
             throw 'Security invariant violation in telestream/tsb_security.hpp'
           }
-          Write-Host '[OK] Overlay patcher, PCH-to-/FI shim, checkpoint daemon & security invariants verified.'
+          Get-ChildItem -Path scripts -Filter '*.ps1' | ForEach-Object {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) {
+              $msg = ($errs | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join '; '
+              throw "PowerShell syntax error in $($_.Name): $msg"
+            }
+          }
+          Write-Host '[OK] Overlay patcher, PCH-to-/FI shim, checkpoint daemon, scripts/*.ps1 AST & security invariants verified.'
           '@ | Set-Content -Path $scriptPath -Encoding UTF8
           python scripts/step_eta.py --step "Validate overlay & security header" --est-sec 10 -- pwsh -NoProfile -File $scriptPath
 
@@ -222,129 +230,12 @@ jobs:
 
       - name: Enforce Windows VM True Max Display Resolution (60s ETA)
         shell: pwsh
-        run: |
-          $scriptPath = Join-Path $env:RUNNER_TEMP 'set_max_display.ps1'
-          @'
-          $ErrorActionPreference = 'Stop'
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class WinDisplayMax {
-              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-              public struct DEVMODEW {
-                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
-                  public ushort dmSpecVersion; public ushort dmDriverVersion;
-                  public ushort dmSize; public ushort dmDriverExtra; public uint dmFields;
-                  public int dmPositionX; public int dmPositionY;
-                  public uint dmDisplayOrientation; public uint dmDisplayFixedOutput;
-                  public short dmColor; public short dmDuplex; public short dmYResolution;
-                  public short dmTTOption; public short dmCollate;
-                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
-                  public ushort dmLogPixels; public uint dmBitsPerPel;
-                  public uint dmPelsWidth; public uint dmPelsHeight;
-                  public uint dmDisplayFlags; public uint dmDisplayFrequency;
-                  public uint dmICMMethod; public uint dmICMIntent; public uint dmMediaType;
-                  public uint dmDitherType; public uint dmReserved1; public uint dmReserved2;
-                  public uint dmPanningWidth; public uint dmPanningHeight;
-              }
-              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-              public static extern bool EnumDisplaySettingsW(IntPtr dev, int modeNum, ref DEVMODEW dm);
-              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-              public static extern int ChangeDisplaySettingsExW(IntPtr dev, ref DEVMODEW dm, IntPtr hwnd, uint flags, IntPtr lParam);
-              public const int ENUM_CURRENT_SETTINGS = -1;
-              public const uint CDS_UPDATEREGISTRY = 0x00000001;
-              public const uint DM_BITSPERPEL = 0x00040000;
-              public const uint DM_PELSWIDTH = 0x00080000;
-              public const uint DM_PELSHEIGHT = 0x00100000;
-              public const uint DM_DISPLAYFREQUENCY = 0x00400000;
-          }
-          '@
-          $dm = New-Object WinDisplayMax+DEVMODEW
-          $dm.dmSize = [uint16][System.Runtime.InteropServices.Marshal]::SizeOf($dm)
-          $best = $null
-          $bestArea = [uint64]0
-          for ($m = 0; [WinDisplayMax]::EnumDisplaySettingsW([IntPtr]::Zero, $m, [ref]$dm); $m++) {
-              $area = [uint64]$dm.dmPelsWidth * [uint64]$dm.dmPelsHeight
-              if ($area -gt $bestArea -or ($area -eq $bestArea -and $best -ne $null -and $dm.dmBitsPerPel -ge $best.dmBitsPerPel -and $dm.dmDisplayFrequency -ge $best.dmDisplayFrequency)) {
-                  $best = $dm
-                  $bestArea = $area
-              }
-              $dm = New-Object WinDisplayMax+DEVMODEW
-              $dm.dmSize = [uint16][System.Runtime.InteropServices.Marshal]::SizeOf($dm)
-          }
-          if ($null -eq $best) { throw 'FATAL: EnumDisplaySettingsW returned zero display modes.' }
-          $best.dmFields = [WinDisplayMax]::DM_PELSWIDTH -bor [WinDisplayMax]::DM_PELSHEIGHT -bor [WinDisplayMax]::DM_BITSPERPEL -bor [WinDisplayMax]::DM_DISPLAYFREQUENCY
-          $rc = [WinDisplayMax]::ChangeDisplaySettingsExW([IntPtr]::Zero, [ref]$best, [IntPtr]::Zero, [WinDisplayMax]::CDS_UPDATEREGISTRY, [IntPtr]::Zero)
-          $cur = New-Object WinDisplayMax+DEVMODEW
-          $cur.dmSize = [uint16][System.Runtime.InteropServices.Marshal]::SizeOf($cur)
-          [void][WinDisplayMax]::EnumDisplaySettingsW([IntPtr]::Zero, [WinDisplayMax]::ENUM_CURRENT_SETTINGS, [ref]$cur)
-          Write-Host "[DISPLAY] ChangeDisplaySettingsExW rc=$rc | Active: $($cur.dmPelsWidth)x$($cur.dmPelsHeight)@$($cur.dmDisplayFrequency)Hz | Max Enumerated: $($best.dmPelsWidth)x$($best.dmPelsHeight)@$($best.dmDisplayFrequency)Hz"
-          if ($cur.dmPelsWidth -lt $best.dmPelsWidth -or $cur.dmPelsHeight -lt $best.dmPelsHeight) {
-              throw "FATAL: Windows VM active resolution ($($cur.dmPelsWidth)x$($cur.dmPelsHeight)) is below enumerated max ($($best.dmPelsWidth)x$($best.dmPelsHeight))!"
-          }
-          if ($best.dmPelsWidth -gt 1024 -and $cur.dmPelsWidth -le 1024 -and $cur.dmPelsHeight -le 768) {
-              throw 'FATAL: Windows VM remained stuck at 1024x768 despite higher supported display mode!'
-          }
-          '@ | Set-Content $scriptPath -Encoding utf8
-          python scripts/step_eta.py --step "Enforce Windows VM Max Display Resolution" --est-sec 15 -- pwsh -NoProfile -File $scriptPath
+        run: python scripts/step_eta.py --step "Enforce Windows VM Max Display Resolution" --est-sec 15 -- pwsh -NoProfile -File scripts/enforce_max_resolution.ps1
 
       - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
-        run: |
-          $scriptPath = Join-Path $env:RUNNER_TEMP 'lbbdsa_gate.ps1'
-          @'
-          $ErrorActionPreference = 'Stop'
-          $exe = "$env:TBUILD\tdesktop\out\Release\Telegram.exe"
-          if (-not (Test-Path $exe)) { throw "Telegram.exe not found at $exe" }
-
-          $hdr = dumpbin /headers /loadconfig $exe | Out-String
-          Write-Host "[SECURITY AUDIT] PE Mitigation Header Extract:"
-          ($hdr -split "`r?`n") | Where-Object {
-            $_ -match 'DLL characteristics|High Entropy|Dynamic base|NX compatible|Guard|CET|CF Instrumented'
-          } | ForEach-Object { Write-Host "  $_" }
-
-          $checks = @(
-            @{ Name = 'High Entropy VA'; Pattern = 'High Entropy Virtual Addresses|High Entropy VA' },
-            @{ Name = 'Dynamic base';    Pattern = 'Dynamic base' },
-            @{ Name = 'NX compatible';   Pattern = 'NX compatible' },
-            @{ Name = 'Guard';           Pattern = 'Control Flow Guard|Guard' },
-            @{ Name = 'CET compatible';  Pattern = 'CET compatible' }
-          )
-          foreach ($c in $checks) {
-            if ($hdr -notmatch $c.Pattern) { throw "Missing required binary hardening flag: $($c.Name)" }
-            Write-Host "[SECURITY PASS] Verified PE mitigation: $($c.Name)"
-          }
-
-          $releaseDir = Split-Path -Parent $exe
-          $cleanDir = Join-Path $env:RUNNER_TEMP 'lbbdsa_clean_room'
-          New-Item -ItemType Directory -Force -Path $cleanDir | Out-Null
-          Copy-Item $exe (Join-Path $cleanDir 'TeleStreamClient.exe')
-          Get-ChildItem -Path $releaseDir -Filter '*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
-            Copy-Item $_.FullName -Destination $cleanDir -Force
-          }
-          if (Test-Path (Join-Path $releaseDir 'modules')) {
-            Copy-Item (Join-Path $releaseDir 'modules') -Destination (Join-Path $cleanDir 'modules') -Recurse -Force
-          }
-          $proc = Start-Process -FilePath (Join-Path $cleanDir 'TeleStreamClient.exe') -WorkingDirectory $cleanDir -PassThru
-          Start-Sleep -Seconds 6
-          if ($proc.HasExited) { throw "TeleStreamClient.exe exited prematurely with code $($proc.ExitCode)" }
-
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-          $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-          $bmp.Save((Join-Path $cleanDir 'lbbdsa_launch.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-          $g.Dispose(); $bmp.Dispose()
-
-          taskkill /F /T /PID $proc.Id | Out-Null
-          Start-Sleep -Seconds 2
-          $lingering = Get-Process -Name 'TeleStreamClient' -ErrorAction SilentlyContinue
-          if ($lingering) { throw "Lingering process detected after teardown!" }
-          Write-Host "[LBBDSA PASS] Clean-room GUI launch, screenshot capture, and 0-orphan teardown verified!"
-          '@ | Set-Content $scriptPath -Encoding utf8
-          python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 30 -- pwsh -NoProfile -File $scriptPath
+        run: python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 30 -- pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
 
       - name: Upload LBBDSA Evidence Artifact
         if: steps.cache_check.outputs.ready == 'true'
@@ -358,54 +249,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          $scriptPath = Join-Path $env:RUNNER_TEMP 'hard_gate.ps1'
-          @'
-          $ErrorActionPreference = 'Stop'
-          $failures = @()
-
-          Add-Type -AssemblyName System.Windows.Forms
-          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $w = $bounds.Width; $h = $bounds.Height
-          if ($w -lt 1920 -or $h -lt 1080) {
-            $failures += "Active Windows VM resolution is ${w}x${h} (required >= 1920x1080)."
-          } else {
-            Write-Host "[GATE PASS] Active Windows VM resolution: ${w}x${h} (>= 1920x1080)"
-          }
-
-          $has7z = (Get-Command 7z -ErrorAction SilentlyContinue) -or (Test-Path 'C:\Program Files\7-Zip\7z.exe')
-          if (-not $has7z) {
-            $failures += "7z executable missing from PATH and C:\Program Files\7-Zip\7z.exe."
-          } else {
-            Write-Host "[GATE PASS] 7-Zip binary reachable."
-          }
-
-          $hdr = @{
-            Authorization = "Bearer $($env:GH_TOKEN)"
-            Accept        = 'application/vnd.github+json'
-            'User-Agent'  = 'Hard-Compliance-Gate'
-          }
-          $jobsResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/jobs?per_page=100" -Headers $hdr
-          $badAnns = @()
-          foreach ($j in $jobsResp.jobs) {
-            $anns = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/check-runs/$($j.id)/annotations?per_page=100" -Headers $hdr
-            foreach ($a in $anns) {
-              if ($a.annotation_level -in @('warning', 'failure')) {
-                $badAnns += "$($j.name) [$($a.annotation_level)]: $($a.message)"
-              }
-            }
-          }
-          if ($badAnns.Count -gt 0) {
-            foreach ($m in $badAnns) { Write-Host "[GATE FAIL] Annotation: $m" }
-            $failures += "Detected $($badAnns.Count) warning/failure annotation(s) in Run $($env:GITHUB_RUN_ID)."
-          } else {
-            Write-Host "[GATE PASS] Zero warning/failure annotations across $($jobsResp.jobs.Count) job(s) in Run $($env:GITHUB_RUN_ID)."
-          }
-
-          if ($failures.Count -gt 0) {
-            Write-Host "::error::Hard Compliance Gate FAILED: $($failures -join ' | ')"
-            exit 1
-          }
-          "### Hard Compliance Gate: PASS (7-Zip OK, 0 annotations)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          '@ | Set-Content $scriptPath -Encoding utf8
-          python scripts/step_eta.py --step "Hard Compliance Gate" --est-sec 15 -- pwsh -NoProfile -File $scriptPath
+        run: python scripts/step_eta.py --step "Hard Compliance Gate" --est-sec 15 -- pwsh -NoProfile -File scripts/hard_gate.ps1
