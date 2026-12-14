@@ -48,3 +48,14 @@ Start-Sleep -Seconds 2
 $lingering = Get-Process -Name 'TeleStreamClient' -ErrorAction SilentlyContinue
 if ($lingering) { throw 'Lingering process detected after teardown!' }
 Write-Host '[LBBDSA PASS] Clean-room GUI launch, screenshot capture, and 0-orphan teardown verified!'
+
+$pkgDir = Join-Path $env:RUNNER_TEMP 'telegram_release_pkg'
+New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+Copy-Item $exe (Join-Path $pkgDir 'Telegram.exe') -Force
+Get-ChildItem -Path $releaseDir -Filter '*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName -Destination $pkgDir -Force
+}
+if (Test-Path (Join-Path $releaseDir 'modules')) {
+    Copy-Item (Join-Path $releaseDir 'modules') -Destination (Join-Path $pkgDir 'modules') -Recurse -Force
+}
+Write-Host "[PACKAGE PASS] Staged hardened Release Telegram.exe package at $pkgDir"

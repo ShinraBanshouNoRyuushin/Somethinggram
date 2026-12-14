@@ -249,6 +249,14 @@ jobs:
           path: ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_launch.png
           retention-days: 7
 
+      - name: Upload Hardened Telegram.exe Release Package
+        if: steps.cache_check.outputs.ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: telegram-win64-hardened-release
+          path: ${{ runner.temp }}\telegram_release_pkg
+          retention-days: 7
+
       - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer, 60s ETA)
         shell: pwsh
         env:
