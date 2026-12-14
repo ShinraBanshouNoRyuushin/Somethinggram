@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""
+sccache_checkpoint_daemon.py — Minute-based live rolling backup & restore for sccache.
+
+Backs up C:\\sccache_dir every N minutes (default: 5 minutes) to a dedicated rolling
+GitHub Pre-Release (`sccache-checkpoint`) using zero-CPU 7-Zip Store mode (-mx=0,
+since sccache entries are already zstd-compressed) and atomic `gh release upload --clobber`.
+
+Modes:
+  restore  Restore the latest checkpoint from `sccache-checkpoint` if it holds more
+           cached objects than the local sccache directory.
+  flush    Take one synchronous snapshot right now and upload it (if >= min_new_files).
+  run      Launch a build command while running the minute-based backup daemon in parallel,
+           with optional soft-timeout and guaranteed final checkpoint flush on exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Optional, Tuple
+
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+NINJA_RE = re.compile(r"^\s*\[(\d+)/(\d+)\]\s+")
+
+
+def fmt_dur(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:02d}h {m:02d}m {s:02d}s"
+    return f"{m:02d}m {s:02d}s"
+
+
+def fmt_ist(dt: Optional[datetime.datetime] = None) -> str:
+    d = dt or datetime.datetime.now(IST)
+    return d.astimezone(IST).strftime("%H:%M:%S IST")
+
+
+def scan_cache_dir(cache_dir: str) -> Tuple[int, int]:
+    """Return (file_count, total_bytes) of completed files in cache_dir."""
+    if not os.path.isdir(cache_dir):
+        return 0, 0
+    count = 0
+    total = 0
+    for root, _, files in os.walk(cache_dir):
+        for fn in files:
+            # Skip any transient temp files written mid-flight by sccache
+            if fn.endswith(".tmp") or fn.startswith(".tmp"):
+                continue
+            p = os.path.join(root, fn)
+            try:
+                st = os.stat(p)
+                count += 1
+                total += st.st_size
+            except OSError:
+                pass
+    return count, total
+
+
+def find_7z() -> str:
+    found = shutil.which("7z")
+    if found:
+        return found
+    win_default = r"C:\Program Files\7-Zip\7z.exe"
+    if os.path.isfile(win_default):
+        return win_default
+    raise FileNotFoundError("7z executable not found in PATH or C:\\Program Files\\7-Zip\\7z.exe")
+
+
+def get_sccache_stats() -> str:
+    exe = shutil.which("sccache")
+    if not exe:
+        return ""
+    try:
+        r = subprocess.run([exe, "--show-stats"], capture_output=True, text=True, timeout=15)
+        return (r.stdout or "").strip()
+    except Exception as exc:
+        return f"(stats unavailable: {exc})"
+
+
+def ensure_release(tag: str, repo: Optional[str]) -> bool:
+    cmd = ["gh", "release", "view", tag]
+    if repo:
+        cmd.extend(["--repo", repo])
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 0:
+        return True
+    create_cmd = [
+        "gh", "release", "create", tag,
+        "--prerelease",
+        "--title", "Rolling sccache MSVC Object Checkpoints",
+        "--notes", "Automated minute-based rolling sccache object-file checkpoints for zero-loss resumable CI builds.",
+    ]
+    if repo:
+        create_cmd.extend(["--repo", repo])
+    c = subprocess.run(create_cmd, capture_output=True, text=True)
+    if c.returncode == 0:
+        return True
+    # Race condition: another parallel job may have just created it
+    r2 = subprocess.run(cmd, capture_output=True, text=True)
+    return r2.returncode == 0
+
+
+def upload_snapshot(
+    cache_dir: str,
+    prefix: str,
+    release_tag: str,
+    repo: Optional[str],
+    tick_label: str,
+    last_uploaded_count: int,
+    min_delta: int = 1,
+) -> Tuple[bool, int]:
+    count, total_bytes = scan_cache_dir(cache_dir)
+    if count == 0:
+        print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] Cache dir empty (0 files) — skipping upload.", flush=True)
+        return False, last_uploaded_count
+    if count - last_uploaded_count < min_delta:
+        print(
+            f"[CHECKPOINT {tick_label} @ {fmt_ist()}] Unchanged ({count} files, {total_bytes/1048576:.2f} MB; "
+            f"delta {count - last_uploaded_count} < {min_delta}) — skipping upload.",
+            flush=True,
+        )
+        return False, last_uploaded_count
+
+    t0 = time.monotonic()
+    seven_z = find_7z()
+    tmp_dir = tempfile.mkdtemp(prefix="sccache_ckpt_")
+    try:
+        archive_base = os.path.join(tmp_dir, f"{prefix}-live.7z")
+        # -mx=0 (Store mode): sccache objects are already zstd-compressed, so Store is ~0% CPU and ~2-4s!
+        # -v1500m: auto-split below GitHub's 2 GiB release asset cap if cache ever exceeds 1.5 GiB.
+        # -ssw: compress files open for writing safely on Windows.
+        cmd_7z = [
+            seven_z, "a", "-t7z", "-mx=0", "-v1500m", "-ssw", "-y",
+            archive_base,
+            os.path.join(cache_dir, "*"),
+        ]
+        r7 = subprocess.run(cmd_7z, capture_output=True, text=True)
+        # 7z exit code 0 = OK, 1 = Warning (e.g., transient locked temp file skipped — still valid!)
+        if r7.returncode not in (0, 1):
+            print(
+                f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: 7z failed (rc={r7.returncode}): {r7.stderr[-400:]}",
+                flush=True,
+            )
+            return False, last_uploaded_count
+
+        parts = sorted(glob.glob(f"{archive_base}.*"))
+        if not parts:
+            print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: 7z produced no archive parts.", flush=True)
+            return False, last_uploaded_count
+
+        manifest_path = os.path.join(tmp_dir, f"{prefix}-manifest.json")
+        manifest = {
+            "prefix": prefix,
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "timestamp_ist": fmt_ist(),
+            "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+            "file_count": count,
+            "total_bytes": total_bytes,
+            "parts": [os.path.basename(p) for p in parts],
+            "part_sizes": {os.path.basename(p): os.path.getsize(p) for p in parts},
+            "sccache_stats": get_sccache_stats(),
+        }
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+
+        if not ensure_release(release_tag, repo):
+            print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: Could not access/create release '{release_tag}'.", flush=True)
+            return False, last_uploaded_count
+
+        up_cmd = ["gh", "release", "upload", release_tag, "--clobber"]
+        if repo:
+            up_cmd.extend(["--repo", repo])
+        up_cmd.extend(parts)
+        up_cmd.append(manifest_path)
+
+        ru = subprocess.run(up_cmd, capture_output=True, text=True)
+        dt = time.monotonic() - t0
+        if ru.returncode != 0:
+            print(
+                f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: gh release upload failed (rc={ru.returncode}): {ru.stderr[-400:]}",
+                flush=True,
+            )
+            return False, last_uploaded_count
+
+        total_arc_mb = sum(os.path.getsize(p) for p in parts) / 1048576.0
+        print(
+            f"[CHECKPOINT {tick_label} @ {fmt_ist()}] SAVED {count} cached objects "
+            f"({total_bytes/1048576:.2f} MB raw -> {total_arc_mb:.2f} MB in {len(parts)} part(s)) "
+            f"to '{release_tag}' in {dt:.1f}s.",
+            flush=True,
+        )
+        return True, count
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str]) -> int:
+    os.makedirs(cache_dir, exist_ok=True)
+    local_count, local_bytes = scan_cache_dir(cache_dir)
+    tmp_dir = tempfile.mkdtemp(prefix="sccache_restore_")
+    try:
+        dl_manifest = ["gh", "release", "download", release_tag, "--pattern", f"{prefix}-manifest.json", "--dir", tmp_dir]
+        if repo:
+            dl_manifest.extend(["--repo", repo])
+        rm = subprocess.run(dl_manifest, capture_output=True, text=True)
+        manifest_path = os.path.join(tmp_dir, f"{prefix}-manifest.json")
+        if rm.returncode != 0 or not os.path.isfile(manifest_path):
+            print(
+                f"[CHECKPOINT RESTORE @ {fmt_ist()}] No prior '{prefix}' checkpoint in '{release_tag}' "
+                f"(local cache has {local_count} files, {local_bytes/1048576:.2f} MB).",
+                flush=True,
+            )
+            return 0
+
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+
+        remote_count = int(manifest.get("file_count", 0))
+        remote_bytes = int(manifest.get("total_bytes", 0))
+        print(
+            f"[CHECKPOINT RESTORE @ {fmt_ist()}] Remote checkpoint: {remote_count} files "
+            f"({remote_bytes/1048576:.2f} MB, saved {manifest.get('timestamp_ist', '?')}) | "
+            f"Local cache: {local_count} files ({local_bytes/1048576:.2f} MB).",
+            flush=True,
+        )
+        if remote_count <= local_count and local_count > 0:
+            print("[CHECKPOINT RESTORE] Local cache is already >= remote checkpoint — keeping local cache.", flush=True)
+            return 0
+
+        t0 = time.monotonic()
+        dl_parts = ["gh", "release", "download", release_tag, "--pattern", f"{prefix}-live.7z.*", "--dir", tmp_dir]
+        if repo:
+            dl_parts.extend(["--repo", repo])
+        rp = subprocess.run(dl_parts, capture_output=True, text=True)
+        if rp.returncode != 0:
+            print(f"[CHECKPOINT RESTORE] WARN: Failed downloading checkpoint parts: {rp.stderr[-400:]}", flush=True)
+            return 0
+
+        first_part = os.path.join(tmp_dir, f"{prefix}-live.7z.001")
+        if not os.path.isfile(first_part):
+            print("[CHECKPOINT RESTORE] WARN: First archive part .001 missing.", flush=True)
+            return 0
+
+        seven_z = find_7z()
+        rx = subprocess.run([seven_z, "x", "-y", f"-o{cache_dir}", first_part], capture_output=True, text=True)
+        if rx.returncode != 0:
+            print(f"[CHECKPOINT RESTORE] WARN: 7z extract failed (rc={rx.returncode}): {rx.stderr[-400:]}", flush=True)
+            return 0
+
+        new_count, new_bytes = scan_cache_dir(cache_dir)
+        print(
+            f"[CHECKPOINT RESTORE @ {fmt_ist()}] RESTORED {new_count} cached objects "
+            f"({new_bytes/1048576:.2f} MB) into {cache_dir} in {time.monotonic() - t0:.1f}s.",
+            flush=True,
+        )
+        return 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def do_run(args: argparse.Namespace) -> int:
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("[CHECKPOINT RUN] ERROR: No build command supplied after --", flush=True)
+        return 2
+
+    start = time.monotonic()
+    interval_sec = max(60, int(args.interval_minutes * 60))
+    eta_sec = max(10, int(args.eta_interval_sec))
+    soft_budget_sec = int(args.soft_timeout_minutes * 60) if args.soft_timeout_minutes > 0 else 0
+
+    init_count, init_bytes = scan_cache_dir(args.cache_dir)
+    print(
+        f"[CHECKPOINT RUN | {args.step} @ {fmt_ist()}] Starting build with live checkpoint backup every "
+        f"{args.interval_minutes} min + ETA every {eta_sec}s | Initial cache: {init_count} files "
+        f"({init_bytes/1048576:.2f} MB).",
+        flush=True,
+    )
+
+    state = {
+        "cur": 0,
+        "tot": 0,
+        "done": False,
+        "last_uploaded": init_count,
+        "ticks_saved": 0,
+        "soft_timed_out": False,
+    }
+    lock = threading.Lock()
+    upload_lock = threading.Lock()
+
+    def eta_thread() -> None:
+        next_tick = start + eta_sec
+        while True:
+            while time.monotonic() < next_tick:
+                with lock:
+                    if state["done"]:
+                        return
+                time.sleep(0.5)
+            with lock:
+                if state["done"]:
+                    return
+                cur = state["cur"]
+                tot = state["tot"]
+                ticks = state["ticks_saved"]
+            elapsed = time.monotonic() - start
+            c_cnt, c_bytes = scan_cache_dir(args.cache_dir)
+            now_dt = datetime.datetime.now(IST)
+            if tot > 0 and cur > 0:
+                pct = (cur / tot) * 100.0
+                rem = max(0.0, (tot - cur) * (elapsed / cur))
+                eta_dt = now_dt + datetime.timedelta(seconds=rem)
+                print(
+                    f"[ETA | {args.step}] Elapsed: {fmt_dur(elapsed)} | Progress: {cur}/{tot} ({pct:.1f}%) | "
+                    f"Est. Remaining: {fmt_dur(rem)} | Est. Done: {fmt_ist(eta_dt)} | "
+                    f"Live Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
+                    flush=True,
+                )
+            else:
+                rem = max(0.0, args.est_sec - elapsed)
+                eta_dt = now_dt + datetime.timedelta(seconds=rem)
+                note = f"~{fmt_dur(rem)}" if elapsed < args.est_sec else "over baseline (still running)"
+                print(
+                    f"[ETA | {args.step}] Elapsed: {fmt_dur(elapsed)} | Est. Remaining: {note} | "
+                    f"Est. Done: {fmt_ist(eta_dt)} | Live Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
+                    flush=True,
+                )
+            next_tick += eta_sec
+
+    def backup_thread() -> None:
+        tick_num = 0
+        next_backup = start + interval_sec
+        while True:
+            while time.monotonic() < next_backup:
+                with lock:
+                    if state["done"]:
+                        return
+                time.sleep(1.0)
+            with lock:
+                if state["done"]:
+                    return
+                prev = state["last_uploaded"]
+            tick_num += 1
+            with upload_lock:
+                ok, new_cnt = upload_snapshot(
+                    cache_dir=args.cache_dir,
+                    prefix=args.prefix,
+                    release_tag=args.release_tag,
+                    repo=args.repo,
+                    tick_label=f"TICK #{tick_num} ({args.interval_minutes}m)",
+                    last_uploaded_count=prev,
+                    min_delta=1,
+                )
+            with lock:
+                state["last_uploaded"] = new_cnt
+                if ok:
+                    state["ticks_saved"] += 1
+            next_backup += interval_sec
+
+    t_eta = threading.Thread(target=eta_thread, daemon=True)
+    t_bkp = threading.Thread(target=backup_thread, daemon=True)
+    t_eta.start()
+    t_bkp.start()
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    def watchdog() -> None:
+        if soft_budget_sec <= 0:
+            return
+        while True:
+            with lock:
+                if state["done"]:
+                    return
+            if time.monotonic() - start >= soft_budget_sec:
+                print(
+                    f"[CHECKPOINT RUN @ {fmt_ist()}] Soft build budget ({args.soft_timeout_minutes}m) reached — "
+                    f"terminating build cleanly to flush final checkpoint.",
+                    flush=True,
+                )
+                with lock:
+                    state["soft_timed_out"] = True
+                try:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                    else:
+                        proc.terminate()
+                except Exception:
+                    pass
+                return
+            time.sleep(2.0)
+
+    t_wd = threading.Thread(target=watchdog, daemon=True)
+    t_wd.start()
+
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            m = NINJA_RE.match(line)
+            if m:
+                with lock:
+                    state["cur"] = int(m.group(1))
+                    state["tot"] = int(m.group(2))
+    finally:
+        rc = proc.wait()
+        with lock:
+            state["done"] = True
+            prev_up = state["last_uploaded"]
+            timed_out = state["soft_timed_out"]
+            ticks_saved = state["ticks_saved"]
+        t_eta.join(timeout=3.0)
+        t_bkp.join(timeout=5.0)
+
+    # Always perform final synchronous checkpoint flush on exit (success, failure, or soft-timeout)
+    with upload_lock:
+        ok_final, final_cnt = upload_snapshot(
+            cache_dir=args.cache_dir,
+            prefix=args.prefix,
+            release_tag=args.release_tag,
+            repo=args.repo,
+            tick_label="FINAL-FLUSH",
+            last_uploaded_count=prev_up,
+            min_delta=1,
+        )
+
+    total_backups = ticks_saved + (1 if ok_final else 0)
+    print(
+        f"[CHECKPOINT RUN | {args.step} @ {fmt_ist()}] Finished (rc={rc}, soft_timeout={timed_out}) "
+        f"in {fmt_dur(time.monotonic() - start)} | Live mid-build backups: {ticks_saved} | "
+        f"Total backups uploaded: {total_backups} | Final cached objs: {final_cnt}.",
+        flush=True,
+    )
+    if timed_out:
+        return 124
+    return rc
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Minute-based rolling sccache checkpoint manager.")
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    for name in ("restore", "flush", "run"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--cache-dir", required=True, help="Path to sccache directory (e.g. C:\\sccache_dir)")
+        sp.add_argument("--prefix", required=True, help="Checkpoint asset prefix (e.g. sccache-fi-<key>)")
+        sp.add_argument("--release-tag", default="sccache-checkpoint", help="GitHub Pre-Release tag")
+        sp.add_argument("--repo", default=None, help="Optional owner/repo override")
+        if name == "run":
+            sp.add_argument("--step", required=True, help="Step label for ETA logs")
+            sp.add_argument("--interval-minutes", type=float, default=5.0, help="Backup interval in minutes (default 5)")
+            sp.add_argument("--eta-interval-sec", type=int, default=60, help="ETA heartbeat interval in seconds (default 60)")
+            sp.add_argument("--est-sec", type=int, default=600, help="Baseline ETA in seconds")
+            sp.add_argument("--soft-timeout-minutes", type=int, default=300, help="Graceful soft-timeout in minutes (0=off)")
+            sp.add_argument("cmd", nargs=argparse.REMAINDER, help="Build command after --")
+
+    args = parser.parse_args()
+    if args.mode == "restore":
+        return do_restore(args.cache_dir, args.prefix, args.release_tag, args.repo)
+    if args.mode == "flush":
+        upload_snapshot(args.cache_dir, args.prefix, args.release_tag, args.repo, "MANUAL-FLUSH", -1, min_delta=1)
+        return 0
+    return do_run(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

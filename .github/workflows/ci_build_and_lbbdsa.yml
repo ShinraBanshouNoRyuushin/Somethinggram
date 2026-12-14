@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [Master]
   workflow_dispatch:
+    inputs:
+      checkpoint_interval_minutes:
+        description: 'Minute interval for live rolling sccache backup (default: 5)'
+        required: false
+        default: '5'
+        type: string
 
 permissions:
   contents: write
@@ -20,7 +26,7 @@ jobs:
   build_and_lbbdsa:
     name: Build Hardened Win64 Client + LBBDSA Verification
     runs-on: windows-latest
-    timeout-minutes: 240
+    timeout-minutes: 350
 
     steps:
       - name: Checkout Telegram-Client-Telestream
@@ -31,131 +37,168 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Free ~35 GB on C:\
+      - name: Free ~35 GB on C:\ (60s ETA)
         shell: pwsh
-        run: ./scripts/purge_runner_disk.ps1
+        run: python scripts/step_eta.py --step "Free ~35 GB on C:" --est-sec 90 -- pwsh -NoProfile -File scripts/purge_runner_disk.ps1
 
-      - name: Resolve pinned upstream metadata & CACHE_KEY
+      - name: Resolve pinned upstream metadata & CACHE_KEY (60s ETA)
         id: meta
         shell: pwsh
         run: |
-          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
-          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
-          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
-          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
-          Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
-          Write-Output "version=$($u.version)" >> $env:GITHUB_OUTPUT
-          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
-          Write-Output "windows_sdk=$($u.windows_sdk)" >> $env:GITHUB_OUTPUT
-          Write-Output "msvc_toolset=$($u.msvc_toolset)" >> $env:GITHUB_OUTPUT
-          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
+          python scripts/step_eta.py --step "Resolve metadata & CACHE_KEY" --est-sec 10 -- pwsh -NoProfile -Command "
+            \$u = Get-Content upstream.json -Raw | ConvertFrom-Json;
+            \$keyRaw = \"\$(\$u.upstream_tag)-\$(\$u.upstream_commit.Substring(0,12))-\$(\$u.windows_sdk)-\$(\$u.msvc_toolset)-win64\";
+            \$sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes(\$keyRaw))).Replace('-','').ToLower().Substring(0,16);
+            \$cacheKey = \"tdesktop-\$(\$u.upstream_tag)-win64-\$sha\";
+            Write-Output \"cache_key=\$cacheKey\" >> \$env:GITHUB_OUTPUT;
+            Write-Output \"version=\$(\$u.version)\" >> \$env:GITHUB_OUTPUT;
+            Write-Output \"upstream_tag=\$(\$u.upstream_tag)\" >> \$env:GITHUB_OUTPUT;
+            Write-Output \"windows_sdk=\$(\$u.windows_sdk)\" >> \$env:GITHUB_OUTPUT;
+            Write-Output \"msvc_toolset=\$(\$u.msvc_toolset)\" >> \$env:GITHUB_OUTPUT;
+            Write-Output \"cache_release_tag=\$(\$u.cache_release_tag)\" >> \$env:GITHUB_OUTPUT;
+            Write-Host \"[OK] Resolved CACHE_KEY=\$cacheKey\"
+          "
 
-      - name: Verify permanent tdesktop-libs-cache availability
+      - name: Verify permanent tdesktop-libs-cache availability (60s ETA)
         id: cache_check
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = "Continue"
-          $assets = gh release view "${{ steps.meta.outputs.cache_release_tag }}" --json assets --jq '.assets[].name' 2>$null
-          if ($LASTEXITCODE -eq 0 -and ($assets -match "${{ steps.meta.outputs.cache_key }}-final\.sha256")) {
-            Write-Output "ready=true" >> $env:GITHUB_OUTPUT
-            Write-Host "[OK] Permanent tdesktop-libs-cache is ready: ${{ steps.meta.outputs.cache_key }}"
-          } else {
-            Write-Output "ready=false" >> $env:GITHUB_OUTPUT
-            Write-Host "[INFO] Permanent tdesktop-libs-cache not yet published. Run 'Build Permanent tdesktop-libs-cache (Win64)' first."
-          }
-          exit 0
+          python scripts/step_eta.py --step "Verify tdesktop-libs-cache" --est-sec 15 -- pwsh -NoProfile -Command "
+            \$ErrorActionPreference = 'Continue';
+            \$assets = gh release view '${{ steps.meta.outputs.cache_release_tag }}' --json assets --jq '.assets[].name' 2>\$null;
+            if (\$LASTEXITCODE -eq 0 -and (\$assets -match '${{ steps.meta.outputs.cache_key }}-final\.sha256')) {
+              Write-Output 'ready=true' >> \$env:GITHUB_OUTPUT;
+              Write-Host '[OK] Permanent tdesktop-libs-cache is ready: ${{ steps.meta.outputs.cache_key }}';
+            } else {
+              Write-Output 'ready=false' >> \$env:GITHUB_OUTPUT;
+              Write-Host '[INFO] Permanent tdesktop-libs-cache not yet published.';
+            }
+            exit 0
+          "
 
-      - name: Validate overlay scripts & security header (Always Runs)
+      - name: Validate overlay scripts, shim & security header (60s ETA)
         shell: pwsh
         run: |
-          python -m py_compile patches/apply_patches.py
-          $hdr = Get-Content telestream/tsb_security.hpp -Raw
-          if ($hdr -notmatch 'kLoopbackBindAddress = "127\.0\.0\.1"' -or $hdr -notmatch 'kAllowNonLoopbackBind = false') {
-            throw "Security invariant violation in telestream/tsb_security.hpp"
-          }
-          Write-Host "[OK] Overlay patcher syntax & zero-trust security invariants verified."
+          python scripts/step_eta.py --step "Validate overlay & security header" --est-sec 10 -- pwsh -NoProfile -Command "
+            python -m py_compile patches/apply_patches.py scripts/step_eta.py scripts/sccache_checkpoint_daemon.py;
+            if (-not (Test-Path patches/pch_to_fi_shim.cmake)) { throw 'Missing patches/pch_to_fi_shim.cmake' }
+            \$hdr = Get-Content telestream/tsb_security.hpp -Raw;
+            if (\$hdr -notmatch 'kLoopbackBindAddress = \"127\.0\.0\.1\"' -or \$hdr -notmatch 'kAllowNonLoopbackBind = false') {
+              throw 'Security invariant violation in telestream/tsb_security.hpp';
+            }
+            Write-Host '[OK] Overlay patcher, PCH-to-/FI shim, checkpoint daemon & security invariants verified.'
+          "
 
-      - name: Restore sccache MSVC compiler cache
+      - name: Restore sccache MSVC compiler cache (Actions Cache)
         if: steps.cache_check.outputs.ready == 'true'
         uses: actions/cache/restore@v6
         with:
           path: C:\sccache_dir
-          key: sccache-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
+          key: sccache-fi-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
           restore-keys: |
-            sccache-${{ steps.meta.outputs.cache_key }}-
+            sccache-fi-${{ steps.meta.outputs.cache_key }}-
 
-      - name: Install native sccache binary (Zero Node 20 Actions)
-        if: steps.cache_check.outputs.ready == 'true'
-        shell: pwsh
-        run: |
-          $scDir = 'C:\sccache_bin'
-          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
-          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='TeleStreamBot-CI'}
-          $asset = $rel.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc\.zip$' } | Select-Object -First 1
-          $zipPath = Join-Path $env:RUNNER_TEMP 'sccache.zip'
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath $scDir -Force
-          $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
-          Add-Content -Path $env:GITHUB_PATH -Value $exe.Directory.FullName
-          Write-Output "SCCACHE_DIR=C:\sccache_dir" >> $env:GITHUB_ENV
-          Write-Output "SCCACHE_CACHE_SIZE=6G" >> $env:GITHUB_ENV
-          Write-Output "SCCACHE_IDLE_TIMEOUT=0" >> $env:GITHUB_ENV
-
-      - name: Initialize native MSVC x64 environment
-        if: steps.cache_check.outputs.ready == 'true'
-        shell: pwsh
-        run: ./scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
-
-      - name: Hydrate permanent tdesktop-libs-cache & apply TeleStream overlay
+      - name: Restore newer sccache checkpoint from permanent Pre-Release (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
-          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
-          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
-          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
-          $key = "${{ steps.meta.outputs.cache_key }}"
-          gh release download "${{ steps.meta.outputs.cache_release_tag }}" --pattern "$key-final.*" --dir $dlDir
-          $firstPart = Get-ChildItem $dlDir -Filter "$key-final.7z.001" | Select-Object -First 1
-          7z x -y "-o$tbuild" $firstPart.FullName
-          Remove-Item $dlDir -Recurse -Force
+          python scripts/step_eta.py --step "Restore sccache-checkpoint Pre-Release" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "sccache-checkpoint"
 
-          git clone --depth 1 --branch "${{ steps.meta.outputs.upstream_tag }}" --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
-          python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
-          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+      - name: Install native sccache binary (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          python scripts/step_eta.py --step "Install native sccache" --est-sec 20 -- pwsh -NoProfile -Command "
+            \$scDir = 'C:\sccache_bin';
+            New-Item -ItemType Directory -Force -Path \$scDir, 'C:\sccache_dir' | Out-Null;
+            \$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='TeleStreamBot-CI'};
+            \$asset = \$rel.assets | Where-Object { \$_.name -match 'x86_64-pc-windows-msvc\.zip\$' } | Select-Object -First 1;
+            \$zipPath = Join-Path \$env:RUNNER_TEMP 'sccache.zip';
+            Invoke-WebRequest -Uri \$asset.browser_download_url -OutFile \$zipPath;
+            Expand-Archive -Path \$zipPath -DestinationPath \$scDir -Force;
+            \$exe = Get-ChildItem \$scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1;
+            Add-Content -Path \$env:GITHUB_PATH -Value \$exe.Directory.FullName;
+            Write-Output 'SCCACHE_DIR=C:\sccache_dir' >> \$env:GITHUB_ENV;
+            Write-Output 'SCCACHE_CACHE_SIZE=6G' >> \$env:GITHUB_ENV;
+            Write-Output 'SCCACHE_IDLE_TIMEOUT=0' >> \$env:GITHUB_ENV;
+          "
 
-      - name: Configure & compile hardened Release Telegram.exe (Ninja + sccache)
+      - name: Initialize native MSVC x64 environment (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        run: python scripts/step_eta.py --step "Initialize MSVC x64 env" --est-sec 15 -- pwsh -NoProfile -File scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
+
+      - name: Hydrate permanent tdesktop-libs-cache & apply TeleStream overlay (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/step_eta.py --step "Hydrate libs cache & clone tdesktop" --est-sec 180 -- pwsh -NoProfile -Command "
+            \$ErrorActionPreference = 'Stop';
+            \$tbuild = Join-Path \$env:USERPROFILE 'TBuild';
+            New-Item -ItemType Directory -Force -Path \$tbuild | Out-Null;
+            \$dlDir = Join-Path \$env:RUNNER_TEMP 'dl_libs';
+            New-Item -ItemType Directory -Force -Path \$dlDir | Out-Null;
+            \$key = '${{ steps.meta.outputs.cache_key }}';
+            gh release download '${{ steps.meta.outputs.cache_release_tag }}' --pattern \"\$key-final.*\" --dir \$dlDir;
+            \$firstPart = Get-ChildItem \$dlDir -Filter \"\$key-final.7z.001\" | Select-Object -First 1;
+            7z x -y \"-o\$tbuild\" \$firstPart.FullName;
+            Remove-Item \$dlDir -Recurse -Force;
+            git clone --depth 1 --branch '${{ steps.meta.outputs.upstream_tag }}' --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git \"\$tbuild\tdesktop\";
+            python patches/apply_patches.py --tdesktop \"\$tbuild\tdesktop\";
+            Write-Output \"TBUILD=\$tbuild\" >> \$env:GITHUB_ENV;
+          "
+
+      - name: Configure hardened Release Telegram.exe (PCH-to-/FI shim, 60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: cmd
         run: |
-          cd /d %TBUILD%\tdesktop\Telegram || exit /b 1
-          call configure.bat ^
-            -G "Ninja Multi-Config" ^
-            -D TDESKTOP_API_TEST=ON ^
-            -D CMAKE_CONFIGURATION_TYPES=Release ^
-            -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
-            -D CMAKE_C_COMPILER_LAUNCHER=sccache ^
-            -D CMAKE_CXX_COMPILER_LAUNCHER=sccache ^
-            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
-            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON || exit /b 1
-          cmake --build ..\out --config Release --target Telegram --parallel || exit /b 1
-          sccache --show-stats
+          python scripts/step_eta.py --step "Configure tdesktop (CMake + PCH-to-/FI)" --est-sec 120 -- cmd /c "cd /d %TBUILD%\tdesktop\Telegram && call configure.bat -G ""Ninja Multi-Config"" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE=%GITHUB_WORKSPACE%\patches\pch_to_fi_shim.cmake -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON"
 
-      - name: Save Fail-Safe sccache Checkpoint (Always)
+      - name: Compile hardened Release Telegram.exe (5-Min Live Backup + 60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $interval = "${{ inputs.checkpoint_interval_minutes || '5' }}"
+          $outDir = Join-Path $env:TBUILD 'tdesktop\out'
+          python scripts/sccache_checkpoint_daemon.py run `
+            --cache-dir "C:\sccache_dir" `
+            --prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" `
+            --release-tag "sccache-checkpoint" `
+            --step "Compile Telegram.exe (Ninja + sccache)" `
+            --interval-minutes $interval `
+            --eta-interval-sec 60 `
+            --est-sec 3600 `
+            --soft-timeout-minutes 300 `
+            -- cmake --build "$outDir" --config Release --target Telegram --parallel
+          $buildRc = $LASTEXITCODE
+          sccache --show-stats
+          if ($buildRc -eq 124) {
+            Write-Host "[CHECKPOINT] Graceful 300m soft-timeout reached. All compiled objects saved to sccache-checkpoint; re-run to resume from cache."
+            exit 1
+          }
+          exit $buildRc
+
+      - name: Save Fail-Safe sccache Checkpoint (Actions Cache, Always)
         if: always() && steps.cache_check.outputs.ready == 'true'
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
           path: C:\sccache_dir
-          key: sccache-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: sccache-fi-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Enforce Windows VM True Max Display Resolution
+      - name: Enforce Windows VM True Max Display Resolution (60s ETA)
         shell: pwsh
         run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'set_max_display.ps1'
+          @'
           $ErrorActionPreference = 'Stop'
           Add-Type -TypeDefinition @'
           using System;
@@ -216,11 +259,16 @@ jobs:
           if ($best.dmPelsWidth -gt 1024 -and $cur.dmPelsWidth -le 1024 -and $cur.dmPelsHeight -le 768) {
               throw 'FATAL: Windows VM remained stuck at 1024x768 despite higher supported display mode!'
           }
+          '@ | Set-Content $scriptPath -Encoding utf8
+          python scripts/step_eta.py --step "Enforce Windows VM Max Display Resolution" --est-sec 15 -- pwsh -NoProfile -File $scriptPath
 
-      - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate
+      - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
         run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'lbbdsa_gate.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
           $exe = "$env:TBUILD\tdesktop\out\Release\Telegram.exe"
           if (-not (Test-Path $exe)) { throw "Telegram.exe not found at $exe" }
 
@@ -269,6 +317,8 @@ jobs:
           $lingering = Get-Process -Name 'TeleStreamClient' -ErrorAction SilentlyContinue
           if ($lingering) { throw "Lingering process detected after teardown!" }
           Write-Host "[LBBDSA PASS] Clean-room GUI launch, screenshot capture, and 0-orphan teardown verified!"
+          '@ | Set-Content $scriptPath -Encoding utf8
+          python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 30 -- pwsh -NoProfile -File $scriptPath
 
       - name: Upload LBBDSA Evidence Artifact
         if: steps.cache_check.outputs.ready == 'true'
@@ -278,15 +328,16 @@ jobs:
           path: ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_launch.png
           retention-days: 7
 
-      - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer)
+      - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer, 60s ETA)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'hard_gate.ps1'
+          @'
           $ErrorActionPreference = 'Stop'
           $failures = @()
 
-          # 1. Active Windows VM Max-Resolution Assertion (>= 1920x1080)
           Add-Type -AssemblyName System.Windows.Forms
           $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           $w = $bounds.Width; $h = $bounds.Height
@@ -296,7 +347,6 @@ jobs:
             Write-Host "[GATE PASS] Active Windows VM resolution: ${w}x${h} (>= 1920x1080)"
           }
 
-          # 2. 7-Zip / PATH Preservation Sanity Check
           $has7z = (Get-Command 7z -ErrorAction SilentlyContinue) -or (Test-Path 'C:\Program Files\7-Zip\7z.exe')
           if (-not $has7z) {
             $failures += "7z executable missing from PATH and C:\Program Files\7-Zip\7z.exe."
@@ -304,7 +354,6 @@ jobs:
             Write-Host "[GATE PASS] 7-Zip binary reachable."
           }
 
-          # 3. Live Zero-Annotation Enforcer across current workflow run
           $hdr = @{
             Authorization = "Bearer $($env:GH_TOKEN)"
             Accept        = 'application/vnd.github+json'
@@ -332,3 +381,5 @@ jobs:
             exit 1
           }
           "### Hard Compliance Gate: PASS (7-Zip OK, 0 annotations)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '@ | Set-Content $scriptPath -Encoding utf8
+          python scripts/step_eta.py --step "Hard Compliance Gate" --est-sec 15 -- pwsh -NoProfile -File $scriptPath
