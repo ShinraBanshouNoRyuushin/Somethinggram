@@ -39,25 +39,28 @@ jobs:
 
       - name: Free ~35 GB on C:\ (60s ETA)
         shell: pwsh
-        run: python scripts/step_eta.py --step "Free ~35 GB on C:" --est-sec 90 -- pwsh -NoProfile -File scripts/purge_runner_disk.ps1
+        run: python scripts/step_eta.py --step "Free ~35 GB on C:" --est-sec 360 -- pwsh -NoProfile -File scripts/purge_runner_disk.ps1
 
       - name: Resolve pinned upstream metadata & CACHE_KEY (60s ETA)
         id: meta
         shell: pwsh
         run: |
-          python scripts/step_eta.py --step "Resolve metadata & CACHE_KEY" --est-sec 10 -- pwsh -NoProfile -Command "
-            \$u = Get-Content upstream.json -Raw | ConvertFrom-Json;
-            \$keyRaw = \"\$(\$u.upstream_tag)-\$(\$u.upstream_commit.Substring(0,12))-\$(\$u.windows_sdk)-\$(\$u.msvc_toolset)-win64\";
-            \$sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes(\$keyRaw))).Replace('-','').ToLower().Substring(0,16);
-            \$cacheKey = \"tdesktop-\$(\$u.upstream_tag)-win64-\$sha\";
-            Write-Output \"cache_key=\$cacheKey\" >> \$env:GITHUB_OUTPUT;
-            Write-Output \"version=\$(\$u.version)\" >> \$env:GITHUB_OUTPUT;
-            Write-Output \"upstream_tag=\$(\$u.upstream_tag)\" >> \$env:GITHUB_OUTPUT;
-            Write-Output \"windows_sdk=\$(\$u.windows_sdk)\" >> \$env:GITHUB_OUTPUT;
-            Write-Output \"msvc_toolset=\$(\$u.msvc_toolset)\" >> \$env:GITHUB_OUTPUT;
-            Write-Output \"cache_release_tag=\$(\$u.cache_release_tag)\" >> \$env:GITHUB_OUTPUT;
-            Write-Host \"[OK] Resolved CACHE_KEY=\$cacheKey\"
-          "
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_resolve_meta.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
+          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
+          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
+          Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$($u.version)" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "windows_sdk=$($u.windows_sdk)" >> $env:GITHUB_OUTPUT
+          Write-Output "msvc_toolset=$($u.msvc_toolset)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
+          Write-Host "[OK] Resolved CACHE_KEY=$cacheKey"
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Resolve metadata & CACHE_KEY" --est-sec 10 -- pwsh -NoProfile -File $scriptPath
 
       - name: Verify permanent tdesktop-libs-cache availability (60s ETA)
         id: cache_check
@@ -65,31 +68,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/step_eta.py --step "Verify tdesktop-libs-cache" --est-sec 15 -- pwsh -NoProfile -Command "
-            \$ErrorActionPreference = 'Continue';
-            \$assets = gh release view '${{ steps.meta.outputs.cache_release_tag }}' --json assets --jq '.assets[].name' 2>\$null;
-            if (\$LASTEXITCODE -eq 0 -and (\$assets -match '${{ steps.meta.outputs.cache_key }}-final\.sha256')) {
-              Write-Output 'ready=true' >> \$env:GITHUB_OUTPUT;
-              Write-Host '[OK] Permanent tdesktop-libs-cache is ready: ${{ steps.meta.outputs.cache_key }}';
-            } else {
-              Write-Output 'ready=false' >> \$env:GITHUB_OUTPUT;
-              Write-Host '[INFO] Permanent tdesktop-libs-cache not yet published.';
-            }
-            exit 0
-          "
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_verify_cache.ps1'
+          @'
+          $ErrorActionPreference = 'Continue'
+          $assets = gh release view '${{ steps.meta.outputs.cache_release_tag }}' --json assets --jq '.assets[].name' 2>$null
+          if ($LASTEXITCODE -eq 0 -and ($assets -match '${{ steps.meta.outputs.cache_key }}-final\.sha256')) {
+            Write-Output 'ready=true' >> $env:GITHUB_OUTPUT
+            Write-Host '[OK] Permanent tdesktop-libs-cache is ready: ${{ steps.meta.outputs.cache_key }}'
+          } else {
+            Write-Output 'ready=false' >> $env:GITHUB_OUTPUT
+            Write-Host '[INFO] Permanent tdesktop-libs-cache not yet published.'
+          }
+          exit 0
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Verify tdesktop-libs-cache" --est-sec 15 -- pwsh -NoProfile -File $scriptPath
 
       - name: Validate overlay scripts, shim & security header (60s ETA)
         shell: pwsh
         run: |
-          python scripts/step_eta.py --step "Validate overlay & security header" --est-sec 10 -- pwsh -NoProfile -Command "
-            python -m py_compile patches/apply_patches.py scripts/step_eta.py scripts/sccache_checkpoint_daemon.py;
-            if (-not (Test-Path patches/pch_to_fi_shim.cmake)) { throw 'Missing patches/pch_to_fi_shim.cmake' }
-            \$hdr = Get-Content telestream/tsb_security.hpp -Raw;
-            if (\$hdr -notmatch 'kLoopbackBindAddress = \"127\.0\.0\.1\"' -or \$hdr -notmatch 'kAllowNonLoopbackBind = false') {
-              throw 'Security invariant violation in telestream/tsb_security.hpp';
-            }
-            Write-Host '[OK] Overlay patcher, PCH-to-/FI shim, checkpoint daemon & security invariants verified.'
-          "
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_validate_overlay.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile patches/apply_patches.py scripts/step_eta.py scripts/sccache_checkpoint_daemon.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path patches/pch_to_fi_shim.cmake)) { throw 'Missing patches/pch_to_fi_shim.cmake' }
+          $hdr = Get-Content telestream/tsb_security.hpp -Raw
+          if ($hdr -notmatch 'kLoopbackBindAddress = "127\.0\.0\.1"' -or $hdr -notmatch 'kAllowNonLoopbackBind = false') {
+            throw 'Security invariant violation in telestream/tsb_security.hpp'
+          }
+          Write-Host '[OK] Overlay patcher, PCH-to-/FI shim, checkpoint daemon & security invariants verified.'
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Validate overlay & security header" --est-sec 10 -- pwsh -NoProfile -File $scriptPath
 
       - name: Restore sccache MSVC compiler cache (Actions Cache)
         if: steps.cache_check.outputs.ready == 'true'
@@ -112,20 +121,24 @@ jobs:
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
         run: |
-          python scripts/step_eta.py --step "Install native sccache" --est-sec 20 -- pwsh -NoProfile -Command "
-            \$scDir = 'C:\sccache_bin';
-            New-Item -ItemType Directory -Force -Path \$scDir, 'C:\sccache_dir' | Out-Null;
-            \$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='TeleStreamBot-CI'};
-            \$asset = \$rel.assets | Where-Object { \$_.name -match 'x86_64-pc-windows-msvc\.zip\$' } | Select-Object -First 1;
-            \$zipPath = Join-Path \$env:RUNNER_TEMP 'sccache.zip';
-            Invoke-WebRequest -Uri \$asset.browser_download_url -OutFile \$zipPath;
-            Expand-Archive -Path \$zipPath -DestinationPath \$scDir -Force;
-            \$exe = Get-ChildItem \$scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1;
-            Add-Content -Path \$env:GITHUB_PATH -Value \$exe.Directory.FullName;
-            Write-Output 'SCCACHE_DIR=C:\sccache_dir' >> \$env:GITHUB_ENV;
-            Write-Output 'SCCACHE_CACHE_SIZE=6G' >> \$env:GITHUB_ENV;
-            Write-Output 'SCCACHE_IDLE_TIMEOUT=0' >> \$env:GITHUB_ENV;
-          "
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_install_sccache.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $scDir = 'C:\sccache_bin'
+          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='TeleStreamBot-CI'}
+          $asset = $rel.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc\.zip$' } | Select-Object -First 1
+          $zipPath = Join-Path $env:RUNNER_TEMP 'sccache.zip'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $scDir -Force
+          $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.Directory.FullName
+          Write-Output 'SCCACHE_DIR=C:\sccache_dir' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_CACHE_SIZE=6G' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_IDLE_TIMEOUT=0' >> $env:GITHUB_ENV
+          Write-Host "[OK] Installed sccache at $($exe.FullName)"
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Install native sccache" --est-sec 20 -- pwsh -NoProfile -File $scriptPath
 
       - name: Initialize native MSVC x64 environment (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
@@ -138,27 +151,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/step_eta.py --step "Hydrate libs cache & clone tdesktop" --est-sec 180 -- pwsh -NoProfile -Command "
-            \$ErrorActionPreference = 'Stop';
-            \$tbuild = Join-Path \$env:USERPROFILE 'TBuild';
-            New-Item -ItemType Directory -Force -Path \$tbuild | Out-Null;
-            \$dlDir = Join-Path \$env:RUNNER_TEMP 'dl_libs';
-            New-Item -ItemType Directory -Force -Path \$dlDir | Out-Null;
-            \$key = '${{ steps.meta.outputs.cache_key }}';
-            gh release download '${{ steps.meta.outputs.cache_release_tag }}' --pattern \"\$key-final.*\" --dir \$dlDir;
-            \$firstPart = Get-ChildItem \$dlDir -Filter \"\$key-final.7z.001\" | Select-Object -First 1;
-            7z x -y \"-o\$tbuild\" \$firstPart.FullName;
-            Remove-Item \$dlDir -Recurse -Force;
-            git clone --depth 1 --branch '${{ steps.meta.outputs.upstream_tag }}' --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git \"\$tbuild\tdesktop\";
-            python patches/apply_patches.py --tdesktop \"\$tbuild\tdesktop\";
-            Write-Output \"TBUILD=\$tbuild\" >> \$env:GITHUB_ENV;
-          "
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_hydrate_libs.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $key = '${{ steps.meta.outputs.cache_key }}'
+          gh release download '${{ steps.meta.outputs.cache_release_tag }}' --pattern "$key-final.*" --dir $dlDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $firstPart = Get-ChildItem $dlDir -Filter "$key-final.7z.001" | Select-Object -First 1
+          7z x -y "-o$tbuild" $firstPart.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $dlDir -Recurse -Force
+          git clone --depth 1 --branch '${{ steps.meta.outputs.upstream_tag }}' --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+          Write-Host "[OK] Hydrated tdesktop-libs-cache & applied TeleStream overlay in $tbuild"
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Hydrate libs cache & clone tdesktop" --est-sec 180 -- pwsh -NoProfile -File $scriptPath
 
       - name: Configure hardened Release Telegram.exe (PCH-to-/FI shim, 60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
-        shell: cmd
+        shell: pwsh
         run: |
-          python scripts/step_eta.py --step "Configure tdesktop (CMake + PCH-to-/FI)" --est-sec 120 -- cmd /c "cd /d %TBUILD%\tdesktop\Telegram && call configure.bat -G ""Ninja Multi-Config"" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE=%GITHUB_WORKSPACE%\patches\pch_to_fi_shim.cmake -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON"
+          $batPath = Join-Path $env:RUNNER_TEMP 'step_configure_tdesktop.bat'
+          @"
+          @echo off
+          cd /d "$($env:TBUILD)\tdesktop\Telegram" || exit /b 1
+          call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$($env:GITHUB_WORKSPACE)\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          "@ | Set-Content -Path $batPath -Encoding ASCII
+          python scripts/step_eta.py --step "Configure tdesktop (CMake + PCH-to-/FI)" --est-sec 120 -- cmd /c $batPath
 
       - name: Compile hardened Release Telegram.exe (1-Min Live Backup + 60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
