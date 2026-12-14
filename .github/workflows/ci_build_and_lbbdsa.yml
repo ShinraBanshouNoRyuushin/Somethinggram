@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       checkpoint_interval_minutes:
-        description: 'Minute interval for live rolling sccache backup (default: 5)'
+        description: 'Minute interval for live rolling sccache backup (default: 1)'
         required: false
-        default: '5'
+        default: '1'
         type: string
 
 permissions:
@@ -160,13 +160,13 @@ jobs:
         run: |
           python scripts/step_eta.py --step "Configure tdesktop (CMake + PCH-to-/FI)" --est-sec 120 -- cmd /c "cd /d %TBUILD%\tdesktop\Telegram && call configure.bat -G ""Ninja Multi-Config"" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE=%GITHUB_WORKSPACE%\patches\pch_to_fi_shim.cmake -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON"
 
-      - name: Compile hardened Release Telegram.exe (5-Min Live Backup + 60s ETA)
+      - name: Compile hardened Release Telegram.exe (1-Min Live Backup + 60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $interval = "${{ inputs.checkpoint_interval_minutes || '5' }}"
+          $interval = "${{ inputs.checkpoint_interval_minutes || '1' }}"
           $outDir = Join-Path $env:TBUILD 'tdesktop\out'
           python scripts/sccache_checkpoint_daemon.py run `
             --cache-dir "C:\sccache_dir" `
@@ -175,7 +175,7 @@ jobs:
             --step "Compile Telegram.exe (Ninja + sccache)" `
             --interval-minutes $interval `
             --eta-interval-sec 60 `
-            --est-sec 3600 `
+            --est-sec 14400 `
             --soft-timeout-minutes 300 `
             -- cmake --build "$outDir" --config Release --target Telegram --parallel
           $buildRc = $LASTEXITCODE

@@ -2,7 +2,7 @@
 """
 sccache_checkpoint_daemon.py — Minute-based live rolling backup & restore for sccache.
 
-Backs up C:\\sccache_dir every N minutes (default: 5 minutes) to a dedicated rolling
+Backs up C:\\sccache_dir every N minutes (default: 1 minute) to a dedicated rolling
 GitHub Pre-Release (`sccache-checkpoint`) using zero-CPU 7-Zip Store mode (-mx=0,
 since sccache entries are already zstd-compressed) and atomic `gh release upload --clobber`.
 
@@ -369,7 +369,8 @@ def do_run(args: argparse.Namespace) -> int:
                 state["last_uploaded"] = new_cnt
                 if ok:
                     state["ticks_saved"] += 1
-            next_backup += interval_sec
+            while next_backup <= time.monotonic():
+                next_backup += interval_sec
 
     t_eta = threading.Thread(target=eta_thread, daemon=True)
     t_bkp = threading.Thread(target=backup_thread, daemon=True)
@@ -470,7 +471,7 @@ def main() -> int:
         sp.add_argument("--repo", default=None, help="Optional owner/repo override")
         if name == "run":
             sp.add_argument("--step", required=True, help="Step label for ETA logs")
-            sp.add_argument("--interval-minutes", type=float, default=5.0, help="Backup interval in minutes (default 5)")
+            sp.add_argument("--interval-minutes", type=float, default=1.0, help="Backup interval in minutes (default 1)")
             sp.add_argument("--eta-interval-sec", type=int, default=60, help="ETA heartbeat interval in seconds (default 60)")
             sp.add_argument("--est-sec", type=int, default=600, help="Baseline ETA in seconds")
             sp.add_argument("--soft-timeout-minutes", type=int, default=300, help="Graceful soft-timeout in minutes (0=off)")
