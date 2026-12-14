@@ -20,7 +20,7 @@ jobs:
   build_and_lbbdsa:
     name: Build Hardened Win64 Client + LBBDSA Verification
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
 
     steps:
       - name: Checkout Telegram-Client-Telestream
@@ -101,6 +101,7 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $exe.Directory.FullName
           Write-Output "SCCACHE_DIR=C:\sccache_dir" >> $env:GITHUB_ENV
           Write-Output "SCCACHE_CACHE_SIZE=6G" >> $env:GITHUB_ENV
+          Write-Output "SCCACHE_IDLE_TIMEOUT=0" >> $env:GITHUB_ENV
 
       - name: Initialize native MSVC x64 environment
         if: steps.cache_check.outputs.ready == 'true'
@@ -223,15 +224,34 @@ jobs:
           $exe = "$env:TBUILD\tdesktop\out\Release\Telegram.exe"
           if (-not (Test-Path $exe)) { throw "Telegram.exe not found at $exe" }
 
-          $hdr = dumpbin /headers $exe | Out-String
-          foreach ($flag in @('High Entropy VA', 'Dynamic base', 'NX compatible', 'Guard', 'CET compatible')) {
-            if ($hdr -notmatch $flag) { throw "Missing required binary hardening flag: $flag" }
-            Write-Host "[SECURITY PASS] Verified PE mitigation: $flag"
+          $hdr = dumpbin /headers /loadconfig $exe | Out-String
+          Write-Host "[SECURITY AUDIT] PE Mitigation Header Extract:"
+          ($hdr -split "`r?`n") | Where-Object {
+            $_ -match 'DLL characteristics|High Entropy|Dynamic base|NX compatible|Guard|CET|CF Instrumented'
+          } | ForEach-Object { Write-Host "  $_" }
+
+          $checks = @(
+            @{ Name = 'High Entropy VA'; Pattern = 'High Entropy Virtual Addresses|High Entropy VA' },
+            @{ Name = 'Dynamic base';    Pattern = 'Dynamic base' },
+            @{ Name = 'NX compatible';   Pattern = 'NX compatible' },
+            @{ Name = 'Guard';           Pattern = 'Control Flow Guard|Guard' },
+            @{ Name = 'CET compatible';  Pattern = 'CET compatible' }
+          )
+          foreach ($c in $checks) {
+            if ($hdr -notmatch $c.Pattern) { throw "Missing required binary hardening flag: $($c.Name)" }
+            Write-Host "[SECURITY PASS] Verified PE mitigation: $($c.Name)"
           }
 
+          $releaseDir = Split-Path -Parent $exe
           $cleanDir = Join-Path $env:RUNNER_TEMP 'lbbdsa_clean_room'
           New-Item -ItemType Directory -Force -Path $cleanDir | Out-Null
           Copy-Item $exe (Join-Path $cleanDir 'TeleStreamClient.exe')
+          Get-ChildItem -Path $releaseDir -Filter '*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName -Destination $cleanDir -Force
+          }
+          if (Test-Path (Join-Path $releaseDir 'modules')) {
+            Copy-Item (Join-Path $releaseDir 'modules') -Destination (Join-Path $cleanDir 'modules') -Recurse -Force
+          }
           $proc = Start-Process -FilePath (Join-Path $cleanDir 'TeleStreamClient.exe') -WorkingDirectory $cleanDir -PassThru
           Start-Sleep -Seconds 6
           if ($proc.HasExited) { throw "TeleStreamClient.exe exited prematurely with code $($proc.ExitCode)" }
