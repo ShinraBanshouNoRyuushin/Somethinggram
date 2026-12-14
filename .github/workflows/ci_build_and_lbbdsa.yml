@@ -131,7 +131,7 @@ jobs:
         if: steps.cache_check.outputs.ready == 'true'
         shell: cmd
         run: |
-          cd %TBUILD%\tdesktop\Telegram
+          cd /d %TBUILD%\tdesktop\Telegram || exit /b 1
           call configure.bat ^
             -G "Ninja Multi-Config" ^
             -D TDESKTOP_API_TEST=ON ^
@@ -140,8 +140,8 @@ jobs:
             -D CMAKE_C_COMPILER_LAUNCHER=sccache ^
             -D CMAKE_CXX_COMPILER_LAUNCHER=sccache ^
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
-            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
-          cmake --build ..\out --config Release --target Telegram --parallel
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON || exit /b 1
+          cmake --build ..\out --config Release --target Telegram --parallel || exit /b 1
           sccache --show-stats
 
       - name: Save Fail-Safe sccache Checkpoint (Always)
