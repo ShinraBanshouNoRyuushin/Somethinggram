@@ -153,7 +153,6 @@ jobs:
           key: sccache-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Enforce Windows VM True Max Display Resolution
-        if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
