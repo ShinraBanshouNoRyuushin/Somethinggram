@@ -2,7 +2,9 @@
 """
 build_qt_debug_overlay.py — Chain Step 2: Build ONLY Qt 6.12.1 -debug delta overlay
 starting from the hydrated permanent Release tdesktop-libs-cache, and package ONLY
-newly added/updated Debug files into <CACHE_KEY>-qt-debug-addon.7z + .sha256.
+newly added/updated Debug files into 1800 MiB split volumes
+(<CACHE_KEY>-qt-debug-addon.7z.001..N) + multi-volume .sha256 manifest
+(staying safely under GitHub Releases' 2 GiB single-asset limit).
 """
 import argparse
 import glob
@@ -66,7 +68,6 @@ def patch_prepare_for_qt_debug_only(tdesktop_dir: str) -> None:
         raise RuntimeError("Could not locate Qt cmake --build . --config Debug anchor in prepare.py")
     text = text.replace(old_bld, new_bld, 1)
 
-    # Also skip clean-wiping the existing Qt install prefix if prepare.py removes it, and keep all other stages cached
     with open(prep, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     print("[OK] Patched prepare.py for Qt 6.12.1 Debug-only overlay build.", flush=True)
@@ -78,6 +79,17 @@ def find_qt_dir(libs_dir: str) -> str:
     if not dirs:
         raise FileNotFoundError(f"No qt_* directory found under {libs_dir}")
     return dirs[0]
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(4 * 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
 
 
 def main() -> int:
@@ -146,26 +158,46 @@ def main() -> int:
 
         print(f"[STAGE] Staged {len(delta_rel):,} files ({total_bytes / 1048576:.2f} MB uncompressed)", flush=True)
         seven_z = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
-        arc_name = f"{args.cache_key}-qt-debug-addon.7z"
-        arc_path = os.path.join(args.out_dir, arc_name)
-        subprocess.run([seven_z, "a", "-t7z", "-mx=3", "-mmt=on", "-y", arc_path, "Libraries"], cwd=stage_root, check=True)
-        subprocess.run([seven_z, "t", arc_path], check=True)
+        arc_base = f"{args.cache_key}-qt-debug-addon.7z"
+        arc_path = os.path.join(args.out_dir, arc_base)
 
-        # Compute SHA-256
-        h = hashlib.sha256()
-        with open(arc_path, "rb") as af:
-            while True:
-                buf = af.read(4 * 1024 * 1024)
-                if not buf:
-                    break
-                h.update(buf)
-        digest = h.hexdigest()
+        # Split at 1800 MiB (-v1800m) to stay safely under GitHub Releases' 2 GiB single-asset limit
+        subprocess.run(
+            [seven_z, "a", "-t7z", "-mx=3", "-mmt=on", "-v1800m", "-y", arc_path, "Libraries"],
+            cwd=stage_root,
+            check=True,
+        )
+
+        volumes = sorted(glob.glob(f"{arc_path}.*"))
+        if not volumes:
+            raise RuntimeError(f"Expected split volumes {arc_base}.001..N but found none!")
+
+        # Verify integrity across the full multi-volume archive
+        subprocess.run([seven_z, "t", volumes[0]], check=True)
+
+        # Compute SHA-256 for every volume
+        sha_lines = []
+        total_arc_bytes = 0
+        for vol in volumes:
+            sz = os.path.getsize(vol)
+            if sz > 2_000_000_000:
+                raise RuntimeError(f"Volume {os.path.basename(vol)} ({sz} B) exceeds 2 GB GitHub Release asset ceiling!")
+            digest = sha256_file(vol)
+            vname = os.path.basename(vol)
+            sha_lines.append(f"{digest}  {vname}\n")
+            total_arc_bytes += sz
+            print(f"[VOL] {vname}: {sz / 1048576:.2f} MB | SHA-256={digest}", flush=True)
+
         sha_path = os.path.join(args.out_dir, f"{args.cache_key}-qt-debug-addon.sha256")
-        with open(sha_path, "w", encoding="utf-8") as sf:
-            sf.write(f"{digest}  {arc_name}\n")
+        with open(sha_path, "w", encoding="utf-8", newline="\n") as sf:
+            sf.writelines(sha_lines)
 
         shutil.rmtree(stage_root, ignore_errors=True)
-        print(f"[OK] Built & verified {arc_name} ({os.path.getsize(arc_path) / 1048576:.2f} MB, SHA-256={digest})", flush=True)
+        print(
+            f"[OK] Built & verified {len(volumes)} split volume(s) "
+            f"({total_arc_bytes / 1048576:.2f} MB total) + {os.path.basename(sha_path)}",
+            flush=True,
+        )
         return 0
 
     return 1
