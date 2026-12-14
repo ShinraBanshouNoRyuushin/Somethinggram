@@ -25,6 +25,12 @@ import re
 import shutil
 import subprocess
 import sys
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 import tempfile
 import threading
 import time

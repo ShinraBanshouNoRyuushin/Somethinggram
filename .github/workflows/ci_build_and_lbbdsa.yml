@@ -22,6 +22,10 @@ concurrency:
   group: telestream-client-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
 jobs:
   build_and_lbbdsa:
     name: Build Hardened Win64 Client + LBBDSA Verification
