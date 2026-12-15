@@ -355,7 +355,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $u = Get-Content upstream.json -Raw | ConvertFrom-Json
-          $tdTag = ($u.tag -replace '^v', '')
+          $tdTag = (($u.upstream_tag ?? 'v7.5.3') -replace '^v', '')
           $rtHpp = Get-Content 'telestream/tsb_runtime.hpp' -Raw
           $tsbVer = if ($rtHpp -match 'kVersionString\s*=\s*"([^"]+)"') { $Matches[1] } else { '4.48.6' }
           $relTag = "v$tsbVer-tdesktop-$tdTag"
