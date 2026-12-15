@@ -1,0 +1,1 @@
+1ca7b22e4bd70fdd09316a6404bddc5b014d0412cc20a50563afc678ecdbd6f4  TeleStreamBot_v4_48_6_Cpp23_TDLib_Win64.zip

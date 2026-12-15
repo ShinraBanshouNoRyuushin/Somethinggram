@@ -1,0 +1,55 @@
+{
+  "id": 469189369,
+  "tag_name": "v4.47.0",
+  "name": "TeleStream Bot v4.47.0 (Fair-Share 32 MiB Win64)",
+  "published_at": "2026-12-04T13:19:34Z",
+  "created_at": "2026-12-04T13:14:44Z",
+  "target_commitish": "Master",
+  "assets": [
+    {
+      "name": "ci_shot_01_chat_workspace.png",
+      "size": 89011,
+      "sha256": "0eb902460e8a564e6b9843ac53c27b63bcee97312405529bdf7070450f5948c2"
+    },
+    {
+      "name": "ci_shot_02_drag_select.png",
+      "size": 89361,
+      "sha256": "6a8c89d914c09df550590d19db17a1ccb4b68f463e9e23294dd67f32ed84694c"
+    },
+    {
+      "name": "ci_shot_03_upload_queue_10x500mb.png",
+      "size": 133066,
+      "sha256": "298d02937a65fa9e25bc965dcf1e62ed19bacc6de2eeadf0b053f22f0b482b89"
+    },
+    {
+      "name": "ci_shot_04_settings_engineering.png",
+      "size": 48938,
+      "sha256": "6d74296f92f88b9c8a7721d814f89cc06d960cd5abb79191a477d9a095b48efd"
+    },
+    {
+      "name": "demo_navigation.gif",
+      "size": 608404,
+      "sha256": "cec890b73d5dcadd441343dcbf6a21da258b1c775ff8716340393aa09f165872"
+    },
+    {
+      "name": "demo_upload_queue.gif",
+      "size": 467726,
+      "sha256": "bdcaf8661d3c7babb49fb0cc0e4f9f9cb9bdb1adf6a7158bd0f8d97e25bb49f3"
+    },
+    {
+      "name": "lbbdsa_verification.log",
+      "size": 2974,
+      "sha256": "e2ea7a7ff3baa69fc56b8b62d0c70cb62bc42abee6090b99cdf8b065d297bf0c"
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 110,
+      "sha256": "e7cdcfe59b20010941948c26213f266dc91344bd1fe6a532e6d32239e2d3cc7a"
+    },
+    {
+      "name": "TeleStreamBot_v4_47_0_Cpp23_TDLib_Win64.zip",
+      "size": 17995938,
+      "sha256": "ac3583d09e9d78713b71a9818f436ec1c3bb679954e35263ff9a02377f722f28"
+    }
+  ]
+}

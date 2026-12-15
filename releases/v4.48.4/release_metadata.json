@@ -1,0 +1,85 @@
+{
+  "id": 480067892,
+  "tag_name": "v4.48.4",
+  "name": "TeleStream Bot v4.48.4 (Fair-Share 32 MiB Win64)",
+  "published_at": "2026-12-13T03:50:26Z",
+  "created_at": "2026-12-12T09:58:59Z",
+  "target_commitish": "Master",
+  "assets": [
+    {
+      "name": "ci_shot_01_chat_workspace.png",
+      "size": 70737,
+      "sha256": "1ca2d733ce9e5077e73803684e8936509ed95c64330018277847c06f427d35e4"
+    },
+    {
+      "name": "ci_shot_02_drag_select.png",
+      "size": 68858,
+      "sha256": "72f243a4c45c1a0b7740d9ad0638887792b922b8c631fa799f3981f1b96de581"
+    },
+    {
+      "name": "ci_shot_03_upload_queue_10x500mb.png",
+      "size": 134953,
+      "sha256": "88b56577086513c4d2e3298438ff340b6d8b8a7469d31a3f11912fc62fd568bf"
+    },
+    {
+      "name": "ci_shot_04_settings_engineering.png",
+      "size": 68234,
+      "sha256": "67f55fffde7bc256eeec3f42d87cf2a1fa321a525756ecc96d5074ccfcbb0889"
+    },
+    {
+      "name": "ci_shot_05_v448_upload_error_isolation.png",
+      "size": 136169,
+      "sha256": "15f3dc75fec6dbdbaf074ee7e56247d87c93245cedfc72c66f2359641bf967ee"
+    },
+    {
+      "name": "ci_shot_06_v448_security_settings.png",
+      "size": 68234,
+      "sha256": "67f55fffde7bc256eeec3f42d87cf2a1fa321a525756ecc96d5074ccfcbb0889"
+    },
+    {
+      "name": "ci_shot_07_native_win32_gui_webview2.png",
+      "size": 43092,
+      "sha256": "ade0d9be9d37ea4bff620e9ed93435d7281fdb6a872c3cc9c1bda4ab7795ac43"
+    },
+    {
+      "name": "ci_shot_08_inapp_player_modal.png",
+      "size": 61591,
+      "sha256": "e58a32ca61965c345708e8597658bdd39926e59a5dea92a119efb93e1d99ff46"
+    },
+    {
+      "name": "ci_shot_08_search_mini_thumb.png",
+      "size": 106190,
+      "sha256": "9a330a5c089102ca8772cb3e0b7a889e895193d08d06853de21481ad532ae480"
+    },
+    {
+      "name": "demo_navigation.gif",
+      "size": 528236,
+      "sha256": "832ab9ded07eaeea0b78086dc921c374614a132f62906bb23b95b2dc412b465c"
+    },
+    {
+      "name": "demo_upload_queue.gif",
+      "size": 455451,
+      "sha256": "1a45188c6daffda2fedf2e7726c00a9eb6c4daea679670968954e1f1f23da693"
+    },
+    {
+      "name": "demo_v448_after_fix.gif",
+      "size": 137480,
+      "sha256": "f59544362e3633ccd17c3c199117c63672fdb2904193195cc5f9dba35aebe6f2"
+    },
+    {
+      "name": "lbbdsa_verification.log",
+      "size": 10732,
+      "sha256": "6320fcc639a814e6ba1a337d4a64e15fa90999526a12886b754ecb616d4140df"
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 110,
+      "sha256": "6e57d405c208964ea18354325426027c8a521eb1ad461a3447d8164055f5632d"
+    },
+    {
+      "name": "TeleStreamBot_v4_48_4_Cpp23_TDLib_Win64.zip",
+      "size": 18501834,
+      "sha256": "e827bcbd29d8fe563c191ebb2d19e560ee943b661d4a487d7da89f847d1b73ed"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "id": 469126357,
+  "tag_name": "v4.46.0",
+  "name": "TeleStream Bot v4.46.0 (Fair-Share 32 MiB Win64)",
+  "published_at": "2026-12-04T12:23:05Z",
+  "created_at": "2026-12-04T12:19:44Z",
+  "target_commitish": "Master",
+  "assets": [
+    {
+      "name": "ci_shot_01_control_room.png",
+      "size": 118659,
+      "sha256": "3c32602ceed490af3cb753cead1556487d875bc5e3041a30f61fc27e74f1ba20"
+    },
+    {
+      "name": "ci_shot_02_upload_queue_live.png",
+      "size": 117151,
+      "sha256": "f818a0eb1c64364bc5f276657f8a4c9c443fd709f14bae2b05d3de3e8938bda0"
+    },
+    {
+      "name": "ci_shot_03_settings_view.png",
+      "size": 132579,
+      "sha256": "2896b47c10d4ee61ddab33ed5103559c4a10f4c7be6441936fdd0910b3a10503"
+    },
+    {
+      "name": "lbbdsa_verification.log",
+      "size": 2240,
+      "sha256": "ebb46409230dbe9652611f7fb48dfadaf8bdd44e9e6b47c8e2bb024d1dc6338d"
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 110,
+      "sha256": "d5321b13f6bedb414e424f00dcdd955f9f4f392aa39c9b8e52841afaacd1f9e4"
+    },
+    {
+      "name": "TeleStreamBot_v4_46_0_Cpp23_TDLib_Win64.zip",
+      "size": 16859995,
+      "sha256": "fc1e18d5c082fbb278c5930e02dc87f35644ff0855a74d856c6b926131bd53a1"
+    }
+  ]
+}
