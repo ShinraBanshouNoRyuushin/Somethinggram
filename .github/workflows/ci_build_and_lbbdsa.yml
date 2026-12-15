@@ -2,7 +2,7 @@ name: Telegram-Client-Telestream CI, Security Audit & LBBDSA (Win64)
 
 on:
   push:
-    branches: [Master, telegram-client-telestream]
+    branches: [Master]
   pull_request:
     branches: [Master]
   workflow_dispatch:
@@ -128,7 +128,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/step_eta.py --step "Restore Telegram-modified sccache Pre-Release (with clean baseline fallback)" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "sccache-checkpoint"
+          python scripts/step_eta.py --step "Restore Telegram-modified sccache Pre-Release (with clean baseline fallback)" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
 
       - name: Install native sccache binary (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
@@ -210,7 +210,8 @@ jobs:
           python scripts/sccache_checkpoint_daemon.py run `
             --cache-dir "C:\sccache_dir" `
             --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
-            --release-tag "sccache-checkpoint" `
+            --release-tag "${{ steps.meta.outputs.cache_release_tag }}" `
+            --run-id "${{ github.run_id }}" `
             --step "Compile Telegram.exe (Ninja + sccache)" `
             --interval-minutes $interval `
             --eta-interval-sec 60 `
@@ -220,7 +221,7 @@ jobs:
           $buildRc = $LASTEXITCODE
           sccache --show-stats
           if ($buildRc -eq 124) {
-            Write-Host "[CHECKPOINT] Graceful 300m soft-timeout reached. All compiled objects saved to sccache-checkpoint; re-run to resume from cache."
+            Write-Host "[CHECKPOINT] Graceful 300m soft-timeout reached. All compiled objects saved to master-cache-vault (temporary run cache); re-run to resume from cache."
             exit 1
           }
           exit $buildRc
@@ -232,6 +233,14 @@ jobs:
         with:
           path: C:\sccache_dir
           key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Promote Verified sccache & Prune Temporary Run Caches (Master Pre-Release, 60s ETA)
+        if: success() && steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/step_eta.py --step "Promote sccache & prune temp run caches" --est-sec 60 -- python scripts/sccache_checkpoint_daemon.py promote --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
 
       - name: Enforce Windows VM True Max Display Resolution (60s ETA)
         shell: pwsh

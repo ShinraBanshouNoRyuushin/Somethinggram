@@ -229,9 +229,133 @@ def upload_snapshot(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+
+def list_release_assets(release_tag: str, repo: Optional[str]) -> list:
+    cmd = ["gh", "release", "view", release_tag, "--json", "assets"]
+    if repo:
+        cmd.extend(["-R", repo])
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    try:
+        return json.loads(r.stdout).get("assets", [])
+    except Exception:
+        return []
+
+
+def delete_release_assets(release_tag: str, asset_names: list, repo: Optional[str]) -> int:
+    deleted = 0
+    for name in asset_names:
+        cmd = ["gh", "release", "delete-asset", release_tag, name, "--yes"]
+        if repo:
+            cmd.extend(["-R", repo])
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0:
+            deleted += 1
+    return deleted
+
+
+def refresh_master_vault_body(release_tag: str, repo: Optional[str]) -> None:
+    assets = sorted(list_release_assets(release_tag, repo), key=lambda x: x.get("name", ""))
+    if not assets:
+        return
+    def fmt_mb(b: int) -> str:
+        return f"{b / (1024 * 1024):.2f} MB" if b >= 1024 * 1024 else f"{b / 1024:.1f} KB"
+    cat_libs = [a for a in assets if a["name"].startswith("tdesktop-") and not a["name"].startswith("tmp-run-")]
+    cat_sccache = [a for a in assets if a["name"].startswith("sccache-") and not a["name"].startswith("tmp-run-")]
+    cat_tdlib = [a for a in assets if a["name"].startswith("tdlib-")]
+    cat_tmp = [a for a in assets if a["name"].startswith("tmp-run-")]
+    def rows(items: list) -> str:
+        if not items:
+            return "| *(none active)* | — | — |\n"
+        return "".join(f"| `{a['name']}` | `{fmt_mb(int(a.get('size', 0)))}` | [Download]({a.get('url', '')}) |\n" for a in items)
+    body = (
+        f"# Master Cache Vault (Single Repository Pre-Release)\n\n"
+        f"All permanent and temporary CI build caches for **Telegram-Client-Telestream** live exclusively inside this single categorized Pre-Release (`{release_tag}`).\n"
+        f"Temporary active-run caches (`tmp-run-*`) are uploaded here during CI execution and **automatically pruned** once the latest build for that specific cache completes successfully.\n\n"
+        f"<details open>\n<summary><b>1. Permanent Base Libraries (tdesktop-libs &amp; Qt 6.12.1 Debug Overlay) — {len(cat_libs)} assets ({sum(int(a.get('size',0)) for a in cat_libs)/(1024*1024):.2f} MB)</b></summary>\n\n"
+        f"| Asset | Size | Direct Link |\n| :--- | :--- | :--- |\n{rows(cat_libs)}</details>\n\n"
+        f"<details open>\n<summary><b>2. Permanent Verified sccache Object Checkpoints (Baseline &amp; TSB-Native) — {len(cat_sccache)} assets ({sum(int(a.get('size',0)) for a in cat_sccache)/(1024*1024):.2f} MB)</b></summary>\n\n"
+        f"| Asset | Size | Direct Link |\n| :--- | :--- | :--- |\n{rows(cat_sccache)}</details>\n\n"
+        f"<details>\n<summary><b>3. Legacy TDLib Fair-Share 32 MiB Build Cache — {len(cat_tdlib)} assets ({sum(int(a.get('size',0)) for a in cat_tdlib)/(1024*1024):.2f} MB)</b></summary>\n\n"
+        f"| Asset | Size | Direct Link |\n| :--- | :--- | :--- |\n{rows(cat_tdlib)}</details>\n\n"
+        f"<details open>\n<summary><b>4. Temporary Active-Run Caches (Auto-Pruned on Successful Build) — {len(cat_tmp)} assets ({sum(int(a.get('size',0)) for a in cat_tmp)/(1024*1024):.2f} MB)</b></summary>\n\n"
+        f"| Asset | Size | Direct Link |\n| :--- | :--- | :--- |\n{rows(cat_tmp)}</details>\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
+        tf.write(body)
+        notes_path = tf.name
+    try:
+        cmd = ["gh", "release", "edit", release_tag, "--notes-file", notes_path]
+        if repo:
+            cmd.extend(["-R", repo])
+        subprocess.run(cmd, capture_output=True, text=True)
+    finally:
+        try:
+            os.remove(notes_path)
+        except Exception:
+            pass
+
+
+def resolve_best_prefix(prefix: str, release_tag: str, repo: Optional[str]) -> str:
+    """Pick whichever of permanent `<prefix>` or `tmp-run-*-<prefix>` holds the most cached objects."""
+    assets = list_release_assets(release_tag, repo)
+    suffix = f"{prefix}-manifest.json"
+    candidates = []
+    for a in assets:
+        name = a.get("name", "")
+        if name == suffix or (name.startswith("tmp-run-") and name.endswith("-" + suffix)):
+            candidates.append(name[:-len("-manifest.json")])
+    if not candidates:
+        return prefix
+    if len(candidates) == 1:
+        return candidates[0]
+    best_pref = prefix
+    best_cnt = -1
+    with tempfile.TemporaryDirectory(prefix="sccache_pick_") as td:
+        for cand in candidates:
+            cmd = ["gh", "release", "download", release_tag, "--pattern", f"{cand}-manifest.json", "--dir", td, "--clobber"]
+            if repo:
+                cmd.extend(["-R", repo])
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            mp = os.path.join(td, f"{cand}-manifest.json")
+            if r.returncode == 0 and os.path.isfile(mp):
+                try:
+                    cnt = int(json.load(open(mp, encoding="utf-8")).get("object_count", 0))
+                    if cnt > best_cnt:
+                        best_cnt = cnt
+                        best_pref = cand
+                except Exception:
+                    pass
+    print(f"[CHECKPOINT RESTORE @ {fmt_ist()}] Best checkpoint in '{release_tag}': '{best_pref}' ({best_cnt} objects)", flush=True)
+    return best_pref
+
+
+def do_promote(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str]) -> int:
+    """Promote verified final cache to permanent `<prefix>` and prune all `tmp-run-*-<prefix>-*` assets."""
+    ok, cnt = upload_snapshot(cache_dir, prefix, release_tag, repo, "PROMOTE-PERMANENT", -1, min_delta=1)
+    if not ok:
+        print(f"[CHECKPOINT PROMOTE @ {fmt_ist()}] WARN: Promote upload did not complete cleanly; preserving temporary run caches.", flush=True)
+        return 1
+    assets = list_release_assets(release_tag, repo)
+    tmp_to_delete = [
+        a["name"] for a in assets
+        if a.get("name", "").startswith("tmp-run-") and f"-{prefix}-" in a.get("name", "")
+    ]
+    pruned = delete_release_assets(release_tag, tmp_to_delete, repo)
+    refresh_master_vault_body(release_tag, repo)
+    print(
+        f"[CHECKPOINT PROMOTE @ {fmt_ist()}] Promoted '{prefix}' ({cnt} objects) to permanent slot in '{release_tag}' "
+        f"and pruned {pruned}/{len(tmp_to_delete)} temporary run cache asset(s).",
+        flush=True,
+    )
+    return 0
+
+
 def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str], fallback_prefix: Optional[str] = None) -> int:
     os.makedirs(cache_dir, exist_ok=True)
     local_count, local_bytes = scan_cache_dir(cache_dir)
+    prefix = resolve_best_prefix(prefix, release_tag, repo)
     tmp_dir = tempfile.mkdtemp(prefix="sccache_restore_")
     try:
         dl_manifest = ["gh", "release", "download", release_tag, "--pattern", f"{prefix}-manifest.json", "--dir", tmp_dir]
@@ -300,6 +424,7 @@ def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str
 
 
 def do_run(args: argparse.Namespace) -> int:
+    active_prefix = f"tmp-run-{args.run_id}-{args.prefix}" if getattr(args, "run_id", None) else args.prefix
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -386,7 +511,7 @@ def do_run(args: argparse.Namespace) -> int:
             with upload_lock:
                 ok, new_cnt = upload_snapshot(
                     cache_dir=args.cache_dir,
-                    prefix=args.prefix,
+                    prefix=active_prefix,
                     release_tag=args.release_tag,
                     repo=args.repo,
                     tick_label=f"TICK #{tick_num} ({args.interval_minutes}m)",
@@ -467,7 +592,7 @@ def do_run(args: argparse.Namespace) -> int:
     with upload_lock:
         ok_final, final_cnt = upload_snapshot(
             cache_dir=args.cache_dir,
-            prefix=args.prefix,
+            prefix=active_prefix,
             release_tag=args.release_tag,
             repo=args.repo,
             tick_label="FINAL-FLUSH",
@@ -491,11 +616,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Minute-based rolling sccache checkpoint manager.")
     sub = parser.add_subparsers(dest="mode", required=True)
 
-    for name in ("restore", "flush", "run"):
+    for name in ("restore", "flush", "run", "promote"):
         sp = sub.add_parser(name)
         sp.add_argument("--cache-dir", required=True, help="Path to sccache directory (e.g. C:\\sccache_dir)")
         sp.add_argument("--prefix", required=True, help="Checkpoint asset prefix (e.g. sccache-fi-<key>)")
-        sp.add_argument("--release-tag", default="sccache-checkpoint", help="GitHub Pre-Release tag")
+        sp.add_argument("--release-tag", default="master-cache-vault", help="GitHub Pre-Release tag")
         sp.add_argument("--repo", default=None, help="Optional owner/repo override")
         if name == "restore":
             sp.add_argument("--fallback-prefix", default=None, help="Optional baseline prefix to bootstrap from if primary is absent")
@@ -505,6 +630,7 @@ def main() -> int:
             sp.add_argument("--eta-interval-sec", type=int, default=60, help="ETA heartbeat interval in seconds (default 60)")
             sp.add_argument("--est-sec", type=int, default=600, help="Baseline ETA in seconds")
             sp.add_argument("--soft-timeout-minutes", type=int, default=300, help="Graceful soft-timeout in minutes (0=off)")
+            sp.add_argument("--run-id", default=None, help="Active GitHub run_id for temporary run-scoped cache naming")
             sp.add_argument("cmd", nargs=argparse.REMAINDER, help="Build command after --")
 
     args = parser.parse_args()
@@ -512,7 +638,10 @@ def main() -> int:
         return do_restore(args.cache_dir, args.prefix, args.release_tag, args.repo, args.fallback_prefix)
     if args.mode == "flush":
         upload_snapshot(args.cache_dir, args.prefix, args.release_tag, args.repo, "MANUAL-FLUSH", -1, min_delta=1)
+        refresh_master_vault_body(args.release_tag, args.repo)
         return 0
+    if args.mode == "promote":
+        return do_promote(args.cache_dir, args.prefix, args.release_tag, args.repo)
     return do_run(args)
 
 

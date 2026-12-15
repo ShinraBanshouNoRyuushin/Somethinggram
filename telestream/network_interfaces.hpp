@@ -15,6 +15,21 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifdef small
+#undef small
+#endif
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #include <iphlpapi.h>
 #include <shellapi.h>
 #else
