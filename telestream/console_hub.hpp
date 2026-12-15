@@ -320,6 +320,7 @@ public:
     }
 
     void inc_requests() { total_requests_.fetch_add(1, std::memory_order_relaxed); }
+    int64_t total_requests() const { return total_requests_.load(std::memory_order_relaxed); }
     void inc_streams() { active_streams_.fetch_add(1, std::memory_order_relaxed); }
     void dec_streams() { active_streams_.fetch_sub(1, std::memory_order_relaxed); }
 

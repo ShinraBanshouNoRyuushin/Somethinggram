@@ -117,8 +117,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: C:\sccache_dir
-          key: sccache-fi-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
+          key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
           restore-keys: |
+            sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-
             sccache-fi-${{ steps.meta.outputs.cache_key }}-
 
       - name: Restore newer sccache checkpoint from permanent Pre-Release (60s ETA)
@@ -127,7 +128,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/step_eta.py --step "Restore sccache-checkpoint Pre-Release" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "sccache-checkpoint"
+          python scripts/step_eta.py --step "Restore Telegram-modified sccache Pre-Release (with clean baseline fallback)" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "sccache-checkpoint"
 
       - name: Install native sccache binary (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
@@ -208,7 +209,7 @@ jobs:
           $outDir = Join-Path $env:TBUILD 'tdesktop\out'
           python scripts/sccache_checkpoint_daemon.py run `
             --cache-dir "C:\sccache_dir" `
-            --prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" `
+            --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
             --release-tag "sccache-checkpoint" `
             --step "Compile Telegram.exe (Ninja + sccache)" `
             --interval-minutes $interval `
@@ -230,7 +231,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: C:\sccache_dir
-          key: sccache-fi-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Enforce Windows VM True Max Display Resolution (60s ETA)
         shell: pwsh

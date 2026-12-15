@@ -384,6 +384,65 @@ void TeleStreamRuntime::httpAcceptLoop() {
 #endif
 }
 
+
+bool TeleStreamRuntime::constantTimeEquals(const std::string& a, const std::string& b) noexcept {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+std::string TeleStreamRuntime::registerStreamFile(const std::string& abs_path, const std::string& display_name) {
+    if (!isLoopbackServerRunning()) {
+        startLoopbackServer();
+    }
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(stream_mu_);
+        id = next_stream_id_++;
+        stream_targets_[id] = StreamTarget{id, abs_path, display_name};
+    }
+    int port = loopbackPort();
+    std::string tok = sessionToken();
+    hub_.log("INFO", "Registered loopback stream #" + std::to_string(id) + ": " + display_name);
+    return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "?token=" + tok;
+}
+
+size_t TeleStreamRuntime::streamTargetCount() const {
+    std::lock_guard<std::mutex> lk(stream_mu_);
+    return stream_targets_.size();
+}
+
+int TeleStreamRuntime::maxConcurrentUploads() const {
+    auto rs = cfg_.get_runtime();
+    return std::clamp(rs.max_concurrent_uploads, 1, 8);
+}
+
+int TeleStreamRuntime::fairSharePerSessionBytes() const {
+    // 4 MiB per session x 8 sessions = 32 MiB Fair-Share Upload Pipeline (TSB Option A)
+    // vs upstream stock 1 MiB per session when disabled.
+    return fair_share_32mb_.load(std::memory_order_relaxed) ? (4 * 1024 * 1024) : (1024 * 1024);
+}
+
+static std::string guessMimeType(const std::string& path) {
+    std::string low = toLowerAscii(std::filesystem::path(tsb::utf8_to_fs_path(path)).extension().string());
+    if (low == ".mp4" || low == ".m4v") return "video/mp4";
+    if (low == ".mkv") return "video/x-matroska";
+    if (low == ".webm") return "video/webm";
+    if (low == ".mov") return "video/quicktime";
+    if (low == ".avi") return "video/x-msvideo";
+    if (low == ".mp3") return "audio/mpeg";
+    if (low == ".flac") return "audio/flac";
+    if (low == ".ogg" || low == ".opus") return "audio/ogg";
+    if (low == ".wav") return "audio/wav";
+    if (low == ".pdf") return "application/pdf";
+    if (low == ".png") return "image/png";
+    if (low == ".jpg" || low == ".jpeg") return "image/jpeg";
+    return "application/octet-stream";
+}
+
 void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
 #ifdef _WIN32
     SOCKET cs = static_cast<SOCKET>(client_sock);
@@ -404,8 +463,9 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
     std::string method, target, proto;
     iss >> method >> target >> proto;
 
-    // Extract Host header for strict DNS-rebinding check
+    // Extract Host and Range headers for strict DNS-rebinding check & RFC 7233 seeking
     std::string host_hdr;
+    std::string range_hdr;
     std::string line;
     std::getline(iss, line);
     while (std::getline(iss, line)) {
@@ -416,6 +476,8 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             std::string k = toLowerAscii(tsb::trim_copy(line.substr(0, colon)));
             if (k == "host") {
                 host_hdr = tsb::trim_copy(line.substr(colon + 1));
+            } else if (k == "range") {
+                range_hdr = tsb::trim_copy(line.substr(colon + 1));
             }
         }
     }
@@ -463,8 +525,11 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
         sendJson(200, "OK", {
             {"ok", true},
             {"version", std::string(kVersionString)},
-            {"max_concurrent_uploads", rs.effective_concurrent_uploads()},
+            {"native_telegram_ui", true},
+            {"max_concurrent_uploads", maxConcurrentUploads()},
+            {"fair_share_32mb_enabled", isFairShare32MiBEnabled()},
             {"upload_queue_count", snapshotUploadQueue().size()},
+            {"stream_target_count", streamTargetCount()},
             {"upload_proxy_running", isUploadProxyRunning()},
             {"download_proxy_running", isDownloadProxyRunning()},
             {"mtu_auto_fix_enabled", rs.mtu_auto_fix_enabled},
@@ -472,6 +537,117 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"stream_max_cache_seconds", rs.stream_max_cache_seconds},
             {"uptime", hub_.uptime_str()}
         });
+    } else if (target.rfind("/stream/", 0) == 0) {
+        std::string path_part = target;
+        std::string query_part;
+        auto qpos = target.find('?');
+        if (qpos != std::string::npos) {
+            path_part = target.substr(0, qpos);
+            query_part = target.substr(qpos + 1);
+        }
+        std::string supplied_token;
+        std::istringstream qss(query_part);
+        std::string kv;
+        while (std::getline(qss, kv, '&')) {
+            auto eq = kv.find('=');
+            if (eq != std::string::npos && kv.substr(0, eq) == "token") {
+                supplied_token = kv.substr(eq + 1);
+            }
+        }
+        if (supplied_token.empty() || !constantTimeEquals(supplied_token, sessionToken())) {
+            sendJson(401, "Unauthorized", {{"error", "Invalid or missing Zero-Trust session token"}});
+            ::closesocket(cs);
+            return;
+        }
+        uint64_t sid = 0;
+        try {
+            sid = std::stoull(path_part.substr(8));
+        } catch (...) {
+            sendJson(400, "Bad Request", {{"error", "Invalid stream id"}});
+            ::closesocket(cs);
+            return;
+        }
+        StreamTarget st{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(stream_mu_);
+            auto it = stream_targets_.find(sid);
+            if (it != stream_targets_.end()) {
+                st = it->second;
+                found = true;
+            }
+        }
+        if (!found) {
+            sendJson(404, "Not Found", {{"error", "Stream target not registered"}});
+            ::closesocket(cs);
+            return;
+        }
+        std::error_code ec;
+        auto fs_path = tsb::utf8_to_fs_path(st.file_path);
+        if (!std::filesystem::exists(fs_path, ec) || !std::filesystem::is_regular_file(fs_path, ec)) {
+            sendJson(404, "Not Found", {{"error", "Underlying media file no longer present on disk"}});
+            ::closesocket(cs);
+            return;
+        }
+        uint64_t total_size = std::filesystem::file_size(fs_path, ec);
+        uint64_t start_pos = 0;
+        uint64_t end_pos = total_size > 0 ? (total_size - 1) : 0;
+        bool is_partial = false;
+        if (range_hdr.rfind("bytes=", 0) == 0 && total_size > 0) {
+            std::string spec = range_hdr.substr(6);
+            auto dash = spec.find('-');
+            if (dash != std::string::npos) {
+                std::string s_str = spec.substr(0, dash);
+                std::string e_str = spec.substr(dash + 1);
+                try {
+                    if (!s_str.empty()) start_pos = std::stoull(s_str);
+                    if (!e_str.empty()) end_pos = std::stoull(e_str);
+                    if (end_pos >= total_size) end_pos = total_size - 1;
+                    if (start_pos <= end_pos) is_partial = true;
+                } catch (...) {}
+            }
+        }
+        if (start_pos >= total_size && total_size > 0) {
+            std::ostringstream oss;
+            oss << "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                << "Content-Range: bytes */" << total_size << "\r\n"
+                << "Connection: close\r\n\r\n";
+            std::string out = oss.str();
+            ::send(cs, out.data(), static_cast<int>(out.size()), 0);
+            ::closesocket(cs);
+            return;
+        }
+        uint64_t content_len = total_size > 0 ? (end_pos - start_pos + 1) : 0;
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 " << (is_partial ? "206 Partial Content" : "200 OK") << "\r\n"
+            << "Content-Type: " << guessMimeType(st.file_path) << "\r\n"
+            << "Accept-Ranges: bytes\r\n"
+            << "Content-Length: " << content_len << "\r\n";
+        if (is_partial) {
+            hdr << "Content-Range: bytes " << start_pos << "-" << end_pos << "/" << total_size << "\r\n";
+        }
+        hdr << "Cache-Control: no-store\r\n"
+            << "X-Content-Type-Options: nosniff\r\n"
+            << "Connection: close\r\n\r\n";
+        std::string hdr_str = hdr.str();
+        ::send(cs, hdr_str.data(), static_cast<int>(hdr_str.size()), 0);
+        if (method == "GET" && content_len > 0) {
+            std::ifstream ifs(fs_path, std::ios::binary);
+            if (ifs) {
+                ifs.seekg(static_cast<std::streamoff>(start_pos));
+                std::vector<char> chunk(262144);
+                uint64_t remaining = content_len;
+                while (remaining > 0 && ifs) {
+                    size_t to_read = static_cast<size_t>(std::min<uint64_t>(chunk.size(), remaining));
+                    ifs.read(chunk.data(), static_cast<std::streamsize>(to_read));
+                    auto got = ifs.gcount();
+                    if (got <= 0) break;
+                    int sent = ::send(cs, chunk.data(), static_cast<int>(got), 0);
+                    if (sent <= 0) break;
+                    remaining -= static_cast<uint64_t>(sent);
+                }
+            }
+        }
     } else {
         sendJson(404, "Not Found", {{"error", "Endpoint not found"}});
     }

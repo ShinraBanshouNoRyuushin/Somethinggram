@@ -2,23 +2,18 @@
 
 namespace TeleStream::Bootstrap {
 
-// Minimal C++20-compatible ABI facade so upstream tdesktop .cpp files
-// never pull in Windows/Winsock/C++23/nlohmann headers (preserving warm sccache).
+// RAII lifecycle guard installed in Telegram/SourceFiles/main.cpp.
+// Starts lib_telestream core engine (config, ConsoleHub, Zero-Trust 127.0.0.1 Range
+// streaming server, Split-NIC SOCKS5 relays, MTU Guard, sliding-window cache eviction)
+// and guarantees 0-orphan clean teardown on exit.
+// All UI is managed natively by Telegram Desktop (settings/sections/settings_telestream.cpp).
 class ScopedRuntime {
 public:
     ScopedRuntime(int argc, char** argv);
     ~ScopedRuntime();
+
     ScopedRuntime(const ScopedRuntime&) = delete;
     ScopedRuntime& operator=(const ScopedRuntime&) = delete;
 };
-
-// Attached on the Qt6 GUI thread inside Core::Sandbox::start() after _application->run().
-void attachQtUi(void* qapp_ptr);
-
-// Detached cleanly inside Core::Sandbox::finish() before _application teardown.
-void detachQtUi();
-
-// Toggle or show the native Qt6 TeleStream Control Room window.
-void toggleControlRoom();
 
 } // namespace TeleStream::Bootstrap

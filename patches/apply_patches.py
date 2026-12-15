@@ -306,15 +306,27 @@ def _tsb_emit_eta(stage_name, all_stages):
 
 
 def patch_msvc_hardening(tdesktop_dir: pathlib.Path) -> None:
-    """Enforces MSVC anti-exploit hardening flags & links isolated /std:c++latest lib_telestream into Telegram.exe."""
+    """Enforces MSVC anti-exploit hardening flags, registers native settings_telestream, & links lib_telestream."""
     cmake_file = tdesktop_dir / 'Telegram' / 'CMakeLists.txt'
     text = cmake_file.read_text(encoding='utf-8')
-    marker = '# [TSB_MSVC_SECURITY_HARDENING]'
-    if marker in text:
-        print('[OK] Telegram/CMakeLists.txt MSVC security hardening & lib_telestream already applied')
-        return
 
-    block = f"""
+    # Register native Settings::TeleStream section right alongside settings_advanced
+    if 'settings/sections/settings_telestream.cpp' not in text:
+        anchor = '    settings/sections/settings_advanced.h\n'
+        if anchor not in text:
+            raise RuntimeError('Could not locate settings_advanced.h anchor in Telegram/CMakeLists.txt')
+        text = text.replace(
+            anchor,
+            anchor
+            + '    settings/sections/settings_telestream.cpp\n'
+            + '    settings/sections/settings_telestream.h\n',
+            1,
+        )
+        print('[OK] Registered settings/sections/settings_telestream.cpp/.h in Telegram/CMakeLists.txt')
+
+    marker = '# [TSB_MSVC_SECURITY_HARDENING]'
+    if marker not in text:
+        block = f"""
 {marker}
 add_subdirectory(SourceFiles/telestream)
 target_link_libraries(Telegram PRIVATE lib_telestream)
@@ -324,8 +336,10 @@ if (MSVC)
     target_include_directories(Telegram PRIVATE "${{CMAKE_CURRENT_SOURCE_DIR}}/SourceFiles/telestream")
 endif()
 """
-    cmake_file.write_text(text + block, encoding='utf-8')
-    print('[OK] Patched Telegram/CMakeLists.txt with MSVC security hardening & lib_telestream')
+        text = text + block
+        print('[OK] Patched Telegram/CMakeLists.txt with MSVC security hardening & lib_telestream')
+
+    cmake_file.write_text(text, encoding='utf-8')
 
 
 def stage_telestream_module(tdesktop_dir: pathlib.Path) -> None:
@@ -335,13 +349,18 @@ def stage_telestream_module(tdesktop_dir: pathlib.Path) -> None:
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(src, dst)
+
+    # Stage native Telegram Settings::TeleStream section into Telegram/SourceFiles/settings/sections/
+    sec_dst = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'settings' / 'sections'
+    shutil.copy2(src / 'native_ui' / 'settings_telestream.h', sec_dst / 'settings_telestream.h')
+    shutil.copy2(src / 'native_ui' / 'settings_telestream.cpp', sec_dst / 'settings_telestream.cpp')
     count = sum(1 for _ in dst.rglob('*') if _.is_file())
-    print(f'[OK] Staged telestream/ module tree ({count} files) into {dst}')
+    print(f'[OK] Staged telestream/ ({count} files) + native settings_telestream.h/.cpp into tdesktop')
 
 
-def patch_tsb_lifecycle_hooks(tdesktop_dir: pathlib.Path) -> None:
-    """Surgically hooks ONLY main.cpp and core/sandbox.cpp (2 .cpp files) so warm sccache stays >99% intact."""
-    # 1. Hook Telegram/SourceFiles/main.cpp
+def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
+    """Surgically wires lib_telestream + 100% native Telegram UI/MTProto hooks (6 .cpp files, >99% sccache hit rate)."""
+    # 1. Telegram/SourceFiles/main.cpp — RAII headless core engine lifecycle
     main_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'main.cpp'
     mtxt = main_cpp.read_text(encoding='utf-8')
     if 'tsb_bootstrap.hpp' not in mtxt:
@@ -356,30 +375,141 @@ def patch_tsb_lifecycle_hooks(tdesktop_dir: pathlib.Path) -> None:
             1,
         )
         main_cpp.write_text(mtxt, encoding='utf-8')
-        print('[OK] Hooked TeleStream::Bootstrap::ScopedRuntime into Telegram/SourceFiles/main.cpp')
+        print('[OK] Hooked TeleStream::Bootstrap::ScopedRuntime into main.cpp')
 
-    # 2. Hook Telegram/SourceFiles/core/sandbox.cpp
+    # 2. Telegram/SourceFiles/core/sandbox.cpp — native Ctrl+Shift+T & --tsb-panel shortcut hook
     sb_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'core' / 'sandbox.cpp'
     stxt = sb_cpp.read_text(encoding='utf-8')
-    if 'tsb_bootstrap.hpp' not in stxt:
+    if 'settings_telestream.h' not in stxt:
         inc_anchor = '#include "core/sandbox.h"'
         start_anchor = '_application->run();'
-        stop_anchor = '_application = nullptr;'
-        if inc_anchor not in stxt or start_anchor not in stxt or stop_anchor not in stxt:
+        if inc_anchor not in stxt or start_anchor not in stxt:
             raise RuntimeError('Could not locate expected anchors in Telegram/SourceFiles/core/sandbox.cpp')
-        stxt = stxt.replace(inc_anchor, inc_anchor + '\n#include "telestream/tsb_bootstrap.hpp"', 1)
+        stxt = stxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/settings_telestream.h"', 1)
         stxt = stxt.replace(
             start_anchor,
-            start_anchor + '\n\t\tTeleStream::Bootstrap::attachQtUi(this);',
-            1,
-        )
-        stxt = stxt.replace(
-            stop_anchor,
-            'TeleStream::Bootstrap::detachQtUi();\n\t' + stop_anchor,
+            start_anchor + '\n\t\tSettings::AttachTeleStreamShortcuts(this);',
             1,
         )
         sb_cpp.write_text(stxt, encoding='utf-8')
-        print('[OK] Hooked TeleStream::Bootstrap::attachQtUi/detachQtUi into Telegram/SourceFiles/core/sandbox.cpp')
+        print('[OK] Hooked Settings::AttachTeleStreamShortcuts into core/sandbox.cpp')
+
+    # 3. Telegram/SourceFiles/settings/sections/settings_main.cpp — native Settings section button
+    sm_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'settings' / 'sections' / 'settings_main.cpp'
+    smtxt = sm_cpp.read_text(encoding='utf-8')
+    if 'settings_telestream.h' not in smtxt:
+        inc_anchor = '#include "settings/sections/settings_advanced.h"'
+        btn_anchor = """	builder.addSectionButton({
+		.title = tr::lng_settings_advanced(),
+		.targetSection = AdvancedId(),
+		.icon = { &st::menuIconManage },
+		.keywords = { u"performance"_q, u"proxy"_q, u"experimental"_q },
+	});"""
+        if inc_anchor not in smtxt or btn_anchor not in smtxt:
+            raise RuntimeError('Could not locate expected anchors in settings/sections/settings_main.cpp')
+        smtxt = smtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/settings_telestream.h"', 1)
+        smtxt = smtxt.replace(
+            btn_anchor,
+            btn_anchor
+            + """
+
+	builder.addSectionButton({
+		.title = rpl::single(u"TeleStream Engine"_q),
+		.targetSection = TeleStreamId(),
+		.icon = { &st::menuIconPowerUsage },
+		.keywords = { u"telestream"_q, u"tsb"_q, u"upload"_q, u"stream"_q, u"nic"_q, u"mtu"_q, u"console"_q },
+	});""",
+            1,
+        )
+        sm_cpp.write_text(smtxt, encoding='utf-8')
+        print('[OK] Added native TeleStream Engine section to settings/sections/settings_main.cpp')
+
+    # 4. Telegram/SourceFiles/window/window_main_menu.cpp — native left hamburger drawer item
+    mm_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'window' / 'window_main_menu.cpp'
+    mmtxt = mm_cpp.read_text(encoding='utf-8')
+    if 'settings_telestream.h' not in mmtxt:
+        inc_anchor = '#include "settings/sections/settings_advanced.h"'
+        menu_anchor = """	addAction(
+		tr::lng_menu_settings(),
+		{ &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		controller->showSettings();
+	});"""
+        if inc_anchor not in mmtxt or menu_anchor not in mmtxt:
+            raise RuntimeError('Could not locate expected anchors in window/window_main_menu.cpp')
+        mmtxt = mmtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/settings_telestream.h"', 1)
+        mmtxt = mmtxt.replace(
+            menu_anchor,
+            menu_anchor
+            + """
+
+	addAction(
+		rpl::single(u"TeleStream Engine"_q),
+		{ &st::menuIconPowerUsage }
+	)->setClickedCallback([=] {
+		controller->showSettings(Settings::TeleStreamId());
+	});""",
+            1,
+        )
+        mm_cpp.write_text(mmtxt, encoding='utf-8')
+        print('[OK] Added native TeleStream Engine action to window/window_main_menu.cpp')
+
+    # 5. Telegram/SourceFiles/history/view/history_view_context_menu.cpp — native chat document loopback stream action
+    cm_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_context_menu.cpp'
+    cmtxt = cm_cpp.read_text(encoding='utf-8')
+    if 'tsb_runtime.hpp' not in cmtxt:
+        inc_anchor = '#include "history/view/history_view_context_menu.h"'
+        doc_anchor = '	const auto session = &document->session();'
+        if inc_anchor not in cmtxt or doc_anchor not in cmtxt:
+            raise RuntimeError('Could not locate expected anchors in history/view/history_view_context_menu.cpp')
+        cmtxt = cmtxt.replace(inc_anchor, inc_anchor + '\n#include "telestream/tsb_runtime.hpp"', 1)
+        cmtxt = cmtxt.replace(
+            doc_anchor,
+            doc_anchor
+            + """
+	menu->addAction(u"Stream via TeleStream Loopback"_q, [=] {
+		const auto path = document->filepath(true);
+		if (path.isEmpty()) {
+			controller->showToast(u"Download the file first to stream via TeleStream Loopback"_q);
+			return;
+		}
+		const auto name = document->filename().isEmpty()
+			? u"telegram_media"_q
+			: document->filename();
+		const auto url = TeleStream::TeleStreamRuntime::instance().registerStreamFile(
+			path.toUtf8().toStdString(),
+			name.toUtf8().toStdString());
+		const auto qurl = QString::fromUtf8(url.data(), int(url.size()));
+		QGuiApplication::clipboard()->setText(qurl);
+		controller->showToast(u"Copied TeleStream 127.0.0.1 Range URL (open in VLC/mpv)"_q);
+	}, &st::menuIconLink);""",
+            1,
+        )
+        cm_cpp.write_text(cmtxt, encoding='utf-8')
+        print('[OK] Added native Stream via TeleStream Loopback to history_view_context_menu.cpp')
+
+    # 6. Telegram/SourceFiles/storage/file_upload.cpp — native Batch-of-8 32 MiB Fair-Share MTProto Upload Pipeline
+    fu_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'storage' / 'file_upload.cpp'
+    futxt = fu_cpp.read_text(encoding='utf-8')
+    if 'tsb_runtime.hpp' not in futxt:
+        inc_anchor = '#include "storage/file_upload.h"'
+        sess_anchor = 'return (count < kMaxSessionsCount)'
+        part_anchor = 'if (alreadySent + willProbablyBeSent > kMaxUploadPerSession) {'
+        if inc_anchor not in futxt or sess_anchor not in futxt or part_anchor not in futxt:
+            raise RuntimeError('Could not locate expected anchors in storage/file_upload.cpp')
+        futxt = futxt.replace(inc_anchor, inc_anchor + '\n#include "telestream/tsb_runtime.hpp"', 1)
+        futxt = futxt.replace(
+            sess_anchor,
+            'return (count < TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads())',
+            1,
+        )
+        futxt = futxt.replace(
+            part_anchor,
+            'if (alreadySent + willProbablyBeSent > TeleStream::TeleStreamRuntime::instance().fairSharePerSessionBytes()) {',
+            1,
+        )
+        fu_cpp.write_text(futxt, encoding='utf-8')
+        print('[OK] Wired Batch-of-8 32 MiB Fair-Share Upload Pipeline into storage/file_upload.cpp')
 
 
 def main() -> int:
@@ -393,7 +523,7 @@ def main() -> int:
     patch_prepare_stop_stage(td)
     patch_msvc_hardening(td)
     stage_telestream_module(td)
-    patch_tsb_lifecycle_hooks(td)
+    patch_tsb_native_hooks(td)
     return 0
 
 

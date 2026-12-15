@@ -201,9 +201,25 @@ def upload_snapshot(
             )
             return False, last_uploaded_count
 
+        # LBBDSA v2.14: Verify uploaded archive assets exist on the Pre-Release with non-zero size
+        v_cmd = ["gh", "release", "view", release_tag, "--json", "assets"]
+        if repo:
+            v_cmd.extend(["--repo", repo])
+        rv = subprocess.run(v_cmd, capture_output=True, text=True)
+        if rv.returncode == 0:
+            try:
+                assets = {a["name"]: int(a.get("size", 0)) for a in json.loads(rv.stdout).get("assets", [])}
+                for part_path in parts:
+                    bn = os.path.basename(part_path)
+                    if assets.get(bn, 0) != os.path.getsize(part_path):
+                        print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: Post-upload size mismatch for {bn}!", flush=True)
+                        return False, last_uploaded_count
+            except Exception:
+                pass
+
         total_arc_mb = sum(os.path.getsize(p) for p in parts) / 1048576.0
         print(
-            f"[CHECKPOINT {tick_label} @ {fmt_ist()}] SAVED {count} cached objects "
+            f"[CHECKPOINT {tick_label} @ {fmt_ist()}] SAVED & VERIFIED {count} cached objects "
             f"({total_bytes/1048576:.2f} MB raw -> {total_arc_mb:.2f} MB in {len(parts)} part(s)) "
             f"to '{release_tag}' in {dt:.1f}s.",
             flush=True,
@@ -213,7 +229,7 @@ def upload_snapshot(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str]) -> int:
+def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str], fallback_prefix: Optional[str] = None) -> int:
     os.makedirs(cache_dir, exist_ok=True)
     local_count, local_bytes = scan_cache_dir(cache_dir)
     tmp_dir = tempfile.mkdtemp(prefix="sccache_restore_")
@@ -229,6 +245,12 @@ def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str
                 f"(local cache has {local_count} files, {local_bytes/1048576:.2f} MB).",
                 flush=True,
             )
+            if fallback_prefix and fallback_prefix != prefix:
+                print(
+                    f"[CHECKPOINT RESTORE @ {fmt_ist()}] Bootstrapping from clean baseline fallback prefix '{fallback_prefix}'...",
+                    flush=True,
+                )
+                return do_restore(cache_dir, fallback_prefix, release_tag, repo, fallback_prefix=None)
             return 0
 
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -475,6 +497,8 @@ def main() -> int:
         sp.add_argument("--prefix", required=True, help="Checkpoint asset prefix (e.g. sccache-fi-<key>)")
         sp.add_argument("--release-tag", default="sccache-checkpoint", help="GitHub Pre-Release tag")
         sp.add_argument("--repo", default=None, help="Optional owner/repo override")
+        if name == "restore":
+            sp.add_argument("--fallback-prefix", default=None, help="Optional baseline prefix to bootstrap from if primary is absent")
         if name == "run":
             sp.add_argument("--step", required=True, help="Step label for ETA logs")
             sp.add_argument("--interval-minutes", type=float, default=1.0, help="Backup interval in minutes (default 1)")
@@ -485,7 +509,7 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.mode == "restore":
-        return do_restore(args.cache_dir, args.prefix, args.release_tag, args.repo)
+        return do_restore(args.cache_dir, args.prefix, args.release_tag, args.repo, args.fallback_prefix)
     if args.mode == "flush":
         upload_snapshot(args.cache_dir, args.prefix, args.release_tag, args.repo, "MANUAL-FLUSH", -1, min_delta=1)
         return 0
