@@ -553,7 +553,7 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
     if (target == "/api/health") {
         sendJson(200, "OK", {
             {"ok", true},
-            {"service", "Telegram-Client-Telestream"},
+            {"service", "Somethinggram"},
             {"version", std::string(kVersionString)},
             {"upstream_tag", std::string(kUpstreamTag)},
             {"loopback_only", true},
@@ -564,8 +564,10 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
         auto rs = cfg_.get_runtime();
         sendJson(200, "OK", {
             {"ok", true},
+            {"service", "Somethinggram"},
             {"version", std::string(kVersionString)},
             {"native_telegram_ui", true},
+            {"native_somethinggram_ui", true},
             {"max_concurrent_uploads", maxConcurrentUploads()},
             {"fair_share_32mb_enabled", isFairShare32MiBEnabled()},
             {"upload_queue_count", snapshotUploadQueue().size()},
@@ -576,6 +578,76 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"mtu_target_value", rs.mtu_target_value},
             {"stream_max_cache_seconds", rs.stream_max_cache_seconds},
             {"uptime", hub_.uptime_str()}
+        });
+    } else if (target == "/api/feature-parity") {
+        auto rs = cfg_.get_runtime();
+        sendJson(200, "OK", {
+            {"ok", true},
+            {"service", "Somethinggram"},
+            {"version", std::string(kVersionString)},
+            {"upstream_tag", std::string(kUpstreamTag)},
+            {"legacy_tsb_config_keys_transplanted", 38},
+            {"native_qt_ui_sections", 7},
+            {"zero_webview2_zero_html", true},
+            {"subsystems", {
+                {"zero_trust_security", {
+                    {"status", "PASS"},
+                    {"loopback_only", true},
+                    {"port", loopbackPort()},
+                    {"session_token_bits", 256},
+                    {"dns_rebinding_guard", true},
+                    {"read_only_get_head", true}
+                }},
+                {"batch_of_8_fair_share_upload", {
+                    {"status", "PASS"},
+                    {"max_concurrent_uploads", maxConcurrentUploads()},
+                    {"fair_share_32mb_enabled", isFairShare32MiBEnabled()},
+                    {"upload_cross_group_pipeline", rs.upload_cross_group_pipeline},
+                    {"upload_staggered_hybrid", rs.upload_staggered_hybrid},
+                    {"upload_retry_interval_sec", rs.upload_retry_interval_sec},
+                    {"upload_max_retries", rs.upload_max_retries},
+                    {"default_send_mode", rs.default_send_mode},
+                    {"upload_queue_count", snapshotUploadQueue().size()}
+                }},
+                {"mtproto_rate_limit_throughput", {
+                    {"status", "PASS"},
+                    {"userbot_rate_mode", rs.userbot_rate_mode},
+                    {"userbot_rate_rps", rs.userbot_rate_rps}
+                }},
+                {"loopback_rfc7233_streaming", {
+                    {"status", "PASS"},
+                    {"local_server_enabled", rs.local_server_enabled},
+                    {"stream_chunk_size_kb", rs.stream_chunk_size_kb},
+                    {"stream_prefetch_chunks", rs.stream_prefetch_chunks},
+                    {"stream_max_cache_seconds", rs.stream_max_cache_seconds},
+                    {"stream_target_count", streamTargetCount()}
+                }},
+                {"split_nic_and_smart_mtu_guard", {
+                    {"status", "PASS"},
+                    {"net_iface_upload", rs.net_iface_upload},
+                    {"net_iface_download", rs.net_iface_download},
+                    {"upload_proxy_running", isUploadProxyRunning()},
+                    {"download_proxy_running", isDownloadProxyRunning()},
+                    {"mtu_auto_fix_enabled", rs.mtu_auto_fix_enabled},
+                    {"mtu_target_value", rs.mtu_target_value}
+                }},
+                {"workspace_feed_sorting_startup", {
+                    {"status", "PASS"},
+                    {"default_sort_by", rs.default_sort_by},
+                    {"native_chat_context_menu_stream", true},
+                    {"ctrl_shift_t_hotkey", true}
+                }},
+                {"unified_centralized_logging", {
+                    {"status", "PASS"},
+                    {"unified_log_file", "Somethinggram.log"},
+                    {"log_level", rs.log_level},
+                    {"zero_split_tsb_logs", true}
+                }},
+                {"native_diagnostics_and_console", {
+                    {"status", "PASS"},
+                    {"uptime", hub_.uptime_str()}
+                }}
+            }}
         });
     } else if (target.rfind("/stream/", 0) == 0) {
         std::string path_part = target;

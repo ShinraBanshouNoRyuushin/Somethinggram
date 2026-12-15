@@ -1,6 +1,6 @@
 {
-  "architecture": "Telegram-Client-Telestream",
-  "version": "5.0.0-alpha.0",
+  "architecture": "Somethinggram",
+  "version": "5.0.0",
   "upstream_repo": "https://github.com/telegramdesktop/tdesktop.git",
   "upstream_tag": "v7.5.3",
   "upstream_commit": "2ace1e894515be4cf8c9e9c69347346404effe42",

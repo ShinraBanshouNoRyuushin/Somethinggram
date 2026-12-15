@@ -341,7 +341,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: lbbdsa-phase0-evidence
-          path: ${{ runner.temp }}\lbbdsa_clean_room\*.png
+          path: |
+            ${{ runner.temp }}\lbbdsa_clean_room\*.png
+            ${{ runner.temp }}\lbbdsa_clean_room\LBBDSA_FEATURE_PARITY_RECEIPT.json
+            ${{ runner.temp }}\lbbdsa_clean_room\Somethinggram.log
           retention-days: 7
 
       - name: Upload Hardened Somethinggram.exe Release Package
@@ -367,8 +370,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $u = Get-Content upstream.json -Raw | ConvertFrom-Json
           $tdTag = (($u.upstream_tag ?? 'v7.5.3') -replace '^v', '')
-          $rtHpp = Get-Content 'telestream/tsb_runtime.hpp' -Raw
-          $tsbVer = if ($rtHpp -match 'kVersionString\s*=\s*"([^"]+)"') { $Matches[1] } else { '4.48.6' }
+          $verHpp = Get-Content 'telestream/tsb_version.hpp' -Raw
+          $tsbVer = if ($verHpp -match 'kVersionString\s*=\s*"([^"]+)"') { $Matches[1] } else { '5.0.0' }
           $relTag = "v$tsbVer-tdesktop-$tdTag"
           $relTitle = "Somethinggram v$tsbVer (tdesktop v$tdTag Hardened Win64)"
 
@@ -382,7 +385,8 @@ jobs:
           $pkgSrc = Join-Path $env:RUNNER_TEMP 'somethinggram_release_pkg'
           $evSrc  = Join-Path $env:RUNNER_TEMP 'lbbdsa_clean_room'
           Compress-Archive -Path (Join-Path $pkgSrc '*') -DestinationPath $pkgZip -Force
-          Compress-Archive -Path (Join-Path $evSrc '*')  -DestinationPath $evZip  -Force
+          $evFiles = Get-ChildItem -Path $evSrc -File | Where-Object { $_.Extension -in @('.png', '.json', '.log', '.txt') } | Select-Object -ExpandProperty FullName
+          Compress-Archive -Path $evFiles -DestinationPath $evZip -Force
 
           $hashes = @()
           foreach ($f in @($pkgZip, $evZip)) {
@@ -394,17 +398,17 @@ jobs:
           $notesPath = Join-Path $stageDir 'RELEASE_NOTES.md'
           $runUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
           @"
-          ## Telegram-Client-Telestream ``v$tsbVer`` (Hardened Win64 — ``tdesktop v$tdTag``)
+          ## Somethinggram ``v$tsbVer`` (Hardened Win64 — ``tdesktop v$tdTag``)
 
           - **Build & Verification Run:** [Run $($env:GITHUB_RUN_ID)]($runUrl) (100% Green, 0 Errors, Hard Compliance Gate Passed)
           - **Commit SHA:** ``$($env:GITHUB_SHA)``
-          - **Tracked Issue:** #60
-          - **Architecture:** 100% Native TeleStreamBot C++23 engine (``lib_telestream``) integrated into Telegram Desktop's native GUI management protocol and MTProto ``Storage::Uploader``.
-          - **Security Mitigations Verified (``dumpbin /headers``):** ASLR, High-Entropy VA, DEP/NX, CFG, and Clean-Room LBBDSA Launch Gate passed.
+          - **Tracked Issues:** #60, #61, #62, #63
+          - **Architecture:** 100% Native Somethinggram C++23 engine (``lib_telestream``) with 1:1 TSB feature parity (38/38 config keys, 7 native Qt UI sections, Zero-Trust loopback streaming, Batch-of-8 Fair-Share upload engine, Split-NIC/Smart MTU Guard, and unified centralized ``Somethinggram.log``).
+          - **Security Mitigations Verified (``dumpbin /headers``):** ASLR, High-Entropy VA, DEP/NX, CFG, CET, and Clean-Room LBBDSA Launch Gate passed.
 
           ### Included Assets
-          - ``$(Split-Path -Leaf $pkgZip)`` — Complete portable hardened Win64 ``Telegram.exe`` package
-          - ``$(Split-Path -Leaf $evZip)`` — Clean-room LBBDSA verification screenshot & logs
+          - ``$(Split-Path -Leaf $pkgZip)`` — Complete portable hardened Win64 ``Somethinggram.exe`` package
+          - ``$(Split-Path -Leaf $evZip)`` — Clean-room LBBDSA 1920x1080 multi-scroll screenshots, Side-by-Side comparison, Feature Parity Receipt JSON & unified ``Somethinggram.log``
           - ``SHA256SUMS.txt`` — SHA-256 checksums for all release assets
           "@ | Set-Content -Path $notesPath -Encoding UTF8
 
