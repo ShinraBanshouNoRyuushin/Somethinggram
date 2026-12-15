@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -74,6 +75,7 @@ public:
     ConsoleHub() : start_time_(std::chrono::steady_clock::now()) {
         init_disk_logs();
         run_startup_integrity_check();
+        start_writer_thread();
     }
 
     ~ConsoleHub() {
@@ -84,7 +86,8 @@ public:
     // Writes TSB-style logs/somethinggram_log_DD-MM-YYYY_HH-MM-SS-mmm.log + logs/somethinggram_trace_YYYY-MM-DD_HH-MM-SS.log
     void set_unified_log_dir(const std::string& working_dir) {
         if (working_dir.empty()) return;
-        std::lock_guard<std::mutex> lk(mu_);
+        flush_async_queue_now();
+        std::lock_guard<std::mutex> dlk(disk_mu_);
         namespace fs = std::filesystem;
         std::error_code ec;
         std::string clean_base = working_dir;
@@ -133,13 +136,54 @@ public:
         merge_and_remove(prev_trace, trace_file_path_, trace_file_, trace_bytes_written_);
     }
 
+    // Install Windows SEH unhandled exception hook to flush logs & transactions cleanly before exit
+    void install_crash_handler(std::function<void()> on_crash_cb) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            crash_cb_ = std::move(on_crash_cb);
+        }
+#ifdef _WIN32
+        active_crash_hub_.store(this, std::memory_order_release);
+        ::SetUnhandledExceptionFilter(&ConsoleHub::win32_unhandled_exception_filter);
+#endif
+    }
+
+    void flush_async_queue_now() {
+        std::deque<PendingDiskWrite> batch;
+        {
+            std::lock_guard<std::mutex> qlk(write_q_mu_);
+            batch.swap(write_queue_);
+        }
+        if (!batch.empty()) {
+            std::lock_guard<std::mutex> dlk(disk_mu_);
+            write_batch_locked(batch, true);
+        }
+    }
+
     void shutdown() {
-        std::lock_guard<std::mutex> lk(mu_);
+        {
+            std::lock_guard<std::mutex> qlk(write_q_mu_);
+            if (writer_stop_) return;
+            writer_stop_ = true;
+        }
+        write_cv_.notify_all();
+        if (writer_thread_.joinable()) {
+            writer_thread_.join();
+        }
+
+        flush_async_queue_now();
+
+        std::lock_guard<std::mutex> dlk(disk_mu_);
         if (shutdown_called_) return;
         shutdown_called_ = true;
+#ifdef _WIN32
+        if (active_crash_hub_.load(std::memory_order_acquire) == this) {
+            active_crash_hub_.store(nullptr, std::memory_order_release);
+        }
+#endif
         std::string ts = iso_now_ms();
         if (log_file_.is_open()) {
-            std::string line = "[" + ts + "] [TID:" + current_tid_str() + "] [INFO] [LIFECYCLE] Somethinggram centralized logger shut down cleanly (log_rotations=" + std::to_string(log_part_idx_) + ", trace_rotations=" + std::to_string(trace_part_idx_) + ").\n";
+            std::string line = "[" + ts + "] [TID:" + current_tid_str() + "] [INFO] [LIFECYCLE] Somethinggram centralized async logger shut down cleanly (log_rotations=" + std::to_string(log_part_idx_) + ", trace_rotations=" + std::to_string(trace_part_idx_) + ", dropped_trace=" + std::to_string(dropped_trace_count_.load()) + ").\n";
             log_file_ << line;
             log_bytes_written_ += line.size();
             log_file_.flush();
@@ -152,7 +196,7 @@ public:
                 {"tid", current_tid_str()},
                 {"category", "lifecycle"},
                 {"event", "shutdown"},
-                {"fields", {{"log_rotations", log_part_idx_}, {"trace_rotations", trace_part_idx_}}}
+                {"fields", {{"log_rotations", log_part_idx_}, {"trace_rotations", trace_part_idx_}, {"dropped_trace", dropped_trace_count_.load()}}}
             };
             std::string tline = rec.dump() + "\n";
             trace_file_ << tline;
@@ -164,7 +208,8 @@ public:
 
     void configure_log_limits(uint64_t max_log_bytes, uint64_t max_trace_bytes, size_t max_retained_per_prefix,
                               const std::string& custom_dir = "") {
-        std::lock_guard<std::mutex> lk(mu_);
+        flush_async_queue_now();
+        std::lock_guard<std::mutex> dlk(disk_mu_);
         max_log_bytes_ = std::max<uint64_t>(4096, max_log_bytes);
         max_trace_bytes_ = std::max<uint64_t>(4096, max_trace_bytes > 0 ? max_trace_bytes : max_log_bytes);
         max_retained_files_ = std::max<size_t>(2, max_retained_per_prefix);
@@ -182,11 +227,19 @@ public:
     }
 
     json logging_health_json() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::string lv;
+        size_t ring_sz = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            lv = min_level_name_;
+            ring_sz = lines_.size();
+        }
+        std::lock_guard<std::mutex> dlk(disk_mu_);
         return json{
             {"perpetual", true},
+            {"async_writer", true},
             {"centralized_logs_dir", true},
-            {"log_level", min_level_name_},
+            {"log_level", lv},
             {"log_dir", log_dir_},
             {"log_file_path", log_file_path_},
             {"trace_file_path", trace_file_path_},
@@ -197,7 +250,8 @@ public:
             {"max_retained_files", max_retained_files_},
             {"log_rotations", log_part_idx_},
             {"trace_rotations", trace_part_idx_},
-            {"console_ring_size", lines_.size()},
+            {"dropped_trace", dropped_trace_count_.load()},
+            {"console_ring_size", ring_sz},
             {"console_ring_cap", 1000}
         };
     }
@@ -219,19 +273,19 @@ public:
     }
 
     std::string log_file_path() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> dlk(disk_mu_);
         return log_file_path_;
     }
 
     std::string trace_file_path() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> dlk(disk_mu_);
         return trace_file_path_;
     }
 
     std::string read_unified_log(size_t max_bytes = 512 * 1024) const {
         std::string path;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::lock_guard<std::mutex> dlk(disk_mu_);
             path = log_file_path_;
         }
         if (path.empty()) return {};
@@ -266,7 +320,7 @@ public:
         std::string u = lv;
         for (auto& c : u) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         if (u != "TRACE" && u != "DEBUG" && u != "INFO" && u != "WARN" && u != "ERROR") u = "TRACE";
-        min_level_rank_.store(level_rank(u));
+        min_level_rank_.store(level_rank(u), std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mu_);
             min_level_name_ = u;
@@ -281,7 +335,7 @@ public:
 
     void io_trace(const std::string& direction, const std::string& component,
                   const std::string& target, int64_t bytes, const json& extra = json::object()) {
-        if (min_level_rank_.load() > 0) return;
+        if (min_level_rank_.load(std::memory_order_relaxed) > 0) return;
         json f = extra.is_object() ? extra : json::object();
         f["dir"] = direction;
         f["component"] = component;
@@ -322,65 +376,64 @@ public:
             {"failed_uploads", failed_uploads},
             {"stream_targets", stream_targets},
             {"loopback_port", loopback_port},
+            {"dropped_trace", dropped_trace_count_.load()},
             {"log_level", get_log_level()}
         });
     }
 
+    // Lock-fast, non-blocking async log: NEVER calls synchronous fflush() on UI/MTProto threads!
     void log_module(const std::string& level, const std::string& module, const std::string& msg) {
-        if (level_rank(level) < min_level_rank_.load()) return;
+        const int rank = level_rank(level);
+        if (rank < min_level_rank_.load(std::memory_order_relaxed)) return;
+
         std::string ts = iso_now_ms();
         std::string tid = current_tid_str();
         std::string clean_msg = msg;
         while (!clean_msg.empty() && (clean_msg.back() == '\n' || clean_msg.back() == '\r')) {
             clean_msg.pop_back();
         }
+        // Cap excessively long single lines (e.g. raw MTProto dumps) to keep memory/disk bounded
+        if (clean_msg.size() > 1024) {
+            clean_msg.resize(1024);
+            clean_msg += "...[truncated]";
+        }
         std::string mod = module.empty() ? "CORE" : module;
         std::string formatted = "[" + ts + "] [TID:" + tid + "] [" + level + "] [" + mod + "] " + clean_msg;
+
         std::function<void(const std::string&)> cb;
         {
             std::lock_guard<std::mutex> lk(mu_);
             lines_.push_back(ConsoleLine{ts, level, mod, clean_msg});
             if (lines_.size() > 1000) lines_.pop_front();
             cb = broadcast_cb_;
-            if (log_file_.is_open()) {
-                std::string lline = formatted + "\n";
-                maybe_rotate_log_locked(lline.size());
-                log_file_ << lline;
-                log_file_.flush();
-                log_bytes_written_ += lline.size();
-            }
-            if (trace_file_.is_open()) {
-                json rec = {
-                    {"seq", ++trace_seq_},
-                    {"ts", ts},
-                    {"tid", tid},
-                    {"level", level},
-                    {"category", mod},
-                    {"event", "log"},
-                    {"msg", clean_msg}
-                };
-                std::string tline = rec.dump() + "\n";
-                maybe_rotate_trace_locked(tline.size());
-                trace_file_ << tline;
-                trace_file_.flush();
-                trace_bytes_written_ += tline.size();
-            }
         }
-#ifndef _WIN32
-        std::fprintf(stderr, "%s\n", formatted.c_str());
-#else
-        if (GetConsoleWindow() != nullptr) {
-            std::fprintf(stderr, "%s\n", formatted.c_str());
-            std::fflush(stderr);
+
+        // Enqueue disk write asynchronously (zero disk I/O on calling thread)
+        PendingDiskWrite pw;
+        pw.log_line = formatted + "\n";
+        pw.urgent_flush = (rank >= 4); // ERROR / FATAL
+        pw.droppable = (rank <= 1);    // TRACE / DEBUG
+        {
+            json rec = {
+                {"seq", ++trace_seq_},
+                {"ts", ts},
+                {"tid", tid},
+                {"level", level},
+                {"category", mod},
+                {"event", "log"},
+                {"msg", clean_msg}
+            };
+            pw.trace_line = rec.dump() + "\n";
         }
-#endif
+        enqueue_disk_write(std::move(pw));
+
         if (cb) {
             cb(formatted);
         }
     }
 
     void trace(const std::string& category, const std::string& event, const json& fields = json::object()) {
-        if (min_level_rank_.load() > 0 && category != "lifecycle") return;
+        if (min_level_rank_.load(std::memory_order_relaxed) > 0 && category != "lifecycle") return;
         uint64_t seq = ++trace_seq_;
         std::string ts = iso_now_ms();
         std::string tid = current_tid_str();
@@ -394,23 +447,18 @@ public:
         };
         std::string dumped = rec.dump();
         std::string formatted = "[" + ts + "] [TID:" + tid + "] [TRACE] [" + category + "." + event + "] " + dumped;
-        std::lock_guard<std::mutex> lk(mu_);
-        lines_.push_back(ConsoleLine{ts, "TRACE", category + "." + event, dumped});
-        if (lines_.size() > 1000) lines_.pop_front();
-        if (log_file_.is_open()) {
-            std::string lline = formatted + "\n";
-            maybe_rotate_log_locked(lline.size());
-            log_file_ << lline;
-            log_file_.flush();
-            log_bytes_written_ += lline.size();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            lines_.push_back(ConsoleLine{ts, "TRACE", category + "." + event, dumped});
+            if (lines_.size() > 1000) lines_.pop_front();
         }
-        if (trace_file_.is_open()) {
-            std::string tline = dumped + "\n";
-            maybe_rotate_trace_locked(tline.size());
-            trace_file_ << tline;
-            trace_file_.flush();
-            trace_bytes_written_ += tline.size();
-        }
+
+        PendingDiskWrite pw;
+        pw.log_line = formatted + "\n";
+        pw.trace_line = dumped + "\n";
+        pw.urgent_flush = (category == "lifecycle");
+        pw.droppable = (category != "lifecycle");
+        enqueue_disk_write(std::move(pw));
     }
 
     std::vector<std::string> recent_lines(size_t max_lines = 200, const std::string& filter_level = "ALL") const {
@@ -520,7 +568,7 @@ public:
             {"active_playbacks", active_pb},
             {"uptime", uptime_str()},
             {"uptime_seconds", uptime_seconds()},
-            {"engine", "Somethinggram Native C++23 + MTProto"}
+            {"engine", "Somethinggram Native C++23 + MTProto (Async Logger)"}
         };
     }
 
@@ -539,7 +587,7 @@ public:
             {"corrupted_logs", 0},
             {"total_checks", 1},
             {"server_restarts", 1},
-            {"summary", "All systems healthy (Centralized logs/somethinggram_log_*.log active)"}
+            {"summary", "All systems healthy (Centralized Async logs/somethinggram_log_*.log active)"}
         };
     }
 
@@ -558,8 +606,105 @@ public:
     }
 
 private:
+    struct PendingDiskWrite {
+        std::string log_line;
+        std::string trace_line;
+        bool urgent_flush = false;
+        bool droppable = true;
+    };
+
+    static constexpr size_t kMaxAsyncQueueDepth = 8192;
+
+#ifdef _WIN32
+    static inline std::atomic<ConsoleHub*> active_crash_hub_{nullptr};
+
+    static LONG WINAPI win32_unhandled_exception_filter(EXCEPTION_POINTERS* ep) {
+        if (auto* hub = active_crash_hub_.load(std::memory_order_acquire)) {
+            char buf[128]{};
+            unsigned long code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+            std::snprintf(buf, sizeof(buf), "Unhandled Win32 SEH exception 0x%08lX — flushing transactions and logs.", code);
+            hub->log_module("FATAL", "CRASH_GUARD", buf);
+            if (hub->crash_cb_) {
+                try { hub->crash_cb_(); } catch (...) {}
+            }
+            hub->flush_async_queue_now();
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+#endif
+
+    void start_writer_thread() {
+        writer_stop_ = false;
+        writer_thread_ = std::thread([this]() { disk_writer_loop(); });
+    }
+
+    void enqueue_disk_write(PendingDiskWrite&& pw) {
+        bool should_notify = pw.urgent_flush;
+        {
+            std::lock_guard<std::mutex> qlk(write_q_mu_);
+            if (writer_stop_) return;
+            if (write_queue_.size() >= kMaxAsyncQueueDepth) {
+                if (pw.droppable) {
+                    dropped_trace_count_.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                // Evict oldest item to guarantee non-droppable INFO/WARN/ERROR never blocks caller
+                write_queue_.pop_front();
+                dropped_trace_count_.fetch_add(1, std::memory_order_relaxed);
+            }
+            write_queue_.push_back(std::move(pw));
+            if (write_queue_.size() >= 64) {
+                should_notify = true;
+            }
+        }
+        if (should_notify) {
+            write_cv_.notify_one();
+        }
+    }
+
+    void disk_writer_loop() {
+        while (true) {
+            std::deque<PendingDiskWrite> batch;
+            bool stopping = false;
+            {
+                std::unique_lock<std::mutex> qlk(write_q_mu_);
+                write_cv_.wait_for(qlk, std::chrono::milliseconds(250), [this]() {
+                    return writer_stop_ || write_queue_.size() >= 64;
+                });
+                batch.swap(write_queue_);
+                stopping = writer_stop_;
+            }
+            if (!batch.empty()) {
+                std::lock_guard<std::mutex> dlk(disk_mu_);
+                write_batch_locked(batch, true);
+            }
+            if (stopping) {
+                break;
+            }
+        }
+    }
+
+    void write_batch_locked(const std::deque<PendingDiskWrite>& batch, bool do_flush) {
+        for (const auto& item : batch) {
+            if (!item.log_line.empty() && log_file_.is_open()) {
+                maybe_rotate_log_locked(item.log_line.size());
+                log_file_.write(item.log_line.data(), static_cast<std::streamsize>(item.log_line.size()));
+                log_bytes_written_ += item.log_line.size();
+            }
+            if (!item.trace_line.empty() && trace_file_.is_open()) {
+                maybe_rotate_trace_locked(item.trace_line.size());
+                trace_file_.write(item.trace_line.data(), static_cast<std::streamsize>(item.trace_line.size()));
+                trace_bytes_written_ += item.trace_line.size();
+            }
+        }
+        if (do_flush) {
+            if (log_file_.is_open()) log_file_.flush();
+            if (trace_file_.is_open()) trace_file_.flush();
+        }
+    }
+
     void init_disk_logs() {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> dlk(disk_mu_);
         init_disk_logs_locked();
     }
 
@@ -707,7 +852,7 @@ private:
             {"corrupted_logs", corrupted_logs},
             {"total_checks", total_checks},
             {"server_restarts", server_restarts},
-            {"summary", corrupted_logs == 0 ? "All systems healthy (Centralized logs/somethinggram_log_*.log + trace)" : "Detected unreadable centralized log"}
+            {"summary", corrupted_logs == 0 ? "All systems healthy (Centralized Async logs/somethinggram_log_*.log + trace)" : "Detected unreadable centralized log"}
         };
 
         std::ofstream ofs("cache/integrity.json", std::ios::out | std::ios::trunc);
@@ -756,6 +901,16 @@ private:
     std::deque<ConsoleLine> lines_;
     std::unordered_map<std::string, PlaybackSession> sessions_;
     std::function<void(const std::string&)> broadcast_cb_;
+    std::function<void()> crash_cb_;
+
+    mutable std::mutex write_q_mu_;
+    std::condition_variable write_cv_;
+    std::deque<PendingDiskWrite> write_queue_;
+    bool writer_stop_ = false;
+    std::thread writer_thread_;
+    std::atomic<uint64_t> dropped_trace_count_{0};
+
+    mutable std::mutex disk_mu_;
     std::ofstream log_file_;
     std::ofstream trace_file_;
     std::string log_dir_ = "logs";

@@ -16,7 +16,7 @@ namespace tsb {
 
 using json = nlohmann::json;
 
-inline constexpr const char* kVersionString = "5.0.0";
+inline constexpr const char* kVersionString = "5.3.0";
 inline constexpr const char* kRuntimeSettingsFile = "telestreambot.settings.json";
 
 inline std::string trim_copy(std::string s) {
@@ -170,6 +170,7 @@ struct RuntimeSettings {
     int mtu_check_interval_sec = 30;         // Check interval when enabled
     std::string log_level = "TRACE"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
     json special_messages = json::array(); // Box 8 Section C: pinned sidebar special messages
+    int special_pane_height = 0;           // v5.3.0: persisted vertical height of Special Messages dock (0 = auto)
     std::string theme_accent = "#e11d48";  // Optional UI accent color
     std::string chat_bg_url = "";          // Optional chat background/wallpaper URL or preset
     json ui_state = json{
@@ -228,6 +229,11 @@ struct RuntimeSettings {
         upload_retry_interval_sec = std::clamp(upload_retry_interval_sec, 3, 600);
         upload_max_retries = std::clamp(upload_max_retries, 0, 100);
         max_concurrent_uploads = std::clamp(max_concurrent_uploads, 1, 8);
+        if (special_pane_height > 0) {
+            special_pane_height = std::clamp(special_pane_height, 84, 1200);
+        } else {
+            special_pane_height = 0;
+        }
         if (default_send_mode != "media") default_send_mode = "document";
         if (net_iface_upload.empty()) net_iface_upload = "auto";
         if (net_iface_download.empty()) net_iface_download = "auto";
@@ -300,6 +306,7 @@ struct RuntimeSettings {
             {"mtu_check_interval_sec", mtu_check_interval_sec},
             {"log_level", log_level},
             {"special_messages", special_messages},
+            {"special_pane_height", special_pane_height},
             {"theme_accent", theme_accent},
             {"chat_bg_url", chat_bg_url},
             {"ui_state", ui_state},
@@ -393,6 +400,9 @@ struct RuntimeSettings {
             base.log_level = j["log_level"].get<std::string>();
         if (j.contains("special_messages") && j["special_messages"].is_array()) {
             base.special_messages = j["special_messages"];
+        }
+        if (j.contains("special_pane_height") && j["special_pane_height"].is_number()) {
+            base.special_pane_height = j["special_pane_height"].get<int>();
         }
         if (j.contains("theme_accent") && j["theme_accent"].is_string()) {
             base.theme_accent = j["theme_accent"].get<std::string>();
@@ -710,15 +720,6 @@ struct AppConfig {
 #define NOMINMAX
 #endif
 #include <windows.h>
-#ifdef small
-#undef small
-#endif
-#ifdef min
-#undef min
-#endif
-#ifdef max
-#undef max
-#endif
 #ifdef small
 #undef small
 #endif

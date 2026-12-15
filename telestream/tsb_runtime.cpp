@@ -24,8 +24,10 @@
 #include "tsb_runtime.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -48,6 +50,43 @@ bool envTruthy(const char* name) {
     if (!v || !*v) return false;
     std::string s = toLowerAscii(v);
     return (s == "1" || s == "true" || s == "yes" || s == "on");
+}
+
+bool isLegacyMsgIdTag(const std::string& tag) {
+    if (tag.size() <= 5 || tag.rfind("#MSG_", 0) != 0) return false;
+    for (size_t i = 5; i < tag.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(tag[i]))) return false;
+    }
+    return true;
+}
+
+std::string urlEncodeFilename(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char c : raw) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            char buf[4];
+            std::snprintf(buf, sizeof(buf), "%%%02X", static_cast<unsigned int>(c));
+            out += buf;
+        }
+    }
+    return out.empty() ? std::string("media") : out;
+}
+
+std::string sanitizePlaylistDisplayName(std::string name) {
+    for (char& c : name) {
+        if (c == '\r' || c == '\n' || c == ',') c = ' ';
+    }
+    name = tsb::trim_copy(name);
+    return name.empty() ? std::string("Telegram Media") : name;
+}
+
+int64_t nowEpochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 } // namespace
@@ -98,7 +137,15 @@ void TeleStreamRuntime::start(int argc, char** argv) {
         }
     });
 
+    hub_.install_crash_handler([this]() {
+        flushTransactionsNow();
+    });
+
     cfg_.load_from_env_and_file("telestreambot.env");
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        loadTransactionsFromDiskLocked();
+    }
 
     bool show_panel = envTruthy("TSB_SHOW_PANEL");
     for (int i = 1; i < argc; ++i) {
@@ -149,6 +196,7 @@ void TeleStreamRuntime::shutdown() {
     }
 
     stop_workers_.store(true, std::memory_order_relaxed);
+    flushTransactionsNow();
     stopLoopbackServer();
     upload_proxy_.stop();
     download_proxy_.stop();
@@ -200,6 +248,195 @@ tsb::MtuApplyResult TeleStreamRuntime::applyMtuNow() {
     auto res = tsb::check_and_apply_adapter_mtu(rs.net_iface_download, rs.mtu_target_value);
     hub_.log(res.ok ? "INFO" : "WARN", "MTU Guard: " + res.detail);
     return res;
+}
+
+// ============================================================================
+// Persistent Local Upload/Download Transaction Resume Ledger
+// ============================================================================
+void TeleStreamRuntime::setTransactionsDataDir(const std::string& working_dir) {
+    if (working_dir.empty()) return;
+    std::lock_guard<std::mutex> lk(tx_mu_);
+    std::string clean_base = working_dir;
+    while (clean_base.size() > 1 && (clean_base.back() == '/' || clean_base.back() == '\\')) {
+        clean_base.pop_back();
+    }
+    std::string target = clean_base + "/somethinggram_transactions.json";
+    if (target == tx_file_path_) return;
+    tx_file_path_ = target;
+    loadTransactionsFromDiskLocked();
+}
+
+void TeleStreamRuntime::loadTransactionsFromDiskLocked() {
+    loaded_pending_transactions_.clear();
+    std::ifstream ifs(tsb::utf8_to_fs_path(tx_file_path_));
+    if (!ifs) return;
+    try {
+        nlohmann::json j = nlohmann::json::parse(ifs);
+        if (!j.is_array()) return;
+        for (const auto& el : j) {
+            if (!el.is_object()) continue;
+            TransactionRecord r;
+            r.id = el.value("id", std::string());
+            r.kind = el.value("kind", std::string());
+            r.peer_id = el.value("peer_id", uint64_t(0));
+            r.message_id = el.value("message_id", int64_t(0));
+            r.file_path = el.value("file_path", std::string());
+            r.file_name = el.value("file_name", std::string());
+            r.total_bytes = el.value("total_bytes", uint64_t(0));
+            r.transferred_bytes = el.value("transferred_bytes", uint64_t(0));
+            r.status = el.value("status", std::string("active"));
+            r.updated_at_ms = el.value("updated_at_ms", int64_t(0));
+            if (!r.id.empty() && (!r.file_path.empty() || (r.peer_id != 0 && r.message_id > 0))) {
+                loaded_pending_transactions_.push_back(std::move(r));
+            }
+        }
+    } catch (...) {}
+}
+
+void TeleStreamRuntime::recordTransactionUpload(
+        uint64_t key,
+        uint64_t peer_id,
+        int64_t msg_id,
+        const std::string& file_path,
+        const std::string& file_name,
+        uint64_t total_bytes) {
+    TransactionRecord r;
+    r.id = "up_" + std::to_string(key);
+    r.kind = "upload";
+    r.peer_id = peer_id;
+    r.message_id = msg_id;
+    r.file_path = file_path;
+    r.file_name = file_name;
+    r.total_bytes = total_bytes;
+    r.transferred_bytes = 0;
+    r.status = "active";
+    r.updated_at_ms = nowEpochMs();
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        active_transactions_[r.id] = std::move(r);
+    }
+    tx_dirty_.store(true, std::memory_order_release);
+}
+
+void TeleStreamRuntime::updateTransactionProgress(uint64_t key, uint64_t transferred_bytes, uint64_t total_bytes) {
+    const std::string id = "up_" + std::to_string(key);
+    const int64_t now = nowEpochMs();
+    bool mark_dirty = false;
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        auto it = active_transactions_.find(id);
+        if (it != active_transactions_.end()) {
+            it->second.transferred_bytes = transferred_bytes;
+            if (total_bytes > 0) it->second.total_bytes = total_bytes;
+            if (now - it->second.updated_at_ms >= 2000) {
+                it->second.updated_at_ms = now;
+                mark_dirty = true;
+            }
+        }
+    }
+    if (mark_dirty) {
+        tx_dirty_.store(true, std::memory_order_release);
+    }
+}
+
+void TeleStreamRuntime::removeTransaction(uint64_t key) {
+    const std::string id = "up_" + std::to_string(key);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        changed = (active_transactions_.erase(id) > 0);
+    }
+    if (changed) {
+        tx_dirty_.store(true, std::memory_order_release);
+    }
+}
+
+void TeleStreamRuntime::recordTransactionDownload(
+        uint64_t peer_id,
+        int64_t msg_id,
+        const std::string& file_path,
+        const std::string& file_name,
+        uint64_t total_bytes) {
+    TransactionRecord r;
+    r.id = "dl_" + std::to_string(peer_id) + "_" + std::to_string(msg_id);
+    r.kind = "download";
+    r.peer_id = peer_id;
+    r.message_id = msg_id;
+    r.file_path = file_path;
+    r.file_name = file_name;
+    r.total_bytes = total_bytes;
+    r.transferred_bytes = 0;
+    r.status = "active";
+    r.updated_at_ms = nowEpochMs();
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        active_transactions_[r.id] = std::move(r);
+    }
+    tx_dirty_.store(true, std::memory_order_release);
+}
+
+void TeleStreamRuntime::removeTransactionDownload(uint64_t peer_id, int64_t msg_id) {
+    const std::string id = "dl_" + std::to_string(peer_id) + "_" + std::to_string(msg_id);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        changed = (active_transactions_.erase(id) > 0);
+    }
+    if (changed) {
+        tx_dirty_.store(true, std::memory_order_release);
+    }
+}
+
+std::vector<TransactionRecord> TeleStreamRuntime::loadPendingTransactions() const {
+    std::lock_guard<std::mutex> lk(tx_mu_);
+    return loaded_pending_transactions_;
+}
+
+void TeleStreamRuntime::flushTransactionsNow() {
+    namespace fs = std::filesystem;
+    std::string target_path;
+    nlohmann::json arr = nlohmann::json::array();
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        target_path = tx_file_path_;
+        for (const auto& [k, r] : active_transactions_) {
+            arr.push_back({
+                {"id", r.id},
+                {"kind", r.kind},
+                {"peer_id", r.peer_id},
+                {"message_id", r.message_id},
+                {"file_path", r.file_path},
+                {"file_name", r.file_name},
+                {"total_bytes", r.total_bytes},
+                {"transferred_bytes", r.transferred_bytes},
+                {"status", r.status},
+                {"updated_at_ms", r.updated_at_ms}
+            });
+        }
+    }
+    if (target_path.empty()) return;
+    std::error_code ec;
+    fs::path p = tsb::utf8_to_fs_path(target_path);
+    fs::path tmp = tsb::utf8_to_fs_path(target_path + ".tmp");
+    if (p.has_parent_path()) {
+        fs::create_directories(p.parent_path(), ec);
+    }
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) return;
+        ofs << arr.dump(2) << "\n";
+        ofs.flush();
+        if (!ofs.good()) return;
+    }
+    fs::rename(tmp, p, ec);
+    if (ec) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs << arr.dump(2) << "\n";
+            ofs.flush();
+        }
+        fs::remove(tmp, ec);
+    }
 }
 
 uint64_t TeleStreamRuntime::enqueueUploadFile(const std::string& abs_path) {
@@ -316,6 +553,7 @@ void TeleStreamRuntime::onNativeUploadProgress(uint64_t key, uint64_t uploaded_b
             }
         }
     }
+    updateTransactionProgress(key, uploaded_bytes, total_bytes);
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
     if (should_trace) {
         hub_.io_trace("write", "mtproto_upload", "upload#" + std::to_string(id), static_cast<int64_t>(uploaded_bytes),
@@ -347,6 +585,7 @@ void TeleStreamRuntime::onNativeUploadCompleted(uint64_t key) {
         native_upload_speed_track_.erase(id);
         native_upload_cancel_cb_.erase(id);
     }
+    removeTransaction(key);
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("INFO", "UPLOAD", "Completed native MTProto upload #" + std::to_string(id) + ": " + fname + " (" + tsb::ConsoleHub::format_bytes(sz) + ")");
     hub_.trace("upload", "completed", {{"id", id}, {"file", fname}, {"size_bytes", sz}});
@@ -373,6 +612,7 @@ void TeleStreamRuntime::onNativeUploadFailed(uint64_t key, const std::string& re
         native_upload_speed_track_.erase(id);
         native_upload_cancel_cb_.erase(id);
     }
+    removeTransaction(key);
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("WARN", "UPLOAD", "Failed native MTProto upload #" + std::to_string(id) + " (" + fname + "): " + reason);
     hub_.trace("upload", "failed", {{"id", id}, {"file", fname}, {"reason", reason}});
@@ -407,6 +647,7 @@ UploadSummary TeleStreamRuntime::uploadSummary() const {
 
 bool TeleStreamRuntime::cancelUploadItem(uint64_t id) {
     std::function<void()> cb;
+    uint64_t native_key = 0;
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -418,6 +659,7 @@ bool TeleStreamRuntime::cancelUploadItem(uint64_t id) {
         for (auto& u : upload_queue_) {
             if (u.id == id) {
                 found = true;
+                native_key = u.native_key;
                 if (!cb && (u.status == "active" || u.status == "queued")) {
                     u.status = "failed";
                     u.speed_mbps = 0.0;
@@ -426,6 +668,9 @@ bool TeleStreamRuntime::cancelUploadItem(uint64_t id) {
                 break;
             }
         }
+    }
+    if (native_key != 0) {
+        removeTransaction(native_key);
     }
     if (cb) {
         cb();
@@ -506,11 +751,18 @@ std::vector<SpecialMessageEntry> TeleStreamRuntime::snapshotSpecialMessages() co
         else if (el.contains("label") && el["label"].is_string()) e.title = el["label"].get<std::string>();
         if (el.contains("tag") && el["tag"].is_string()) e.tag = el["tag"].get<std::string>();
         else if (el.contains("hashtag") && el["hashtag"].is_string()) e.tag = el["hashtag"].get<std::string>();
+        // Strip legacy fabricated #MSG_<id> tags
+        if (isLegacyMsgIdTag(e.tag)) {
+            e.tag.clear();
+        }
         if (el.contains("chat_id") && el["chat_id"].is_string()) e.chat_id = el["chat_id"].get<std::string>();
         else if (el.contains("chat_id") && el["chat_id"].is_number_integer()) e.chat_id = std::to_string(el["chat_id"].get<int64_t>());
         if (el.contains("chat_title") && el["chat_title"].is_string()) e.chat_title = el["chat_title"].get<std::string>();
         if (el.contains("text") && el["text"].is_string()) e.text = el["text"].get<std::string>();
         if (el.contains("message_id") && el["message_id"].is_number_integer()) e.message_id = el["message_id"].get<int64_t>();
+        if (e.text.empty() && !e.title.empty()) {
+            e.text = e.title;
+        }
         if (e.title.empty() && !e.text.empty()) {
             auto nl = e.text.find('\n');
             e.title = (nl == std::string::npos) ? e.text.substr(0, 64) : e.text.substr(0, std::min<size_t>(nl, 64));
@@ -531,6 +783,8 @@ bool TeleStreamRuntime::addSpecialMessage(
         const std::string& full_text) {
     auto rs = cfg_.get_runtime();
     if (!rs.special_messages.is_array()) rs.special_messages = nlohmann::json::array();
+    std::string clean_tag = isLegacyMsgIdTag(tag) ? std::string() : tag;
+    std::string effective_text = full_text.empty() ? title : full_text;
     // Deduplicate by (chat_id, message_id) if message_id > 0
     bool updated = false;
     if (message_id > 0 && !chat_id.empty()) {
@@ -538,9 +792,9 @@ bool TeleStreamRuntime::addSpecialMessage(
             if (!el.is_object()) continue;
             if (el.value("chat_id", std::string()) == chat_id && el.value("message_id", int64_t(0)) == message_id) {
                 el["title"] = title;
-                el["tag"] = tag;
+                el["tag"] = clean_tag;
                 el["chat_title"] = chat_title;
-                el["text"] = full_text;
+                el["text"] = effective_text;
                 updated = true;
                 break;
             }
@@ -549,10 +803,10 @@ bool TeleStreamRuntime::addSpecialMessage(
     if (!updated) {
         rs.special_messages.push_back({
             {"title", title},
-            {"tag", tag},
+            {"tag", clean_tag},
             {"chat_id", chat_id},
             {"chat_title", chat_title},
-            {"text", full_text},
+            {"text", effective_text},
             {"message_id", message_id}
         });
     }
@@ -560,8 +814,8 @@ bool TeleStreamRuntime::addSpecialMessage(
     std::string err;
     bool ok = cfg_.save_runtime(rs, saved, err);
     special_revision_.fetch_add(1, std::memory_order_relaxed);
-    hub_.log_module("INFO", "UI", "Special Message pinned: '" + title + "' [" + tag + "] chat=" + chat_id + " msg=" + std::to_string(message_id) + " ok=" + (ok ? "true" : "false"));
-    hub_.trace("ui", "special_message_added", {{"title", title}, {"tag", tag}, {"chat_id", chat_id}, {"message_id", message_id}, {"ok", ok}});
+    hub_.log_module("INFO", "UI", "Special Message pinned: '" + title + "' chat=" + chat_id + " msg=" + std::to_string(message_id) + " ok=" + (ok ? "true" : "false"));
+    hub_.trace("ui", "special_message_added", {{"title", title}, {"chat_id", chat_id}, {"message_id", message_id}, {"ok", ok}});
     return ok;
 }
 
@@ -576,6 +830,18 @@ bool TeleStreamRuntime::removeSpecialMessage(size_t index) {
     hub_.log_module("INFO", "UI", "Special Message removed at index=" + std::to_string(index));
     hub_.trace("ui", "special_message_removed", {{"index", index}, {"ok", ok}});
     return ok;
+}
+
+int TeleStreamRuntime::specialPaneHeight() const {
+    return cfg_.get_runtime().special_pane_height;
+}
+
+void TeleStreamRuntime::setSpecialPaneHeight(int height) {
+    auto rs = cfg_.get_runtime();
+    rs.special_pane_height = (height > 0) ? std::clamp(height, 84, 1200) : 0;
+    tsb::RuntimeSettings saved{};
+    std::string err;
+    cfg_.save_runtime(rs, saved, err);
 }
 
 SearchFilterState TeleStreamRuntime::searchFilterState() const {
@@ -599,21 +865,28 @@ std::vector<UploadQueueItem> TeleStreamRuntime::snapshotUploadQueue() const {
 
 void TeleStreamRuntime::clearUploadQueue() {
     std::vector<std::function<void()>> cancels;
+    std::vector<uint64_t> keys;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
         for (auto& [id, cb] : native_upload_cancel_cb_) {
             if (cb) cancels.push_back(std::move(cb));
+        }
+        for (const auto& [k, id] : native_upload_key_to_id_) {
+            keys.push_back(k);
         }
         native_upload_cancel_cb_.clear();
         native_upload_key_to_id_.clear();
         native_upload_speed_track_.clear();
         upload_queue_.clear();
     }
+    for (uint64_t k : keys) {
+        removeTransaction(k);
+    }
     for (auto& cb : cancels) {
         cb();
     }
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
-    hub_.log_module("INFO", "UPLOAD", "Cleared Batch-of-8 upload queue.");
+    hub_.log_module("INFO", "UPLOAD", "Cleared Batch-of-8 upload queue (cancelled " + std::to_string(cancels.size()) + " active/queued native upload entities).");
 }
 
 size_t TeleStreamRuntime::retryFailedUploads() {
@@ -665,7 +938,7 @@ size_t TeleStreamRuntime::evictExpiredStreamCaches() {
     namespace fs = std::filesystem;
     size_t removed = 0;
     auto rs = cfg_.get_runtime();
-    int max_age_sec = std::clamp(rs.stream_max_cache_seconds, 10, 86400);
+    int max_age_sec = std::clamp(rs.stream_max_cache_seconds, 60, 86400);
     std::error_code ec;
     fs::path dir = fs::path("tsb_stream_cache");
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
@@ -674,8 +947,11 @@ size_t TeleStreamRuntime::evictExpiredStreamCaches() {
     auto now_ft = fs::file_time_type::clock::now();
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
+        // Keep generated M3U8 playlists alive for at least 1 hour
+        const bool is_m3u = (toLowerAscii(entry.path().extension().string()) == ".m3u8");
+        const int eff_age = is_m3u ? std::max(3600, max_age_sec) : max_age_sec;
         auto age = std::chrono::duration_cast<std::chrono::seconds>(now_ft - entry.last_write_time(ec)).count();
-        if (age > max_age_sec) {
+        if (age > eff_age) {
             if (fs::remove(entry.path(), ec)) {
                 ++removed;
             }
@@ -714,12 +990,18 @@ void TeleStreamRuntime::mtuGuardLoop() {
 void TeleStreamRuntime::cacheEvictLoop() {
     int tick = 0;
     while (!stop_workers_.load(std::memory_order_relaxed)) {
-        evictExpiredStreamCaches();
-        if (++tick % 6 == 0) {
+        if (tx_dirty_.exchange(false, std::memory_order_acq_rel)) {
+            flushTransactionsNow();
+        }
+        if (++tick % 2 == 0) {
+            evictExpiredStreamCaches();
+        }
+        if (tick % 12 == 0) {
             auto us = uploadSummary();
             hub_.log_system_telemetry(us.active_count, us.queued_count, us.completed_count, us.failed_count, streamTargetCount(), loopbackPort());
         }
-        for (int i = 0; i < 10 && !stop_workers_.load(std::memory_order_relaxed); ++i) {
+        for (int i = 0; i < 5 && !stop_workers_.load(std::memory_order_relaxed); ++i) {
+            if (tx_dirty_.load(std::memory_order_acquire)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     }
@@ -819,44 +1101,109 @@ bool TeleStreamRuntime::constantTimeEquals(const std::string& a, const std::stri
     return diff == 0;
 }
 
+static std::string guessMimeType(const std::string& path) {
+    std::string low = toLowerAscii(std::filesystem::path(tsb::utf8_to_fs_path(path)).extension().string());
+    if (low == ".mp4" || low == ".m4v") return "video/mp4";
+    if (low == ".mkv") return "video/x-matroska";
+    if (low == ".webm") return "video/webm";
+    if (low == ".mov") return "video/quicktime";
+    if (low == ".avi") return "video/x-msvideo";
+    if (low == ".m3u8") return "application/vnd.apple.mpegurl; charset=utf-8";
+    if (low == ".mp3") return "audio/mpeg";
+    if (low == ".flac") return "audio/flac";
+    if (low == ".ogg" || low == ".opus") return "audio/ogg";
+    if (low == ".wav") return "audio/wav";
+    if (low == ".pdf") return "application/pdf";
+    if (low == ".png") return "image/png";
+    if (low == ".jpg" || low == ".jpeg") return "image/jpeg";
+    return "application/octet-stream";
+}
+
 std::string TeleStreamRuntime::registerStreamFile(const std::string& abs_path, const std::string& display_name) {
     if (!isLoopbackServerRunning()) {
         startLoopbackServer();
     }
+    std::error_code ec;
+    uint64_t sz = std::filesystem::exists(tsb::utf8_to_fs_path(abs_path), ec)
+        ? std::filesystem::file_size(tsb::utf8_to_fs_path(abs_path), ec)
+        : 0;
+    std::string mime = guessMimeType(abs_path.empty() ? display_name : abs_path);
     uint64_t id = 0;
     {
         std::lock_guard<std::mutex> lk(stream_mu_);
         id = next_stream_id_++;
-        stream_targets_[id] = StreamTarget{id, abs_path, display_name};
+        stream_targets_[id] = StreamTarget{id, abs_path, display_name, sz, mime, nullptr};
     }
     int port = loopbackPort();
     std::string tok = sessionToken();
-    hub_.log_module("INFO", "STREAM", "Registered loopback stream #" + std::to_string(id) + ": " + display_name);
-    hub_.io_trace("register", "loopback_stream", display_name, 0, {{"id", id}, {"port", port}});
-    return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "?token=" + tok;
+    hub_.log_module("INFO", "STREAM", "Registered local loopback stream #" + std::to_string(id) + ": " + display_name);
+    hub_.io_trace("register", "loopback_stream", display_name, static_cast<int64_t>(sz), {{"id", id}, {"port", port}, {"mode", "local"}});
+    return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "/" + urlEncodeFilename(display_name) + "?token=" + tok;
+}
+
+std::string TeleStreamRuntime::registerCloudStreamTarget(
+        const std::string& display_name,
+        uint64_t total_size,
+        const std::string& mime_type,
+        std::function<std::string(uint64_t offset, size_t length)> fetcher) {
+    if (!isLoopbackServerRunning()) {
+        startLoopbackServer();
+    }
+    std::string mime = mime_type.empty() ? guessMimeType(display_name) : mime_type;
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(stream_mu_);
+        id = next_stream_id_++;
+        stream_targets_[id] = StreamTarget{id, "", display_name, total_size, mime, std::move(fetcher)};
+    }
+    int port = loopbackPort();
+    std::string tok = sessionToken();
+    hub_.log_module("INFO", "STREAM", "Registered on-demand cloud stream #" + std::to_string(id) + ": " + display_name + " (" + tsb::ConsoleHub::format_bytes(total_size) + ")");
+    hub_.io_trace("register", "cloud_stream", display_name, static_cast<int64_t>(total_size), {{"id", id}, {"port", port}, {"mode", "cloud"}});
+    return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "/" + urlEncodeFilename(display_name) + "?token=" + tok;
+}
+
+PlaylistResult TeleStreamRuntime::createLivestreamPlaylistFromUrls(
+        const std::vector<std::pair<std::string, std::string>>& url_and_names) {
+    namespace fs = std::filesystem;
+    PlaylistResult res{};
+    if (url_and_names.empty()) return res;
+    if (!isLoopbackServerRunning()) {
+        startLoopbackServer();
+    }
+    std::error_code ec;
+    fs::create_directories("tsb_stream_cache", ec);
+    const auto ts = nowEpochMs();
+    const std::string pl_filename = "playlist_" + std::to_string(ts) + ".m3u8";
+    fs::path pl_path = fs::absolute(fs::path("tsb_stream_cache") / pl_filename, ec);
+    std::ofstream ofs(pl_path, std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!ofs) return res;
+    ofs << "#EXTM3U\n";
+    for (const auto& [url, raw_name] : url_and_names) {
+        if (url.empty()) continue;
+        ofs << "#EXTINF:-1," << sanitizePlaylistDisplayName(raw_name) << "\n" << url << "\n";
+        ++res.item_count;
+    }
+    ofs.flush();
+    ofs.close();
+    if (res.item_count == 0) return res;
+
+    res.local_path = tsb::fs_path_to_utf8(pl_path);
+    res.playlist_url = "http://127.0.0.1:" + std::to_string(loopbackPort())
+        + "/playlist/" + pl_filename + "?token=" + sessionToken();
+    hub_.log_module("INFO", "PLAYLIST", "Created Livestream M3U8 playlist (" + std::to_string(res.item_count) + " items): " + res.playlist_url);
+    return res;
 }
 
 std::string TeleStreamRuntime::createLivestreamPlaylist(
         const std::vector<std::pair<std::string, std::string>>& items) {
-    namespace fs = std::filesystem;
-    if (items.empty()) return {};
-    std::error_code ec;
-    fs::create_directories("tsb_stream_cache", ec);
-    const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    fs::path pl_path = fs::absolute(fs::path("tsb_stream_cache") / ("somethinggram_playlist_" + std::to_string(ts) + ".m3u8"), ec);
-    std::ofstream ofs(pl_path, std::ios::out | std::ios::trunc);
-    if (!ofs) return {};
-    ofs << "#EXTM3U\n";
+    std::vector<std::pair<std::string, std::string>> url_and_names;
+    url_and_names.reserve(items.size());
     for (const auto& [path, name] : items) {
         const auto url = registerStreamFile(path, name);
-        ofs << "#EXTINF:-1," << name << "\n" << url << "\n";
+        url_and_names.emplace_back(url, name);
     }
-    ofs.flush();
-    ofs.close();
-    const auto pl_url = registerStreamFile(tsb::fs_path_to_utf8(pl_path), pl_path.filename().string());
-    hub_.log_module("INFO", "PLAYLIST", "Created Livestream M3U8 playlist (" + std::to_string(items.size()) + " items): " + pl_url);
-    return pl_url;
+    return createLivestreamPlaylistFromUrls(url_and_names).playlist_url;
 }
 
 size_t TeleStreamRuntime::streamTargetCount() const {
@@ -873,30 +1220,13 @@ int TeleStreamRuntime::fairSharePerSessionBytes() const {
     return fair_share_32mb_.load(std::memory_order_relaxed) ? (4 * 1024 * 1024) : (1024 * 1024);
 }
 
-static std::string guessMimeType(const std::string& path) {
-    std::string low = toLowerAscii(std::filesystem::path(tsb::utf8_to_fs_path(path)).extension().string());
-    if (low == ".mp4" || low == ".m4v") return "video/mp4";
-    if (low == ".mkv") return "video/x-matroska";
-    if (low == ".webm") return "video/webm";
-    if (low == ".mov") return "video/quicktime";
-    if (low == ".avi") return "video/x-msvideo";
-    if (low == ".m3u8") return "application/vnd.apple.mpegurl";
-    if (low == ".mp3") return "audio/mpeg";
-    if (low == ".flac") return "audio/flac";
-    if (low == ".ogg" || low == ".opus") return "audio/ogg";
-    if (low == ".wav") return "audio/wav";
-    if (low == ".pdf") return "application/pdf";
-    if (low == ".png") return "image/png";
-    if (low == ".jpg" || low == ".jpeg") return "image/jpeg";
-    return "application/octet-stream";
-}
-
 void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
 #ifdef _WIN32
     SOCKET cs = static_cast<SOCKET>(client_sock);
-    DWORD timeout_ms = 5000;
-    ::setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-    ::setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    DWORD recv_to = 5000;
+    DWORD send_to = 30000;
+    ::setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recv_to), sizeof(recv_to));
+    ::setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_to), sizeof(send_to));
 
     char buf[8192]{};
     int n = ::recv(cs, buf, sizeof(buf) - 1, 0);
@@ -910,7 +1240,6 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
     std::istringstream iss(req);
     std::string method, target, proto;
     iss >> method >> target >> proto;
-    hub_.io_trace("recv", "http_loopback", method + " " + target, n);
 
     std::string host_hdr;
     std::string range_hdr;
@@ -930,7 +1259,7 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
         }
     }
 
-    auto sendJson = [&](int status, const char* status_text, const nlohmann::json& body) {
+    auto sendJson = [&](int status, const char* status_text, const nlohmann::json& body, bool trace_req = true) {
         std::string payload = body.dump();
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
@@ -942,7 +1271,16 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             << payload;
         std::string out = oss.str();
         ::send(cs, out.data(), static_cast<int>(out.size()), 0);
-        hub_.io_trace("send", "http_loopback", target, static_cast<int64_t>(out.size()), {{"status", status}});
+        if (trace_req) {
+            hub_.io_trace("send", "http_loopback", target, static_cast<int64_t>(out.size()), {{"status", status}});
+        }
+    };
+
+    auto extractQueryToken = [&](const std::string& query_part) -> std::string {
+        auto tpos = query_part.find("token=");
+        if (tpos == std::string::npos) return {};
+        auto tend = query_part.find('&', tpos + 6);
+        return query_part.substr(tpos + 6, tend == std::string::npos ? std::string::npos : tend - (tpos + 6));
     };
 
     if (!host_hdr.empty() && !Security::isAllowedLoopbackHost(host_hdr)) {
@@ -993,25 +1331,21 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"service", "Somethinggram"},
             {"version", std::string(kVersionString)},
             {"upstream_tag", std::string(kUpstreamTag)},
-            {"legacy_tsb_config_keys_transplanted", 39},
+            {"legacy_tsb_config_keys_transplanted", 40},
             {"native_qt_ui_sections", 7},
             {"zero_webview2_zero_html", true},
             {"centralized_logs_dir", true},
+            {"async_nonblocking_logger", true},
+            {"on_demand_cloud_streaming", true},
             {"inline_search_filters", true},
             {"round_robin_batch8_upload", true},
             {"device_model", "Somethinggram Core Control"}
         });
-    } else if (target.rfind("/stream/", 0) == 0) {
+    } else if (target.rfind("/playlist/", 0) == 0) {
         auto qpos = target.find('?');
         std::string path_part = (qpos == std::string::npos) ? target : target.substr(0, qpos);
         std::string query_part = (qpos == std::string::npos) ? "" : target.substr(qpos + 1);
-
-        std::string provided_tok;
-        auto tpos = query_part.find("token=");
-        if (tpos != std::string::npos) {
-            auto tend = query_part.find('&', tpos + 6);
-            provided_tok = query_part.substr(tpos + 6, tend == std::string::npos ? std::string::npos : tend - (tpos + 6));
-        }
+        std::string provided_tok = extractQueryToken(query_part);
 
         if (provided_tok.empty() || !constantTimeEquals(provided_tok, sessionToken())) {
             sendJson(401, "Unauthorized", {{"error", "Missing or invalid Zero-Trust CSPRNG session token"}});
@@ -1019,9 +1353,54 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             return;
         }
 
+        std::string fname = path_part.substr(10); // after "/playlist/"
+        if (fname.empty() || fname.find("..") != std::string::npos || fname.find('/') != std::string::npos || fname.find('\\') != std::string::npos) {
+            sendJson(400, "Bad Request", {{"error", "Invalid playlist filename"}});
+            ::closesocket(cs);
+            return;
+        }
+        std::filesystem::path pl_path = std::filesystem::path("tsb_stream_cache") / fname;
+        std::ifstream ifs(pl_path, std::ios::binary);
+        if (!ifs) {
+            sendJson(404, "Not Found", {{"error", "Playlist not found"}});
+            ::closesocket(cs);
+            return;
+        }
+        std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 200 OK\r\n"
+            << "Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n"
+            << "Content-Disposition: inline; filename=\"" << fname << "\"\r\n"
+            << "Content-Length: " << body.size() << "\r\n"
+            << "Cache-Control: no-store\r\n"
+            << "Connection: close\r\n\r\n";
+        std::string hstr = hdr.str();
+        ::send(cs, hstr.data(), static_cast<int>(hstr.size()), 0);
+        if (method != "HEAD" && !body.empty()) {
+            ::send(cs, body.data(), static_cast<int>(body.size()), 0);
+        }
+    } else if (target.rfind("/stream/", 0) == 0) {
+        auto qpos = target.find('?');
+        std::string path_part = (qpos == std::string::npos) ? target : target.substr(0, qpos);
+        std::string query_part = (qpos == std::string::npos) ? "" : target.substr(qpos + 1);
+        std::string provided_tok = extractQueryToken(query_part);
+
+        if (provided_tok.empty() || !constantTimeEquals(provided_tok, sessionToken())) {
+            sendJson(401, "Unauthorized", {{"error", "Missing or invalid Zero-Trust CSPRNG session token"}});
+            ::closesocket(cs);
+            return;
+        }
+
+        // Parse /stream/<id> or /stream/<id>/<url_encoded_name>
+        std::string id_str = path_part.substr(8);
+        auto slash = id_str.find('/');
+        if (slash != std::string::npos) {
+            id_str = id_str.substr(0, slash);
+        }
+
         uint64_t sid = 0;
         try {
-            sid = std::stoull(path_part.substr(8));
+            sid = std::stoull(id_str);
         } catch (...) {
             sendJson(400, "Bad Request", {{"error", "Invalid stream ID"}});
             ::closesocket(cs);
@@ -1040,13 +1419,19 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             st = it->second;
         }
 
-        std::ifstream ifs(tsb::utf8_to_fs_path(st.file_path), std::ios::binary | std::ios::ate);
-        if (!ifs) {
-            sendJson(404, "Not Found", {{"error", "Stream file unavailable on disk"}});
-            ::closesocket(cs);
-            return;
+        const bool is_cloud = static_cast<bool>(st.chunk_fetcher);
+        std::ifstream ifs;
+        uint64_t total_size = st.total_size;
+        if (!is_cloud) {
+            ifs.open(tsb::utf8_to_fs_path(st.file_path), std::ios::binary | std::ios::ate);
+            if (!ifs) {
+                sendJson(404, "Not Found", {{"error", "Stream file unavailable on disk"}});
+                ::closesocket(cs);
+                return;
+            }
+            total_size = static_cast<uint64_t>(ifs.tellg());
         }
-        uint64_t total_size = static_cast<uint64_t>(ifs.tellg());
+
         uint64_t start = 0;
         uint64_t end = (total_size > 0) ? (total_size - 1) : 0;
         bool is_range = false;
@@ -1058,8 +1443,10 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             if (dash != std::string::npos) {
                 std::string s1 = spec.substr(0, dash);
                 std::string s2 = spec.substr(dash + 1);
-                if (!s1.empty()) start = std::stoull(s1);
-                if (!s2.empty()) end = std::min<uint64_t>(std::stoull(s2), total_size - 1);
+                try {
+                    if (!s1.empty()) start = std::stoull(s1);
+                    if (!s2.empty()) end = std::min<uint64_t>(std::stoull(s2), total_size - 1);
+                } catch (...) {}
                 if (start > end || start >= total_size) {
                     std::ostringstream oss;
                     oss << "HTTP/1.1 416 Range Not Satisfiable\r\n"
@@ -1074,9 +1461,10 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
         }
 
         uint64_t content_len = (total_size == 0) ? 0 : (end - start + 1);
+        std::string mime = st.mime_type.empty() ? guessMimeType(st.file_path.empty() ? st.display_name : st.file_path) : st.mime_type;
         std::ostringstream hdr;
         hdr << (is_range ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n")
-            << "Content-Type: " << guessMimeType(st.file_path) << "\r\n"
+            << "Content-Type: " << mime << "\r\n"
             << "Accept-Ranges: bytes\r\n"
             << "Content-Length: " << content_len << "\r\n";
         if (is_range) {
@@ -1088,22 +1476,43 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
 
         if (method != "HEAD" && content_len > 0) {
             hub_.inc_streams();
-            ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
-            std::vector<char> chunk(64 * 1024);
-            uint64_t remaining = content_len;
-            while (remaining > 0) {
-                size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
-                ifs.read(chunk.data(), static_cast<std::streamsize>(to_read));
-                std::streamsize got = ifs.gcount();
-                if (got <= 0) break;
-                int sent = ::send(cs, chunk.data(), static_cast<int>(got), 0);
-                if (sent <= 0) break;
-                remaining -= static_cast<uint64_t>(sent);
+            if (is_cloud) {
+                uint64_t cur = start;
+                uint64_t remaining = content_len;
+                while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
+                    size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, 128ULL * 1024ULL));
+                    std::string data = st.chunk_fetcher(cur, to_read);
+                    if (data.empty()) break;
+                    size_t offset_in_buf = 0;
+                    bool send_ok = true;
+                    while (offset_in_buf < data.size()) {
+                        int sent = ::send(cs, data.data() + offset_in_buf, static_cast<int>(data.size() - offset_in_buf), 0);
+                        if (sent <= 0) { send_ok = false; break; }
+                        offset_in_buf += static_cast<size_t>(sent);
+                    }
+                    if (!send_ok) break;
+                    cur += data.size();
+                    remaining -= std::min<uint64_t>(remaining, data.size());
+                }
+            } else {
+                ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+                std::vector<char> chunk(64 * 1024);
+                uint64_t remaining = content_len;
+                while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
+                    size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
+                    ifs.read(chunk.data(), static_cast<std::streamsize>(to_read));
+                    std::streamsize got = ifs.gcount();
+                    if (got <= 0) break;
+                    int sent = ::send(cs, chunk.data(), static_cast<int>(got), 0);
+                    if (sent <= 0) break;
+                    remaining -= static_cast<uint64_t>(sent);
+                }
             }
             hub_.dec_streams();
         }
     } else {
-        sendJson(404, "Not Found", {{"error", "Unknown endpoint"}});
+        // Silent 404 (prevents log spam from external local tools probing port 8080, e.g. qBittorrent)
+        sendJson(404, "Not Found", {{"error", "Unknown endpoint"}}, false);
     }
 
     ::closesocket(cs);

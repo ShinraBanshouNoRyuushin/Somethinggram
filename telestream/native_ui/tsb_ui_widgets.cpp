@@ -3,15 +3,27 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 - 100% Telegram Theme (st::*) coloration across every graphical entity
 - Animated, sectioned, interactive TSB Upload Queue Dialog (Active/Queued/Completed/Failed)
 - Inline Search Bar Filter Controls (Aa | All ▾ | Filter ▾) with real Ui::PopupMenu dropdowns
-- Live Functional Special Messages Dock (synced with right-click Pin to Sidebar + Go-to-Message + #TAG search)
+- Vertically & Horizontally Scalable Special Messages Dock with Full Wrapped Message Content
+  and Per-Chat #TAG Search (zero #MSG_ID tags, zero unwanted search box popups)
+- On-Demand Cloud Media Streaming & TSB-style Livestream Playlist Modal (zero download required)
+- Post-Crash Transaction Resume Helper
 - Somethinggram Version & Latest Releases Pop-Up Box
 */
 #include "settings/sections/tsb_ui_widgets.h"
 #include "settings/sections/settings_telestream.h"
 
+#include "base/weak_ptr.h"
 #include "core/file_utilities.h"
 #include "core/version.h"
+#include "data/data_document.h"
+#include "data/data_file_origin.h"
 #include "data/data_peer_id.h"
+#include "data/data_session.h"
+#include "dialogs/dialogs_key.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "main/main_session.h"
+#include "media/streaming/media_streaming_loader.h"
 #include "settings/settings_common.h"
 #include "ui/layers/generic_box.h"
 #include "ui/vertical_list.h"
@@ -33,9 +45,16 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 
 #include "telestream/tsb_runtime.hpp"
 
+#include <crl/crl_on_main.h>
+
 #include <QtCore/QCoreApplication>
+#include <QtCore/QFileInfo>
+#include <QtCore/QRegularExpression>
+#include <QtCore/QUrl>
+#include <QtGui/QClipboard>
 #include <QtGui/QFont>
 #include <QtGui/QFontMetrics>
+#include <QtGui/QGuiApplication>
 #include <QtGui/QLinearGradient>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
@@ -45,8 +64,14 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include <QtWidgets/QFileDialog>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <deque>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace Settings {
 namespace {
@@ -75,9 +100,150 @@ namespace {
 	return QString("%1:%2").arg(m, 2, 10, QChar('0')).arg(s, 2, 10, QChar('0'));
 }
 
+constexpr int kResizerH = 6;
 constexpr int kHeaderH = 30;
-constexpr int kRowH = 32;
-constexpr int kMaxExpandedH = 216;
+constexpr int kMinExpandedH = 110;
+constexpr int kDefaultAutoMaxH = 260;
+
+// ============================================================================
+// On-Demand Cloud Stream Bridge (0% Download Required via Media::Streaming::Loader)
+// ============================================================================
+struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
+	base::weak_ptr<Main::Session> weakSession;
+	DocumentId docId = 0;
+	Data::FileOrigin origin;
+
+	// Main-thread-only loader state
+	std::unique_ptr<Media::Streaming::Loader> loader;
+	rpl::lifetime loaderLife;
+
+	// Cross-thread synchronization & 8-part (1 MiB) RAM LRU cache
+	std::mutex mu;
+	std::unordered_map<int64, QByteArray> cache;
+	std::deque<int64> cacheOrder;
+	std::unordered_map<int64, std::vector<std::shared_ptr<std::promise<QByteArray>>>> inflight;
+
+	~CloudStreamBridge() {
+		if (loader) {
+			auto rawLoader = std::shared_ptr<Media::Streaming::Loader>(loader.release());
+			auto life = std::make_shared<rpl::lifetime>(std::move(loaderLife));
+			crl::on_main(weakSession, [rawLoader, life] {
+				if (rawLoader) rawLoader->stop();
+			});
+		}
+	}
+
+	std::string fetchRange(uint64_t offset, size_t length) {
+		if (length == 0) return {};
+		constexpr uint64_t kPart = uint64_t(Media::Streaming::Loader::kPartSize);
+		const int64 aligned = int64((offset / kPart) * kPart);
+		const size_t innerOff = size_t(offset - uint64_t(aligned));
+
+		QByteArray partData;
+		std::future<QByteArray> fut;
+		bool needRequest = false;
+
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			auto cit = cache.find(aligned);
+			if (cit != cache.end()) {
+				partData = cit->second;
+			} else {
+				auto prom = std::make_shared<std::promise<QByteArray>>();
+				fut = prom->get_future();
+				auto &waiters = inflight[aligned];
+				needRequest = waiters.empty();
+				waiters.push_back(std::move(prom));
+			}
+		}
+
+		if (partData.isEmpty() && fut.valid()) {
+			if (needRequest) {
+				auto self = shared_from_this();
+				crl::on_main(weakSession, [self, aligned] {
+					const auto session = self->weakSession.get();
+					if (!session) {
+						self->resolveOffset(aligned, QByteArray());
+						return;
+					}
+					if (!self->loader) {
+						const auto doc = session->data().document(self->docId);
+						if (!doc) {
+							self->resolveOffset(aligned, QByteArray());
+							return;
+						}
+						self->loader = doc->createStreamingLoader(self->origin, false);
+						if (!self->loader) {
+							self->resolveOffset(aligned, QByteArray());
+							return;
+						}
+						self->loader->parts(
+						) | rpl::on_next([self](Media::Streaming::LoadedPart &&part) {
+							if (part.offset == Media::Streaming::LoadedPart::kFailedOffset) {
+								self->failAllInflight();
+							} else {
+								self->resolveOffset(part.offset, part.bytes);
+							}
+						}, self->loaderLife);
+					}
+					self->loader->load(aligned);
+				});
+			}
+
+			if (fut.wait_for(std::chrono::seconds(20)) == std::future_status::ready) {
+				partData = fut.get();
+			} else {
+				return {};
+			}
+		}
+
+		if (partData.isEmpty() || innerOff >= size_t(partData.size())) {
+			return {};
+		}
+		const size_t avail = size_t(partData.size()) - innerOff;
+		const size_t take = std::min(length, avail);
+		return std::string(partData.constData() + innerOff, take);
+	}
+
+	void resolveOffset(int64 offset, const QByteArray &bytes) {
+		std::vector<std::shared_ptr<std::promise<QByteArray>>> waiters;
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			if (!bytes.isEmpty()) {
+				if (cache.find(offset) == cache.end()) {
+					cacheOrder.push_back(offset);
+					while (cacheOrder.size() > 12) {
+						cache.erase(cacheOrder.front());
+						cacheOrder.pop_front();
+					}
+				}
+				cache[offset] = bytes;
+			}
+			auto it = inflight.find(offset);
+			if (it != inflight.end()) {
+				waiters = std::move(it->second);
+				inflight.erase(it);
+			}
+		}
+		for (auto &p : waiters) {
+			try { p->set_value(bytes); } catch (...) {}
+		}
+	}
+
+	void failAllInflight() {
+		std::vector<std::shared_ptr<std::promise<QByteArray>>> allWaiters;
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			for (auto &[off, vec] : inflight) {
+				for (auto &p : vec) allWaiters.push_back(std::move(p));
+			}
+			inflight.clear();
+		}
+		for (auto &p : allWaiters) {
+			try { p->set_value(QByteArray()); } catch (...) {}
+		}
+	}
+};
 
 // ============================================================================
 // TsbUploadQueueCanvas — 100% TSB-faithful animated, sectioned Qt/ANGLE view
@@ -201,7 +367,6 @@ protected:
 				const std::vector<::TeleStream::UploadQueueItem> &rows) {
 			if (rows.empty()) return;
 
-			// Section header bar (clickable collapse/expand)
 			const QRect hdrR(12, y, width() - 24, 26);
 			_secHeaders.push_back({ secIdx, hdrR });
 			QPainterPath hp;
@@ -234,12 +399,10 @@ protected:
 					p.setPen(QPen(hov ? WithAlpha(accent, 140) : borderCol, 1.0));
 					p.drawPath(cp);
 
-					// Left color accent bar
 					QPainterPath barP;
 					barP.addRoundedRect(QRectF(cardR.left() + 1, cardR.top() + 6, 3.5, cardR.height() - 12), 2.0, 2.0);
 					p.fillPath(barP, badgeCol);
 
-					// Action buttons on right
 					int rightBound = cardR.right() - 10;
 					const auto drawActBtn = [&](const QString &sym, const QColor &col, int actionType) {
 						const QRect br(rightBound - 24, cardR.top() + 8, 24, 22);
@@ -258,7 +421,7 @@ protected:
 					};
 
 					if (u.status == "active" || u.status == "queued") {
-						drawActBtn(u"✕"_q, errCol, 1); // 1 = Cancel
+						drawActBtn(u"✕"_q, errCol, 1); // 1 = Cancel + remove message entity
 					} else if (u.status == "failed") {
 						drawActBtn(u"✕"_q, fgSub, 2); // 2 = Dismiss
 						drawActBtn(u"↻"_q, accentTxt, 3); // 3 = Retry
@@ -266,7 +429,6 @@ protected:
 						drawActBtn(u"✕"_q, fgSub, 2); // 2 = Dismiss
 					}
 
-					// Filename
 					QFont fName = font();
 					fName.setPixelSize(12);
 					fName.setBold(true);
@@ -279,7 +441,6 @@ protected:
 						Qt::AlignLeft | Qt::AlignVCenter,
 						fmName.elidedText(dispName, Qt::ElideMiddle, nameW));
 
-					// Metadata line
 					const int pct = (u.size_bytes > 0)
 						? int(std::min<uint64_t>(100, (u.uploaded_bytes * 100) / u.size_bytes))
 						: (u.status == "completed" ? 100 : 0);
@@ -314,7 +475,6 @@ protected:
 					p.drawText(QRect(cardR.left() + 14, cardR.top() + 28, cardR.width() - 26, 16),
 						Qt::AlignLeft | Qt::AlignVCenter, metaStr);
 
-					// Animated Progress Bar for active items
 					if (u.status == "active") {
 						const QRectF barBg(cardR.left() + 14, cardR.top() + 49, cardR.width() - 28, 9.0);
 						QPainterPath bgPath;
@@ -358,7 +518,6 @@ protected:
 		const int maxScroll = std::max(0, _contentHeight - listArea.height());
 		if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
 
-		// Subtle scrollbar indicator
 		if (maxScroll > 0) {
 			const double ratio = double(listArea.height()) / double(_contentHeight);
 			const int thumbH = std::max(24, int(listArea.height() * ratio));
@@ -404,7 +563,7 @@ protected:
 					auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 					if (h.action == 1) {
 						rt.cancelUploadItem(h.id);
-						_controller->showToast(QString("Cancelled upload #%1").arg(h.id));
+						_controller->showToast(QString("Cancelled upload #%1 & removed from chat").arg(h.id));
 					} else if (h.action == 2) {
 						rt.dismissUploadItem(h.id);
 					} else if (h.action == 3) {
@@ -467,6 +626,166 @@ private:
 } // namespace
 
 // ============================================================================
+// RegisterCloudStreamUrl — Zero-Download On-Demand Cloud Media Streaming
+// ============================================================================
+QString RegisterCloudStreamUrl(
+		not_null<DocumentData*> document,
+		FullMsgId originId) {
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
+	const QString name = document->filename().isEmpty()
+		? QString("telegram_media_%1").arg(document->id)
+		: document->filename();
+
+	// Fast-path: if already downloaded locally, stream directly from disk
+	const QString localPath = document->filepath(true);
+	if (!localPath.isEmpty() && QFileInfo::exists(localPath)) {
+		const auto url = rt.registerStreamFile(
+			localPath.toUtf8().toStdString(),
+			name.toUtf8().toStdString());
+		return ToQ(url);
+	}
+
+	// Zero-download on-demand MTProto cloud streaming via Media::Streaming::Loader
+	auto bridge = std::make_shared<CloudStreamBridge>();
+	bridge->weakSession = base::make_weak(&document->session());
+	bridge->docId = document->id;
+	bridge->origin = Data::FileOrigin(originId);
+
+	const uint64_t totalSize = uint64_t(std::max<int64>(0, document->size));
+	const std::string mime = document->mimeString().isEmpty()
+		? std::string()
+		: document->mimeString().toUtf8().toStdString();
+
+	const auto url = rt.registerCloudStreamTarget(
+		name.toUtf8().toStdString(),
+		totalSize,
+		mime,
+		[bridge](uint64_t offset, size_t length) -> std::string {
+			return bridge->fetchRange(offset, length);
+		});
+	return ToQ(url);
+}
+
+// ============================================================================
+// ShowLivestreamPlaylistBox — TSB-Style Livestream Playlist Modal
+// ============================================================================
+void ShowLivestreamPlaylistBox(
+		not_null<Window::SessionController*> controller,
+		const QString &playlistUrl,
+		const QString &localPath,
+		int itemCount,
+		FullMsgId firstItemId) {
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
+	rt.hub().log_module("INFO", "PLAYLIST", "Opened Livestream Playlist modal (" + std::to_string(itemCount) + " items): " + playlistUrl.toUtf8().toStdString());
+
+	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+		box->setTitle(rpl::single(QString("Livestream Playlist (%1 items)").arg(itemCount)));
+		box->setWidth(st::boxWideWidth);
+
+		box->addRow(object_ptr<Ui::FlatLabel>(
+			box,
+			rpl::single(u"Direct zero-download 127.0.0.1 Range-streaming M3U8 playlist ready for VLC, mpv, PotPlayer, or in-app playback:"_q),
+			st::boxLabel));
+
+		Ui::AddSkip(box->verticalLayout());
+
+		const auto urlLabel = box->addRow(object_ptr<Ui::FlatLabel>(
+			box,
+			rpl::single(playlistUrl),
+			st::boxLabel));
+		urlLabel->setSelectable(true);
+
+		Ui::AddSkip(box->verticalLayout());
+		Ui::AddDivider(box->verticalLayout());
+		Ui::AddSkip(box->verticalLayout());
+
+		AddButtonWithIcon(
+			box->verticalLayout(),
+			rpl::single(u"Copy Playlist URL"_q),
+			st::settingsButton,
+			{ &st::menuIconLink }
+		)->setClickedCallback([=] {
+			QGuiApplication::clipboard()->setText(playlistUrl);
+			controller->showToast(u"Copied Livestream Playlist URL to clipboard"_q);
+		});
+
+		AddButtonWithIcon(
+			box->verticalLayout(),
+			rpl::single(u"Open in External Player (VLC / mpv / Default)"_q),
+			st::settingsButton,
+			{ &st::menuIconVideoChat }
+		)->setClickedCallback([=] {
+			if (!localPath.isEmpty() && QFileInfo::exists(localPath)) {
+				File::OpenUrl(QUrl::fromLocalFile(localPath).toString());
+			} else {
+				File::OpenUrl(playlistUrl);
+			}
+			controller->showToast(u"Launched Livestream Playlist in external player"_q);
+		});
+
+		if (firstItemId.msg > 0) {
+			AddButtonWithIcon(
+				box->verticalLayout(),
+				rpl::single(u"Play First Item In-App"_q),
+				st::settingsButton,
+				{ &st::menuIconVideoChat }
+			)->setClickedCallback([=] {
+				if (const auto m = controller->session().data().message(firstItemId)) {
+					if (const auto media = m->media()) {
+						if (const auto doc = media->document()) {
+							box->closeBox();
+							controller->openDocument(doc, true, { firstItemId });
+							return;
+						}
+					}
+				}
+				controller->showToast(u"Could not locate media item for in-app playback"_q);
+			});
+		}
+
+		box->addButton(rpl::single(u"Close"_q), [=] {
+			box->closeBox();
+		});
+	}));
+}
+
+// ============================================================================
+// ResumePendingSomethinggramTransactions — Post-Crash Auto-Resume
+// ============================================================================
+void ResumePendingSomethinggramTransactions(not_null<Main::Session*> session) {
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
+	const auto pending = rt.loadPendingTransactions();
+	if (pending.empty()) {
+		return;
+	}
+	int resumedDl = 0;
+	int restoredUp = 0;
+	for (const auto &tx : pending) {
+		if (tx.kind == "download" && tx.peer_id != 0 && tx.message_id > 0) {
+			const FullMsgId fid(PeerId(tx.peer_id), MsgId(tx.message_id));
+			if (const auto item = session->data().message(fid)) {
+				if (const auto media = item->media()) {
+					if (const auto doc = media->document()) {
+						if (doc->filepath(true).isEmpty()) {
+							doc->save(Data::FileOrigin(fid), tx.file_path.empty() ? QString() : ToQ(tx.file_path));
+							++resumedDl;
+						}
+					}
+				}
+			}
+		} else if (tx.kind == "upload" && !tx.file_path.empty() && QFileInfo::exists(ToQ(tx.file_path))) {
+			rt.enqueueUploadFile(tx.file_path);
+			++restoredUp;
+		}
+	}
+	if (resumedDl > 0 || restoredUp > 0) {
+		rt.hub().log_module("INFO", "RECOVERY",
+			"Crash-resilient transaction ledger recovered " + std::to_string(resumedDl)
+			+ " download(s) and " + std::to_string(restoredUp) + " upload(s).");
+	}
+}
+
+// ============================================================================
 // ShowTeleStreamUploadQueueBox — Native TSB Upload Queue Dialog
 // ============================================================================
 void ShowTeleStreamUploadQueueBox(
@@ -516,7 +835,7 @@ void ShowTeleStreamUploadQueueBox(
 		});
 		box->addLeftButton(rpl::single(u"Clear All"_q), [=] {
 			::TeleStream::TeleStreamRuntime::instance().clearUploadQueue();
-			controller->showToast(u"Cleared Somethinggram Upload Queue"_q);
+			controller->showToast(u"Cleared Upload Queue & removed uploading messages"_q);
 		});
 		box->addButton(rpl::single(u"Close"_q), [=] {
 			box->closeBox();
@@ -543,10 +862,10 @@ void ShowSomethinggramVersionBox(
 			"Session Device Identity: Somethinggram Core Control\n\n"
 			"Included Engine Features:\n"
 			"• Batch-of-8 32 MiB Fair-Share Round-Robin MTProto Uploader\n"
-			"• Animated Native Qt/ANGLE Upload Queue & Top-Bar Uploads Pill\n"
+			"• Crash-Resistant Async Logger & Persistent Transaction Resume Ledger\n"
+			"• Scalable Special Messages Dock with Full Content & Per-Chat #TAG Search\n"
+			"• Zero-Download On-Demand Cloud Streaming & Livestream M3U8 Playlists\n"
 			"• Inline Search Bar Filter Controls (Aa, Type, Scope)\n"
-			"• Live Docked Special Messages Sidebar & Right-Click Parity\n"
-			"• Zero-Trust 127.0.0.1 HTTP Range Streaming & M3U8 Playlists\n"
 			"• Centralized logs/ TRACE Telemetry Engine"
 		).arg(QLatin1String(::TeleStream::kVersionString))
 		 .arg(QLatin1String(AppVersionStr))
@@ -694,7 +1013,6 @@ void TsbUploadPillWidget::paintEvent(QPaintEvent *e) {
 
 // ============================================================================
 // TsbSearchFilterStrip — Inline Search Bar Filter Controls (Aa | All ▾ | Filter ▾)
-// Colored identically to Telegram's search bar (filterInputInactiveBg / windowBgActive)
 // ============================================================================
 TsbSearchFilterStrip::TsbSearchFilterStrip(QWidget *parent)
 : Ui::RpWidget(parent) {
@@ -834,17 +1152,19 @@ void TsbSearchFilterStrip::paintEvent(QPaintEvent *e) {
 }
 
 // ============================================================================
-// TsbSpecialMessagesDock — 100% Telegram-Themed & Functional Special Messages
+// TsbSpecialMessagesDock — Vertically & Horizontally Scalable Special Messages
+// - Top 6px drag-resizer handle (matching TSB #tsb-resizer-h) + double-click reset
+// - Horizontal reflow automatically matches left sidebar divider width
+// - Full wrapped message text content per card (zero #MSG_ID fabrication)
+// - Clicking any #tag inside pinned content searches EXCLUSIVELY inside that chat
 // ============================================================================
 TsbSpecialMessagesDock::TsbSpecialMessagesDock(
 	QWidget *parent,
-	not_null<Window::SessionController*> controller,
-	std::function<void(const QString &tag)> onJumpToTag)
+	not_null<Window::SessionController*> controller)
 : Ui::RpWidget(parent)
-, _controller(controller)
-, _onJumpToTag(std::move(onJumpToTag)) {
+, _controller(controller) {
 	setMouseTracking(true);
-	setCursor(style::cur_pointer);
+	_customHeight = ::TeleStream::TeleStreamRuntime::instance().specialPaneHeight();
 	refreshEntries();
 	QObject::connect(&_pollTimer, &QTimer::timeout, this, [=] {
 		pollSpecialMessages();
@@ -857,10 +1177,7 @@ void TsbSpecialMessagesDock::pollSpecialMessages() {
 	if (rev != _lastRevision) {
 		_lastRevision = rev;
 		refreshEntries();
-		if (auto *p = parentWidget()) {
-			QResizeEvent re(p->size(), p->size());
-			QCoreApplication::sendEvent(p, &re);
-		}
+		notifyParentRelayout();
 	}
 }
 
@@ -870,7 +1187,8 @@ void TsbSpecialMessagesDock::refreshEntries() {
 	for (const auto &e : entries) {
 		RowItem r;
 		r.title = ToQ(e.title);
-		r.tag = ToQ(e.tag);
+		r.fullText = ToQ(e.text);
+		if (r.fullText.isEmpty()) r.fullText = r.title;
 		r.chatTitle = ToQ(e.chat_title);
 		r.messageId = e.message_id;
 		try {
@@ -886,12 +1204,21 @@ void TsbSpecialMessagesDock::refreshEntries() {
 
 int TsbSpecialMessagesDock::preferredHeight() const {
 	if (_collapsed) {
-		return kHeaderH;
+		return kResizerH + kHeaderH;
+	}
+	const int maxAllowed = parentWidget()
+		? std::max(kMinExpandedH, parentWidget()->height() - 120)
+		: 600;
+	if (_customHeight > 0) {
+		return std::clamp(_customHeight, kMinExpandedH, maxAllowed);
 	}
 	if (_rows.empty()) {
-		return kHeaderH + 34;
+		return kResizerH + kHeaderH + 40;
 	}
-	return std::min(kMaxExpandedH, kHeaderH + int(_rows.size()) * kRowH + 6);
+	const int estimated = (_contentHeight > 0)
+		? (kResizerH + kHeaderH + _contentHeight + 8)
+		: (kResizerH + kHeaderH + int(_rows.size()) * 74 + 10);
+	return std::clamp(estimated, kMinExpandedH, std::min(kDefaultAutoMaxH, maxAllowed));
 }
 
 void TsbSpecialMessagesDock::updateDockHeight() {
@@ -901,63 +1228,145 @@ void TsbSpecialMessagesDock::updateDockHeight() {
 	}
 }
 
+void TsbSpecialMessagesDock::notifyParentRelayout() {
+	if (auto *p = parentWidget()) {
+		QResizeEvent re(p->size(), p->size());
+		QCoreApplication::sendEvent(p, &re);
+	}
+}
+
+QRect TsbSpecialMessagesDock::rectResizer() const {
+	return QRect(0, 0, width(), kResizerH);
+}
+
 QRect TsbSpecialMessagesDock::rectCollapseBtn() const {
-	return QRect(width() - 28, 3, 24, 24);
+	return QRect(width() - 28, kResizerH + 3, 24, 24);
 }
 
 QRect TsbSpecialMessagesDock::rectAddBtn() const {
-	return QRect(width() - 54, 3, 24, 24);
+	return QRect(width() - 54, kResizerH + 3, 24, 24);
 }
 
-QRect TsbSpecialMessagesDock::rectRowDelBtn(int rowY) const {
-	return QRect(width() - 24, rowY + 6, 18, 20);
+void TsbSpecialMessagesDock::triggerPerChatTagSearch(uint64 chatId, const QString &tag) {
+	if (tag.isEmpty()) return;
+	auto &session = _controller->session();
+	History *history = nullptr;
+	if (chatId != 0) {
+		history = session.data().history(PeerId(chatId));
+	} else {
+		history = _controller->activeChatCurrent().history();
+	}
+	if (!history) {
+		_controller->showToast(u"Open a chat first to search "_q + tag);
+		return;
+	}
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "UI", "Special Message #TAG clicked (per-chat search): " + tag.toUtf8().toStdString()
+		+ " in chat=" + std::to_string(history->peer->id.value));
+	_controller->showPeerHistory(history, Window::SectionShow::Way::Forward);
+	_controller->searchMessages(tag, Dialogs::Key(history));
 }
 
-QRect TsbSpecialMessagesDock::rectRowGotoBtn(int rowY) const {
-	return QRect(width() - 44, rowY + 6, 18, 20);
-}
-
-int TsbSpecialMessagesDock::rowAtY(int y) const {
-	if (_collapsed || y < kHeaderH) return -1;
-	const int idx = (y - kHeaderH + _scrollOffset) / kRowH;
-	if (idx < 0 || idx >= int(_rows.size())) return -1;
-	return idx;
+void TsbSpecialMessagesDock::resizeEvent(QResizeEvent *e) {
+	Ui::RpWidget::resizeEvent(e);
+	update();
 }
 
 void TsbSpecialMessagesDock::mouseMoveEvent(QMouseEvent *e) {
 	const auto pt = e->pos();
+	_hoverPos = pt;
+
+	if (_resizing) {
+		const int dy = _resizeStartGlobalY - int(e->globalPosition().y());
+		const int maxAllowed = parentWidget()
+			? std::max(kMinExpandedH, parentWidget()->height() - 120)
+			: 600;
+		const int nextH = std::clamp(_resizeStartH + dy, kMinExpandedH, maxAllowed);
+		if (nextH != _customHeight) {
+			_collapsed = false;
+			_customHeight = nextH;
+			resize(width(), _customHeight);
+			notifyParentRelayout();
+			update();
+		}
+		e->accept();
+		return;
+	}
+
+	const bool overResizer = rectResizer().contains(pt);
 	const bool hAdd = rectAddBtn().contains(pt);
 	const bool hCol = rectCollapseBtn().contains(pt);
-	const int hRow = rowAtY(pt.y());
-	int hBtn = 0;
-	if (hRow >= 0) {
-		const int ry = kHeaderH + hRow * kRowH - _scrollOffset;
-		if (rectRowDelBtn(ry).contains(pt)) hBtn = 2;
-		else if (_rows[hRow].chatId != 0 && _rows[hRow].messageId > 0 && rectRowGotoBtn(ry).contains(pt)) hBtn = 1;
+	bool overInteractive = hAdd || hCol;
+	if (!overInteractive) {
+		for (const auto &t : _tagHits) {
+			if (t.rect.contains(pt)) { overInteractive = true; break; }
+		}
 	}
-	if (hAdd != _hoverAdd || hCol != _hoverCollapse || hRow != _hoverRow || hBtn != _hoverRowBtn) {
+	if (!overInteractive) {
+		for (const auto &b : _btnHits) {
+			if (b.rect.contains(pt)) { overInteractive = true; break; }
+		}
+	}
+
+	if (overResizer) {
+		setCursor(Qt::SizeVerCursor);
+	} else if (overInteractive) {
+		setCursor(style::cur_pointer);
+	} else {
+		setCursor(style::cur_default);
+	}
+
+	if (overResizer != _hoverResizer || hAdd != _hoverAdd || hCol != _hoverCollapse) {
+		_hoverResizer = overResizer;
 		_hoverAdd = hAdd;
 		_hoverCollapse = hCol;
-		_hoverRow = hRow;
-		_hoverRowBtn = hBtn;
-		update();
 	}
+	update();
 	Ui::RpWidget::mouseMoveEvent(e);
 }
 
+void TsbSpecialMessagesDock::mouseReleaseEvent(QMouseEvent *e) {
+	if (_resizing && e->button() == Qt::LeftButton) {
+		_resizing = false;
+		::TeleStream::TeleStreamRuntime::instance().setSpecialPaneHeight(_customHeight);
+		setCursor(_hoverResizer ? Qt::SizeVerCursor : style::cur_default);
+		update();
+		e->accept();
+		return;
+	}
+	Ui::RpWidget::mouseReleaseEvent(e);
+}
+
+void TsbSpecialMessagesDock::mouseDoubleClickEvent(QMouseEvent *e) {
+	if (e->button() == Qt::LeftButton && rectResizer().contains(e->pos())) {
+		_customHeight = 0;
+		::TeleStream::TeleStreamRuntime::instance().setSpecialPaneHeight(0);
+		updateDockHeight();
+		notifyParentRelayout();
+		update();
+		e->accept();
+		return;
+	}
+	Ui::RpWidget::mouseDoubleClickEvent(e);
+}
+
 void TsbSpecialMessagesDock::leaveEventHook(QEvent *e) {
+	_hoverPos = QPoint(-1, -1);
 	_hoverAdd = false;
 	_hoverCollapse = false;
-	_hoverRow = -1;
-	_hoverRowBtn = 0;
+	if (!_resizing) {
+		_hoverResizer = false;
+		setCursor(style::cur_default);
+	}
 	update();
 	Ui::RpWidget::leaveEventHook(e);
 }
 
 void TsbSpecialMessagesDock::wheelEvent(QWheelEvent *e) {
 	if (!_collapsed && !_rows.empty()) {
-		const int maxScroll = std::max(0, int(_rows.size()) * kRowH - (height() - kHeaderH));
-		_scrollOffset = std::clamp(_scrollOffset - (e->angleDelta().y() / 4), 0, maxScroll);
+		const int viewH = std::max(40, height() - (kResizerH + kHeaderH));
+		const int maxScroll = std::max(0, _contentHeight - viewH);
+		_scrollOffset = std::clamp(_scrollOffset - (e->angleDelta().y() / 3), 0, maxScroll);
 		update();
 		e->accept();
 		return;
@@ -968,50 +1377,66 @@ void TsbSpecialMessagesDock::wheelEvent(QWheelEvent *e) {
 void TsbSpecialMessagesDock::mousePressEvent(QMouseEvent *e) {
 	const auto pt = e->pos();
 	if (e->button() == Qt::LeftButton) {
+		// 1. Top vertical drag resizer
+		if (rectResizer().contains(pt)) {
+			_resizing = true;
+			_resizeStartGlobalY = int(e->globalPosition().y());
+			_resizeStartH = height();
+			setCursor(Qt::SizeVerCursor);
+			e->accept();
+			return;
+		}
+		// 2. Collapse / Expand toggle
 		if (rectCollapseBtn().contains(pt)) {
 			_collapsed = !_collapsed;
 			updateDockHeight();
-			if (auto *p = parentWidget()) {
-				QResizeEvent re(p->size(), p->size());
-				QCoreApplication::sendEvent(p, &re);
-			}
+			notifyParentRelayout();
 			update();
 			e->accept();
 			return;
 		}
+		// 3. Add manual Special Note
 		if (rectAddBtn().contains(pt)) {
-			// Native Telegram-themed Add Special Message modal box
 			_controller->show(Box([=](not_null<Ui::GenericBox*> box) {
 				box->setTitle(rpl::single(u"Pin Special Message"_q));
 				box->setWidth(st::boxWidth);
 
 				box->addRow(object_ptr<Ui::FlatLabel>(
-					box, rpl::single(u"Title / Label (e.g. Fall 2026 Anime List):"_q), st::boxLabel));
+					box, rpl::single(u"Title / Label:"_q), st::boxLabel));
 				const auto titleEdit = box->addRow(object_ptr<Ui::InputField>(
 					box,
 					st::defaultInputField,
-					rpl::single(u"Enter title..."_q)));
+					rpl::single(u"e.g. Fall 2026 Anime List"_q)));
 
 				Ui::AddSkip(box->verticalLayout());
 				box->addRow(object_ptr<Ui::FlatLabel>(
-					box, rpl::single(u"Tag / Search Token (e.g. #F2026AL_01):"_q), st::boxLabel));
-				const auto tagEdit = box->addRow(object_ptr<Ui::InputField>(
+					box, rpl::single(u"Message Content (include #tags to search inside the active chat):"_q), st::boxLabel));
+				const auto contentEdit = box->addRow(object_ptr<Ui::InputField>(
 					box,
 					st::defaultInputField,
-					rpl::single(u"#F2026AL_01"_q),
-					u"#"_q));
+					rpl::single(u"Paste text with #tags..."_q)));
 
 				box->addButton(rpl::single(u"Pin"_q), [=] {
 					const auto title = titleEdit->getLastText().trimmed();
-					const auto tag = tagEdit->getLastText().trimmed();
-					if (title.isEmpty() && tag.isEmpty()) {
-						_controller->showToast(u"Please enter a title or #TAG"_q);
+					const auto content = contentEdit->getLastText().trimmed();
+					if (title.isEmpty() && content.isEmpty()) {
+						_controller->showToast(u"Please enter a title or message content"_q);
 						return;
 					}
+					std::string chatIdStr;
+					std::string chatTitleStr;
+					if (const auto h = _controller->activeChatCurrent().history()) {
+						chatIdStr = std::to_string(h->peer->id.value);
+						chatTitleStr = h->peer->name().toUtf8().toStdString();
+					}
 					::TeleStream::TeleStreamRuntime::instance().addSpecialMessage(
-						(title.isEmpty() ? tag : title).toUtf8().toStdString(),
-						tag.toUtf8().toStdString());
-					_controller->showToast(u"Pinned Special Message: "_q + (tag.isEmpty() ? title : tag));
+						(title.isEmpty() ? content.left(48) : title).toUtf8().toStdString(),
+						"",
+						chatIdStr,
+						0,
+						chatTitleStr,
+						(content.isEmpty() ? title : content).toUtf8().toStdString());
+					_controller->showToast(u"Pinned to Special Messages"_q);
 					box->closeBox();
 				});
 				box->addButton(rpl::single(u"Cancel"_q), [=] {
@@ -1021,53 +1446,31 @@ void TsbSpecialMessagesDock::mousePressEvent(QMouseEvent *e) {
 			e->accept();
 			return;
 		}
-		const int idx = rowAtY(pt.y());
-		if (idx >= 0 && idx < int(_rows.size())) {
-			const int ry = kHeaderH + idx * kRowH - _scrollOffset;
-			if (rectRowDelBtn(ry).contains(pt)) {
-				const auto removedTag = _rows[idx].tag.isEmpty() ? _rows[idx].title : _rows[idx].tag;
-				::TeleStream::TeleStreamRuntime::instance().removeSpecialMessage(size_t(idx));
-				_controller->showToast(u"Removed Special Message: "_q + removedTag);
+		// 4. Card header action buttons (Go-to ↗ / Remove ✕)
+		for (const auto &b : _btnHits) {
+			if (b.rect.contains(pt) && b.rowIdx >= 0 && b.rowIdx < int(_rows.size())) {
+				if (b.btnType == 2) {
+					::TeleStream::TeleStreamRuntime::instance().removeSpecialMessage(size_t(b.rowIdx));
+					_controller->showToast(u"Removed pinned Special Message"_q);
+				} else if (b.btnType == 1 && _rows[b.rowIdx].chatId != 0 && _rows[b.rowIdx].messageId > 0) {
+					_controller->showPeerHistory(
+						PeerId(_rows[b.rowIdx].chatId),
+						Window::SectionShow::Way::Forward,
+						MsgId(_rows[b.rowIdx].messageId));
+				}
 				e->accept();
 				return;
 			}
-			if (_rows[idx].chatId != 0 && _rows[idx].messageId > 0 && rectRowGotoBtn(ry).contains(pt)) {
-				_controller->showPeerHistory(
-					PeerId(_rows[idx].chatId),
-					Window::SectionShow::Way::Forward,
-					MsgId(_rows[idx].messageId));
+		}
+		// 5. Clickable #TAG inside pinned message content -> per-chat search!
+		for (const auto &t : _tagHits) {
+			if (t.rect.contains(pt)) {
+				triggerPerChatTagSearch(t.chatId, t.tag);
 				e->accept();
 				return;
 			}
-			// Default row click: if we have chatId+msgId and no tag, jump to message; else search tag!
-			if (_rows[idx].tag.isEmpty() && _rows[idx].chatId != 0 && _rows[idx].messageId > 0) {
-				_controller->showPeerHistory(
-					PeerId(_rows[idx].chatId),
-					Window::SectionShow::Way::Forward,
-					MsgId(_rows[idx].messageId));
-			} else {
-				const auto tag = _rows[idx].tag.isEmpty() ? _rows[idx].title : _rows[idx].tag;
-				if (_rows[idx].chatId != 0) {
-					_controller->showPeerHistory(PeerId(_rows[idx].chatId), Window::SectionShow::Way::Forward);
-				}
-				::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-					"INFO", "UI", "Special Message clicked: " + tag.toUtf8().toStdString());
-				if (_onJumpToTag) {
-					_onJumpToTag(tag);
-				}
-			}
-			e->accept();
-			return;
 		}
-	} else if (e->button() == Qt::RightButton) {
-		const int idx = rowAtY(pt.y());
-		if (idx >= 0 && idx < int(_rows.size())) {
-			const auto removedTag = _rows[idx].tag.isEmpty() ? _rows[idx].title : _rows[idx].tag;
-			::TeleStream::TeleStreamRuntime::instance().removeSpecialMessage(size_t(idx));
-			_controller->showToast(u"Removed Special Message: "_q + removedTag);
-			e->accept();
-			return;
-		}
+		// Plain card body click intentionally does NOT open any search box!
 	}
 	Ui::RpWidget::mousePressEvent(e);
 }
@@ -1078,25 +1481,36 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 
 	const QColor bgMain = st::dialogsBg->c;
 	const QColor bgHead = st::filterInputInactiveBg->c;
-	const QColor bgHover = st::windowBgOver->c;
+	const QColor bgCard = st::windowBgOver->c;
 	const QColor fgMain = st::windowFg->c;
 	const QColor fgSub = st::windowSubTextFg->c;
 	const QColor accent = st::windowBgActive->c;
 	const QColor accentTxt = st::windowActiveTextFg->c;
 	const QColor errCol = st::attentionButtonFg->c;
+	const QColor borderCol = WithAlpha(st::shadowFg->c, 160);
 
-	// Background + top divider strictly from theme
 	p.fillRect(rect(), bgMain);
-	p.fillRect(0, 0, width(), 1, st::shadowFg->c);
 
-	// Header bar: 📌 SPECIAL MESSAGES (count)  [+] [▾]
-	p.fillRect(0, 1, width(), kHeaderH - 1, bgHead);
+	// 1. Top 6px Vertical Drag-Resizer Handle (matching TSB #tsb-resizer-h)
+	const QRect resR = rectResizer();
+	p.fillRect(resR, (_resizing || _hoverResizer) ? WithAlpha(accent, 55) : bgHead);
+	p.fillRect(0, 0, width(), 1, (_resizing || _hoverResizer) ? accent : borderCol);
+	{
+		const int gripW = std::min(44, std::max(20, width() / 6));
+		const QRectF grip((width() - gripW) / 2.0, 2.0, gripW, 2.5);
+		QPainterPath gp;
+		gp.addRoundedRect(grip, 1.25, 1.25);
+		p.fillPath(gp, (_resizing || _hoverResizer) ? accent : WithAlpha(fgSub, 130));
+	}
+
+	// 2. Header bar: 📌 SPECIAL MESSAGES (count)  [+] [▾]
+	p.fillRect(0, kResizerH, width(), kHeaderH, bgHead);
 	QFont fHead = font();
 	fHead.setPixelSize(11);
 	fHead.setBold(true);
 	p.setFont(fHead);
 	p.setPen(accentTxt);
-	p.drawText(QRect(10, 1, width() - 90, kHeaderH), Qt::AlignLeft | Qt::AlignVCenter,
+	p.drawText(QRect(10, kResizerH, width() - 74, kHeaderH), Qt::AlignLeft | Qt::AlignVCenter,
 		QString("📌 SPECIAL MESSAGES (%1)").arg(_rows.size()));
 
 	const auto drawHeadBtn = [&](const QRect &r, const QString &txt, bool hov) {
@@ -1111,94 +1525,204 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 	drawHeadBtn(rectAddBtn(), u"+"_q, _hoverAdd);
 	drawHeadBtn(rectCollapseBtn(), _collapsed ? u"▸"_q : u"▾"_q, _hoverCollapse);
 
+	_tagHits.clear();
+	_btnHits.clear();
+
 	if (_collapsed) return;
 
-	p.setClipRect(QRect(0, kHeaderH, width(), height() - kHeaderH));
+	const QRect listArea(0, kResizerH + kHeaderH, width(), std::max(0, height() - (kResizerH + kHeaderH)));
+	p.save();
+	p.setClipRect(listArea);
+
 	if (_rows.empty()) {
 		QFont fEmpty = font();
 		fEmpty.setPixelSize(11);
 		p.setFont(fEmpty);
 		p.setPen(fgSub);
-		p.drawText(QRect(10, kHeaderH + 4, width() - 20, 24),
-			Qt::AlignLeft | Qt::AlignVCenter,
-			u"Right-click any message → Pin to Sidebar, or click +"_q);
+		p.drawText(listArea.adjusted(10, 6, -10, -6),
+			Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
+			u"Right-click any message → Pin to Sidebar, or click +. Drag top bar to resize."_q);
+		_contentHeight = 36;
+		p.restore();
 		return;
 	}
 
-	QFont fNum = font();
-	fNum.setPixelSize(11);
-	fNum.setBold(true);
-	QFont fTitle = font();
-	fTitle.setPixelSize(11);
-	QFont fTag = font();
-	fTag.setPixelSize(10);
+	QFont fCardHdr = font();
+	fCardHdr.setPixelSize(10);
+	fCardHdr.setBold(true);
+	QFont fBody = font();
+	fBody.setPixelSize(11);
+	QFont fTag = fBody;
 	fTag.setBold(true);
 
+	const QFontMetrics fmBody(fBody);
+	const QFontMetrics fmTag(fTag);
+	const int lineH = std::max(16, fmBody.height() + 2);
+	const int cardX = 8;
+	const int cardW = std::max(120, width() - 18);
+	const int textPadX = 10;
+	const int maxTextW = std::max(60, cardW - textPadX * 2);
+
+	static const QRegularExpression kHashtagRe(u"(#[\\p{L}\\p{N}_]+)"_q);
+
+	int y = listArea.top() + 6 - _scrollOffset;
+
 	for (int i = 0; i < int(_rows.size()); ++i) {
-		const int y = kHeaderH + i * kRowH - _scrollOffset;
-		if (y + kRowH < kHeaderH || y > height()) continue;
-		const QRect rowR(4, y + 2, width() - 8, kRowH - 4);
-		if (i == _hoverRow) {
-			QPainterPath rp;
-			rp.addRoundedRect(QRectF(rowR), 5.0, 5.0);
-			p.fillPath(rp, bgHover);
+		const auto &row = _rows[i];
+
+		// Pre-layout wrapped lines & clickable #tag spans for this card
+		struct TokenDraw {
+			QString text;
+			bool isTag = false;
+			int x = 0;
+			int lineIdx = 0;
+			int w = 0;
+		};
+		std::vector<TokenDraw> tokens;
+		int curLine = 0;
+		int curX = 0;
+
+		const QStringList paragraphs = row.fullText.split(QChar('\n'));
+		for (int pi = 0; pi < paragraphs.size(); ++pi) {
+			if (pi > 0) {
+				++curLine;
+				curX = 0;
+			}
+			const QString &para = paragraphs[pi];
+			if (para.isEmpty()) continue;
+
+			// Split paragraph into words preserving spaces, and detect #tags
+			int pos = 0;
+			while (pos < para.size()) {
+				const bool isSpace = para[pos].isSpace();
+				int end = pos + 1;
+				while (end < para.size() && (para[end].isSpace() == isSpace)) ++end;
+				const QString chunk = para.mid(pos, end - pos);
+				pos = end;
+
+				if (isSpace) {
+					const int sw = fmBody.horizontalAdvance(QChar(' '));
+					if (curX > 0 && curX + sw <= maxTextW) {
+						curX += sw;
+					}
+					continue;
+				}
+
+				// Check if chunk contains a #hashtag
+				const auto m = kHashtagRe.match(chunk);
+				auto emitSub = [&](const QString &sub, bool isTag) {
+					if (sub.isEmpty()) return;
+					const int w = isTag ? (fmTag.horizontalAdvance(sub) + 6) : fmBody.horizontalAdvance(sub);
+					if (curX > 0 && curX + w > maxTextW) {
+						++curLine;
+						curX = 0;
+					}
+					tokens.push_back({ sub, isTag, curX, curLine, w });
+					curX += w;
+				};
+
+				if (m.hasMatch()) {
+					if (m.capturedStart() > 0) emitSub(chunk.left(m.capturedStart()), false);
+					emitSub(m.captured(1), true);
+					if (m.capturedEnd() < chunk.size()) emitSub(chunk.mid(m.capturedEnd()), false);
+				} else {
+					emitSub(chunk, false);
+				}
+			}
 		}
 
-		// Row index
-		p.setFont(fNum);
-		p.setPen(fgSub);
-		p.drawText(QRect(10, y, 20, kRowH), Qt::AlignLeft | Qt::AlignVCenter, QString::number(i + 1));
+		const int numLines = std::max(1, curLine + 1);
+		const int cardHeaderH = 22;
+		const int cardH = cardHeaderH + numLines * lineH + 10;
+		const QRect cardR(cardX, y, cardW, cardH);
 
-		int rightX = width() - 8;
-		if (i == _hoverRow) {
-			// Hover Del & Goto buttons
-			const QRect delR = rectRowDelBtn(y);
-			if (_hoverRowBtn == 2) {
+		if (cardR.bottom() >= listArea.top() && cardR.top() <= listArea.bottom()) {
+			QPainterPath cp;
+			cp.addRoundedRect(QRectF(cardR), 6.0, 6.0);
+			p.fillPath(cp, bgCard);
+			p.setPen(QPen(borderCol, 1.0));
+			p.drawPath(cp);
+
+			// Left accent strip
+			QPainterPath ap;
+			ap.addRoundedRect(QRectF(cardR.left() + 1, cardR.top() + 4, 3.0, cardR.height() - 8), 1.5, 1.5);
+			p.fillPath(ap, accent);
+
+			// Card header: #index + Chat Title on left, ↗ + ✕ on right
+			const QRect delR(cardR.right() - 22, cardR.top() + 3, 18, 18);
+			const bool delHov = delR.contains(_hoverPos);
+			if (delHov) {
 				QPainterPath dp; dp.addRoundedRect(QRectF(delR), 4.0, 4.0);
 				p.fillPath(dp, WithAlpha(errCol, 65));
 			}
-			p.setFont(fTag);
-			p.setPen(errCol);
+			p.setFont(fCardHdr);
+			p.setPen(delHov ? fgMain : errCol);
 			p.drawText(delR, Qt::AlignCenter, u"✕"_q);
-			rightX = delR.left() - 2;
+			_btnHits.push_back({ delR, i, 2 });
 
-			if (_rows[i].chatId != 0 && _rows[i].messageId > 0) {
-				const QRect goR = rectRowGotoBtn(y);
-				if (_hoverRowBtn == 1) {
+			int hdrRight = delR.left() - 4;
+			if (row.chatId != 0 && row.messageId > 0) {
+				const QRect goR(hdrRight - 18, cardR.top() + 3, 18, 18);
+				const bool goHov = goR.contains(_hoverPos);
+				if (goHov) {
 					QPainterPath gp; gp.addRoundedRect(QRectF(goR), 4.0, 4.0);
 					p.fillPath(gp, WithAlpha(accent, 65));
 				}
-				p.setPen(accentTxt);
+				p.setPen(goHov ? fgMain : accentTxt);
 				p.drawText(goR, Qt::AlignCenter, u"↗"_q);
-				rightX = goR.left() - 2;
+				_btnHits.push_back({ goR, i, 1 });
+				hdrRight = goR.left() - 4;
+			}
+
+			const QString hdrLabel = row.chatTitle.isEmpty()
+				? QString("#%1").arg(i + 1)
+				: QString("#%1  %2").arg(i + 1).arg(row.chatTitle);
+			const int hdrW = std::max(40, hdrRight - (cardR.left() + textPadX));
+			QFontMetrics fmHdr(fCardHdr);
+			p.setFont(fCardHdr);
+			p.setPen(fgSub);
+			p.drawText(QRect(cardR.left() + textPadX, cardR.top() + 3, hdrW, 18),
+				Qt::AlignLeft | Qt::AlignVCenter,
+				fmHdr.elidedText(hdrLabel, Qt::ElideRight, hdrW));
+
+			// Card body: full wrapped text with clickable #hashtag spans
+			const int bodyTop = cardR.top() + cardHeaderH + 2;
+			for (const auto &tk : tokens) {
+				const QRect tr(cardR.left() + textPadX + tk.x, bodyTop + tk.lineIdx * lineH, tk.w, lineH);
+				if (tk.isTag) {
+					const bool tHov = tr.contains(_hoverPos);
+					QPainterPath tp;
+					tp.addRoundedRect(QRectF(tr.adjusted(0, 1, 0, -1)), 3.0, 3.0);
+					p.fillPath(tp, WithAlpha(accent, tHov ? 85 : 35));
+					p.setFont(fTag);
+					p.setPen(accentTxt);
+					p.drawText(tr, Qt::AlignCenter, tk.text);
+					_tagHits.push_back({ tr, tk.text, row.chatId });
+				} else {
+					p.setFont(fBody);
+					p.setPen(fgMain);
+					p.drawText(tr, Qt::AlignLeft | Qt::AlignVCenter, tk.text);
+				}
 			}
 		}
 
-		// Right-aligned #TAG pill using theme accent
-		const QString &tag = _rows[i].tag;
-		int tagW = 0;
-		if (!tag.isEmpty()) {
-			QFontMetrics fmTag(fTag);
-			tagW = std::min(104, fmTag.horizontalAdvance(tag) + 12);
-			const QRect tagR(rightX - tagW, y + 6, tagW, kRowH - 12);
-			QPainterPath tp;
-			tp.addRoundedRect(QRectF(tagR), 4.0, 4.0);
-			p.fillPath(tp, WithAlpha(accent, 40));
-			p.setFont(fTag);
-			p.setPen(accentTxt);
-			p.drawText(tagR.adjusted(4, 0, -4, 0), Qt::AlignCenter,
-				fmTag.elidedText(tag, Qt::ElideRight, tagW - 8));
-			rightX = tagR.left() - 4;
-		}
-
-		// Title
-		p.setFont(fTitle);
-		p.setPen(fgMain);
-		const int titleW = std::max(30, rightX - 30);
-		QFontMetrics fmTitle(fTitle);
-		p.drawText(QRect(30, y, titleW, kRowH), Qt::AlignLeft | Qt::AlignVCenter,
-			fmTitle.elidedText(_rows[i].title, Qt::ElideRight, titleW));
+		y += cardH + 6;
 	}
+
+	_contentHeight = (y + _scrollOffset) - listArea.top() + 6;
+	const int maxScroll = std::max(0, _contentHeight - listArea.height());
+	if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
+
+	if (maxScroll > 0) {
+		const double ratio = double(listArea.height()) / double(_contentHeight);
+		const int thumbH = std::max(20, int(listArea.height() * ratio));
+		const int thumbY = listArea.top() + int((double(_scrollOffset) / double(maxScroll)) * (listArea.height() - thumbH));
+		QPainterPath sp;
+		sp.addRoundedRect(QRectF(width() - 5, thumbY, 3.5, thumbH), 1.75, 1.75);
+		p.fillPath(sp, WithAlpha(fgSub, 110));
+	}
+
+	p.restore();
 }
 
 } // namespace Settings

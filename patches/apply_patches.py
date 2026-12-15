@@ -535,26 +535,19 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         doc_anchor = '	const auto session = &document->session();'
         if inc_anchor not in cmtxt or doc_anchor not in cmtxt:
             raise RuntimeError('Could not locate expected anchors in history/view/history_view_context_menu.cpp')
-        cmtxt = cmtxt.replace(inc_anchor, inc_anchor + '\n#include "telestream/tsb_runtime.hpp"', 1)
+        cmtxt = cmtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_runtime.hpp"', 1)
         cmtxt = cmtxt.replace(
             doc_anchor,
             doc_anchor
             + """
 	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
-		const auto path = document->filepath(true);
-		if (path.isEmpty()) {
-			controller->showToast(u"Download the file first to stream via Somethinggram Loopback"_q);
+		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
+		if (qurl.isEmpty()) {
+			controller->showToast(u"Unable to register stream target"_q);
 			return;
 		}
-		const auto name = document->filename().isEmpty()
-			? u"telegram_media"_q
-			: document->filename();
-		const auto url = TeleStream::TeleStreamRuntime::instance().registerStreamFile(
-			path.toUtf8().toStdString(),
-			name.toUtf8().toStdString());
-		const auto qurl = QString::fromUtf8(url.data(), int(url.size()));
 		QGuiApplication::clipboard()->setText(qurl);
-		controller->showToast(u"Copied Somethinggram 127.0.0.1 Range URL (open in VLC/mpv)"_q);
+		controller->showToast(u"Copied Somethinggram 127.0.0.1 Stream URL (zero download required)"_q);
 	}, &st::menuIconLink);""",
             1,
         )
@@ -567,28 +560,31 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\tconst auto selCount = int(request.selectedItems.size());\n'
             '\t\tconst auto selItems = request.selectedItems;\n'
             '\t\tresult->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {\n'
-            '\t\t\tstd::vector<std::pair<std::string, std::string>> files;\n'
+            '\t\t\tstd::vector<std::pair<std::string, std::string>> entries;\n'
+            '\t\t\tFullMsgId firstMediaId;\n'
             '\t\t\tfor (const auto &si : selItems) {\n'
             '\t\t\t\tif (const auto m = list->controller()->session().data().message(si.msgId)) {\n'
             '\t\t\t\t\tif (const auto media = m->media()) {\n'
             '\t\t\t\t\t\tif (const auto doc = media->document()) {\n'
-            '\t\t\t\t\t\t\tconst auto fp = doc->filepath(true);\n'
-            '\t\t\t\t\t\t\tif (!fp.isEmpty()) {\n'
-            '\t\t\t\t\t\t\t\tconst auto nm = doc->filename().isEmpty() ? u"media"_q : doc->filename();\n'
-            '\t\t\t\t\t\t\t\tfiles.emplace_back(fp.toUtf8().toStdString(), nm.toUtf8().toStdString());\n'
+            '\t\t\t\t\t\t\tconst auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);\n'
+            '\t\t\t\t\t\t\tif (!u.isEmpty()) {\n'
+            '\t\t\t\t\t\t\t\tconst auto nm = doc->filename().isEmpty() ? m->originalText().text.simplified().left(48) : doc->filename();\n'
+            '\t\t\t\t\t\t\t\tentries.emplace_back(u.toUtf8().toStdString(), (nm.isEmpty() ? u"Telegram Media"_q : nm).toUtf8().toStdString());\n'
+            '\t\t\t\t\t\t\t\tif (firstMediaId.msg == 0) firstMediaId = si.msgId;\n'
             '\t\t\t\t\t\t\t}\n'
             '\t\t\t\t\t\t}\n'
             '\t\t\t\t\t}\n'
             '\t\t\t\t}\n'
             '\t\t\t}\n'
-            '\t\t\tif (files.empty()) {\n'
-            '\t\t\t\tlist->controller()->showToast(u"Download selected media files first to create a playlist"_q);\n'
+            '\t\t\tif (entries.empty()) {\n'
+            '\t\t\t\tlist->controller()->showToast(u"No streamable media found in selected messages"_q);\n'
             '\t\t\t\treturn;\n'
             '\t\t\t}\n'
-            '\t\t\tconst auto m3u = TeleStream::TeleStreamRuntime::instance().createLivestreamPlaylist(files);\n'
-            '\t\t\tconst auto qm3u = QString::fromUtf8(m3u.data(), int(m3u.size()));\n'
-            '\t\t\tQGuiApplication::clipboard()->setText(qm3u);\n'
-            '\t\t\tlist->controller()->showToast(u"Created M3U8 playlist (%1 items) & copied path"_q.arg(int(files.size())));\n'
+            '\t\t\tconst auto pl = TeleStream::TeleStreamRuntime::instance().createLivestreamPlaylistFromUrls(entries);\n'
+            '\t\t\tconst auto qurl = QString::fromUtf8(pl.playlist_url.data(), int(pl.playlist_url.size()));\n'
+            '\t\t\tconst auto qlocal = QString::fromUtf8(pl.local_path.data(), int(pl.local_path.size()));\n'
+            '\t\t\tQGuiApplication::clipboard()->setText(qurl);\n'
+            '\t\t\tSettings::ShowLivestreamPlaylistBox(list->controller(), qurl, qlocal, int(pl.item_count), firstMediaId);\n'
             '\t\t}, &st::menuIconVideoChat);\n'
             '\t\tresult->addAction(u"Copy Stream Links (%1)"_q.arg(selCount), [=] {\n'
             '\t\t\tQStringList urls;\n'
@@ -596,41 +592,30 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\t\tif (const auto m = list->controller()->session().data().message(si.msgId)) {\n'
             '\t\t\t\t\tif (const auto media = m->media()) {\n'
             '\t\t\t\t\t\tif (const auto doc = media->document()) {\n'
-            '\t\t\t\t\t\t\tconst auto fp = doc->filepath(true);\n'
-            '\t\t\t\t\t\t\tif (!fp.isEmpty()) {\n'
-            '\t\t\t\t\t\t\t\tconst auto nm = doc->filename().isEmpty() ? u"media"_q : doc->filename();\n'
-            '\t\t\t\t\t\t\t\tconst auto u = TeleStream::TeleStreamRuntime::instance().registerStreamFile(fp.toUtf8().toStdString(), nm.toUtf8().toStdString());\n'
-            '\t\t\t\t\t\t\t\turls.push_back(QString::fromUtf8(u.data(), int(u.size())));\n'
-            '\t\t\t\t\t\t\t}\n'
+            '\t\t\t\t\t\t\tconst auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);\n'
+            '\t\t\t\t\t\t\tif (!u.isEmpty()) urls.push_back(u);\n'
             '\t\t\t\t\t\t}\n'
             '\t\t\t\t\t}\n'
             '\t\t\t\t}\n'
             '\t\t\t}\n'
             '\t\t\tif (urls.isEmpty()) {\n'
-            '\t\t\t\tlist->controller()->showToast(u"Download selected media files first to copy stream links"_q);\n'
+            '\t\t\t\tlist->controller()->showToast(u"No streamable media found in selected messages"_q);\n'
             '\t\t\t\treturn;\n'
             '\t\t\t}\n'
             '\t\t\tQGuiApplication::clipboard()->setText(urls.join(QChar(\'\\n\')));\n'
-            '\t\t\tlist->controller()->showToast(u"Copied %1 Somethinggram stream link(s)"_q.arg(urls.size()));\n'
+            '\t\t\tlist->controller()->showToast(u"Copied %1 Somethinggram stream link(s) (zero download required)"_q.arg(urls.size()));\n'
             '\t\t}, &st::menuIconLink);\n'
             '\t} else if (item) {\n'
             '\t\tresult->addAction(u"Pin to Sidebar (Special Message)"_q, [=] {\n'
             '\t\t\tif (const auto m = list->controller()->session().data().message(itemId)) {\n'
             '\t\t\t\tconst auto txt = m->originalText().text;\n'
-            '\t\t\t\tQString tag = u"#MSG_%1"_q.arg(itemId.msg.bare);\n'
-            '\t\t\t\tconst auto hashPos = txt.indexOf(QChar(\'#\'));\n'
-            '\t\t\t\tif (hashPos >= 0) {\n'
-            '\t\t\t\t\tint endPos = hashPos + 1;\n'
-            '\t\t\t\t\twhile (endPos < txt.size() && (txt[endPos].isLetterOrNumber() || txt[endPos] == QChar(\'_\'))) ++endPos;\n'
-            '\t\t\t\t\tif (endPos > hashPos + 1) tag = txt.mid(hashPos, endPos - hashPos);\n'
-            '\t\t\t\t}\n'
             '\t\t\t\tQString lbl = txt.simplified().left(48);\n'
             '\t\t\t\tif (lbl.isEmpty()) lbl = m->history()->peer->name();\n'
             '\t\t\t\tTeleStream::TeleStreamRuntime::instance().addSpecialMessage(\n'
-            '\t\t\t\t\tlbl.toUtf8().toStdString(), tag.toUtf8().toStdString(),\n'
+            '\t\t\t\t\tlbl.toUtf8().toStdString(), "",\n'
             '\t\t\t\t\tstd::to_string(itemId.peer.value), int64_t(itemId.msg.bare),\n'
             '\t\t\t\t\tm->history()->peer->name().toUtf8().toStdString(), txt.toUtf8().toStdString());\n'
-            '\t\t\t\tlist->controller()->showToast(u"Pinned %1 to Special Messages sidebar"_q.arg(tag));\n'
+            '\t\t\t\tlist->controller()->showToast(u"Pinned message to Special Messages sidebar"_q);\n'
             '\t\t\t}\n'
             '\t\t}, &st::menuIconPin);\n'
             '\t}'
@@ -682,8 +667,17 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 + '\t\tconst auto tsbName = tsbRawPath.isEmpty() ? std::string("telegram_media") : tsbRawPath.toUtf8().toStdString();\n'
                 + '\t\tconst auto tsbSize = uint64_t(std::max<int64>(file->filesize, file->partssize));\n'
                 + '\t\tconst auto tsbWeak = base::make_weak(this);\n'
+                + '\t\tTeleStream::TeleStreamRuntime::instance().recordTransactionUpload(tsbKey, uint64_t(itemId.peer.value), int64_t(itemId.msg.bare), file->filepath.toUtf8().toStdString(), tsbName, tsbSize);\n'
                 + '\t\tTeleStream::TeleStreamRuntime::instance().onNativeUploadStarted(tsbKey, tsbName, tsbSize, [tsbWeak, itemId] {\n'
-                + '\t\t\tcrl::on_main(tsbWeak, [tsbWeak, itemId] { if (const auto strong = tsbWeak.get()) { strong->cancel(itemId); } });\n'
+                + '\t\t\tcrl::on_main(tsbWeak, [tsbWeak, itemId] {\n'
+                + '\t\t\t\tif (const auto strong = tsbWeak.get()) {\n'
+                + '\t\t\t\t\tstrong->cancel(itemId);\n'
+                + '\t\t\t\t\tif (const auto tsbItem = strong->session().data().message(itemId)) {\n'
+                + '\t\t\t\t\t\tif (tsbItem->isSending()) { strong->session().api().cancelLocalItem(tsbItem); }\n'
+                + '\t\t\t\t\t\ttsbItem->history()->destroyMessage(tsbItem);\n'
+                + '\t\t\t\t\t}\n'
+                + '\t\t\t\t}\n'
+                + '\t\t\t});\n'
                 + '\t\t});\n'
                 + '\t}',
                 1,
@@ -895,13 +889,14 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         bot_inject = (
             bot_anchor
             + '\n\tif (!_tsbSpecialMessagesDock && _layout != Layout::Child) {\n'
-            + '\t\t_tsbSpecialMessagesDock.create(this, controller(), [=](const QString &tag) {\n'
-            + '\t\t\tif (_search) {\n'
-            + '\t\t\t\t_search->setText(tag);\n'
-            + '\t\t\t\t_search->setFocus();\n'
-            + '\t\t\t}\n'
-            + '\t\t});\n'
+            + '\t\t_tsbSpecialMessagesDock.create(this, controller());\n'
             + '\t\t_tsbSpecialMessagesDock->show();\n'
+            + '\t\tstatic bool tsbResumeScheduled = false;\n'
+            + '\t\tif (!tsbResumeScheduled) {\n'
+            + '\t\t\ttsbResumeScheduled = true;\n'
+            + '\t\t\tconst auto tsbCtrl = controller();\n'
+            + '\t\t\tQTimer::singleShot(2500, this, [tsbCtrl] { Settings::ResumePendingSomethinggramTransactions(&tsbCtrl->session()); });\n'
+            + '\t\t}\n'
             + '\t}\n'
             + '\tif (_tsbSpecialMessagesDock) {\n'
             + '\t\tconst auto showDock = (narrowRatio < 0.25) && (barw >= 210);\n'
@@ -1062,6 +1057,7 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         )
         new_open_main = (
             '\t::TeleStream::TeleStreamRuntime::instance().hub().set_unified_log_dir(cWorkingDir().toUtf8().toStdString());\n'
+            '\t::TeleStream::TeleStreamRuntime::instance().setTransactionsDataDir(cWorkingDir().toUtf8().toStdString());\n'
             '\tqInstallMessageHandler(SomethinggramQtLogBridge);'
         )
         assert old_open_main in ltxt, 'Missing openMain anchor in logs.cpp'
@@ -1133,7 +1129,7 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         ltxt = ltxt.replace(old_wd, new_wd, 1)
 
         old_mtp_write = '\t_logsWrite(LogDataMtp, msg);'
-        new_mtp_write = '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("TRACE", "MTPROTO", (u"(dc:%1) "_q.arg(expanded) + v).toUtf8().toStdString());'
+        new_mtp_write = '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("TRACE", "MTPROTO", (u"(dc:%1) "_q.arg(expanded) + v.left(240)).toUtf8().toStdString());'
         assert old_mtp_write in ltxt, 'Missing _logsWrite(LogDataMtp, msg) anchor in logs.cpp'
         ltxt = ltxt.replace(old_mtp_write, new_mtp_write, 1)
 

@@ -75,6 +75,28 @@ struct StreamTarget {
     uint64_t id = 0;
     std::string file_path;
     std::string display_name;
+    uint64_t total_size = 0;
+    std::string mime_type;
+    std::function<std::string(uint64_t offset, size_t length)> chunk_fetcher;
+};
+
+struct PlaylistResult {
+    std::string playlist_url;
+    std::string local_path;
+    size_t item_count = 0;
+};
+
+struct TransactionRecord {
+    std::string id;
+    std::string kind; // "upload" | "download"
+    uint64_t peer_id = 0;
+    int64_t message_id = 0;
+    std::string file_path;
+    std::string file_name;
+    uint64_t total_bytes = 0;
+    uint64_t transferred_bytes = 0;
+    std::string status = "active";
+    int64_t updated_at_ms = 0;
 };
 
 class TeleStreamRuntime {
@@ -97,9 +119,15 @@ public:
     int loopbackPort() const noexcept { return active_http_port_.load(std::memory_order_relaxed); }
     std::string sessionToken() const;
 
-    // Register a local/downloaded Telegram media file for Zero-Trust 127.0.0.1 Range streaming (VLC/mpv)
+    // Register local or on-demand cloud Telegram media for Zero-Trust 127.0.0.1 Range streaming (VLC/mpv)
     std::string registerStreamFile(const std::string& abs_path, const std::string& display_name);
+    std::string registerCloudStreamTarget(
+        const std::string& display_name,
+        uint64_t total_size,
+        const std::string& mime_type,
+        std::function<std::string(uint64_t offset, size_t length)> fetcher);
     std::string createLivestreamPlaylist(const std::vector<std::pair<std::string, std::string>>& items);
+    PlaylistResult createLivestreamPlaylistFromUrls(const std::vector<std::pair<std::string, std::string>>& url_and_names);
     size_t streamTargetCount() const;
 
     // Native MTProto Storage::Uploader tuning (Batch-of-8 32 MiB Fair-Share Upload Pipeline)
@@ -146,7 +174,28 @@ public:
     UploadSummary uploadSummary() const;
     uint64_t uploadRevision() const noexcept { return upload_revision_.load(std::memory_order_relaxed); }
 
-    // Docked Special Messages persistence (telestreambot.settings.json special_messages)
+    // Persistent Local Upload/Download Transaction Resume Ledger (Crash-Resistant Resume)
+    void setTransactionsDataDir(const std::string& working_dir);
+    void recordTransactionUpload(
+        uint64_t key,
+        uint64_t peer_id,
+        int64_t msg_id,
+        const std::string& file_path,
+        const std::string& file_name,
+        uint64_t total_bytes);
+    void updateTransactionProgress(uint64_t key, uint64_t transferred_bytes, uint64_t total_bytes);
+    void removeTransaction(uint64_t key);
+    void recordTransactionDownload(
+        uint64_t peer_id,
+        int64_t msg_id,
+        const std::string& file_path,
+        const std::string& file_name,
+        uint64_t total_bytes);
+    void removeTransactionDownload(uint64_t peer_id, int64_t msg_id);
+    std::vector<TransactionRecord> loadPendingTransactions() const;
+    void flushTransactionsNow();
+
+    // Docked Special Messages persistence (telestreambot.settings.json special_messages + special_pane_height)
     std::vector<SpecialMessageEntry> snapshotSpecialMessages() const;
     bool addSpecialMessage(
         const std::string& title,
@@ -157,6 +206,8 @@ public:
         const std::string& full_text = "");
     bool removeSpecialMessage(size_t index);
     uint64_t specialMessagesRevision() const noexcept { return special_revision_.load(std::memory_order_relaxed); }
+    int specialPaneHeight() const;
+    void setSpecialPaneHeight(int height);
 
     // Top-left Search & Filter bar state (Aa, All/Media/Text/Other, Current Chat/All Chats)
     SearchFilterState searchFilterState() const;
@@ -177,6 +228,7 @@ private:
     void handleHttpClient(uintptr_t client_sock);
     void mtuGuardLoop();
     void cacheEvictLoop();
+    void loadTransactionsFromDiskLocked();
 
     tsb::ConsoleHub hub_;
     tsb::AppConfig cfg_;
@@ -196,10 +248,17 @@ private:
     mutable std::mutex token_mu_;
     std::string session_token_;
 
-    // Registered media stream targets for /stream/<id>?token=...
+    // Registered media stream targets for /stream/<id>/<name>?token=...
     mutable std::mutex stream_mu_;
     uint64_t next_stream_id_{1};
     std::unordered_map<uint64_t, StreamTarget> stream_targets_;
+
+    // Persistent Transaction Resume Ledger
+    mutable std::mutex tx_mu_;
+    std::string tx_file_path_ = "somethinggram_transactions.json";
+    std::unordered_map<std::string, TransactionRecord> active_transactions_;
+    std::vector<TransactionRecord> loaded_pending_transactions_;
+    std::atomic<bool> tx_dirty_{false};
 
     // Background worker threads
     std::thread mtu_thread_;
