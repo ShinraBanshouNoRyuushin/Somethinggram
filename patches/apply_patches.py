@@ -330,6 +330,7 @@ def patch_msvc_hardening(tdesktop_dir: pathlib.Path) -> None:
 {marker}
 add_subdirectory(SourceFiles/telestream)
 target_link_libraries(Telegram PRIVATE lib_telestream)
+set_target_properties(Telegram PROPERTIES OUTPUT_NAME "Somethinggram")
 if (MSVC)
     target_compile_options(Telegram PRIVATE /GS /guard:cf)
     target_link_options(Telegram PRIVATE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT)
@@ -414,7 +415,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             + """
 
 	builder.addSectionButton({
-		.title = rpl::single(u"TeleStream Engine"_q),
+		.title = rpl::single(u"Somethinggram Engine"_q),
 		.targetSection = TeleStreamId(),
 		.icon = { &st::menuIconPowerUsage },
 		.keywords = { u"telestream"_q, u"tsb"_q, u"upload"_q, u"stream"_q, u"nic"_q, u"mtu"_q, u"console"_q },
@@ -444,7 +445,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             + """
 
 	addAction(
-		rpl::single(u"TeleStream Engine"_q),
+		rpl::single(u"Somethinggram Engine"_q),
 		{ &st::menuIconPowerUsage }
 	)->setClickedCallback([=] {
 		controller->showSettings(Settings::TeleStreamId());
@@ -467,10 +468,10 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             doc_anchor,
             doc_anchor
             + """
-	menu->addAction(u"Stream via TeleStream Loopback"_q, [=] {
+	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
 		const auto path = document->filepath(true);
 		if (path.isEmpty()) {
-			controller->showToast(u"Download the file first to stream via TeleStream Loopback"_q);
+			controller->showToast(u"Download the file first to stream via Somethinggram Loopback"_q);
 			return;
 		}
 		const auto name = document->filename().isEmpty()
@@ -481,7 +482,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 			name.toUtf8().toStdString());
 		const auto qurl = QString::fromUtf8(url.data(), int(url.size()));
 		QGuiApplication::clipboard()->setText(qurl);
-		controller->showToast(u"Copied TeleStream 127.0.0.1 Range URL (open in VLC/mpv)"_q);
+		controller->showToast(u"Copied Somethinggram 127.0.0.1 Range URL (open in VLC/mpv)"_q);
 	}, &st::menuIconLink);""",
             1,
         )
@@ -519,6 +520,184 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         print('[OK] Wired Batch-of-8 32 MiB Fair-Share Upload Pipeline into storage/file_upload.cpp')
 
 
+
+
+def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
+    """
+    1) Unifies 100% of Somethinggram + TeleStream logging into ConsoleHub (single Somethinggram.log, 0 separate TSB/log.txt files).
+    2) Renames user-facing 'Telegram' / 'Telegram Desktop' -> 'Somethinggram' across version.h, Telegram.rc, and lang.strings.
+    """
+    import re as _re
+
+    logs_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'logs.cpp'
+    ltxt = logs_cpp.read_text(encoding='utf-8')
+    if 'TSB_UNIFIED_CENTRALIZED_LOGGER' not in ltxt:
+        inc_anchor = '#include "logs.h"'
+        assert inc_anchor in ltxt, 'Missing #include "logs.h" in logs.cpp'
+        bridge_block = (
+            inc_anchor + '\n'
+            '// [TSB_UNIFIED_CENTRALIZED_LOGGER]\n'
+            '#include "telestream/tsb_runtime.hpp"\n'
+            '#include <QtCore/QtMessageHandler>\n'
+            'namespace {\n'
+            'void SomethinggramQtLogBridge(QtMsgType type, const QMessageLogContext &ctx, const QString &msg) {\n'
+            '    const char *lv = "INFO";\n'
+            '    switch (type) {\n'
+            '    case QtDebugMsg: lv = "DEBUG"; break;\n'
+            '    case QtInfoMsg: lv = "INFO"; break;\n'
+            '    case QtWarningMsg: lv = "WARN"; break;\n'
+            '    case QtCriticalMsg: lv = "ERROR"; break;\n'
+            '    case QtFatalMsg: lv = "FATAL"; break;\n'
+            '    }\n'
+            '    std::string mod = (ctx.category && *ctx.category) ? std::string("QT.") + ctx.category : std::string("QT");\n'
+            '    ::TeleStream::TeleStreamRuntime::instance().hub().log_module(lv, mod, msg.toUtf8().toStdString());\n'
+            '}\n'
+            '} // namespace\n'
+        )
+        ltxt = ltxt.replace(inc_anchor, bridge_block, 1)
+
+        old_open_main = (
+            '\tif (!LogsData->openMain()) {\n'
+            '\t\tdelete LogsData;\n'
+            '\t\tLogsData = nullptr;\n'
+            '\t}'
+        )
+        new_open_main = (
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().set_unified_log_dir(cWorkingDir().toUtf8().toStdString());\n'
+            '\tqInstallMessageHandler(SomethinggramQtLogBridge);'
+        )
+        assert old_open_main in ltxt, 'Missing openMain anchor in logs.cpp'
+        ltxt = ltxt.replace(old_open_main, new_open_main, 1)
+
+        old_early_open = (
+            '\t\tcForceWorkingDir(cExeDir());\n'
+            '\t\tif (!LogsData->openMain()) {\n'
+            '\t\t\tcForceWorkingDir(psAppDataPath());\n'
+            '\t\t}'
+        )
+        if old_early_open in ltxt:
+            ltxt = ltxt.replace(old_early_open, '\t\tcForceWorkingDir(cExeDir());', 1)
+
+        old_inst = (
+            '\tif (!LogsData->instanceChecked()) {\n'
+            '\t\tLogsBeforeSingleInstanceChecked = Logs::full();\n'
+            '\n'
+            '\t\tdelete LogsData;\n'
+            '\t\tLogsData = 0;\n'
+            '\t\tLOG(("FATAL: Could not move logging to \'%1\'!").arg(_logsFilePath(LogDataMain)));\n'
+            '\t\treturn false;\n'
+            '\t}'
+        )
+        assert old_inst in ltxt, 'Missing instanceChecked anchor in logs.cpp'
+        ltxt = ltxt.replace(
+            old_inst,
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().set_unified_log_dir(cWorkingDir().toUtf8().toStdString());',
+            1,
+        )
+
+        old_wm = (
+            'void writeMain(const QString &v) {\n'
+            '\ttime_t t = time(NULL);\n'
+            '\tstruct tm tm;\n'
+            '\tmylocaltime(&tm, &t);\n'
+            '\n'
+            '\tconst auto msg = QString("[%1.%2.%3 %4:%5:%6] %7\\n"\n'
+            '\t).arg(tm.tm_year + 1900\n'
+            '\t).arg(tm.tm_mon + 1, 2, 10, QChar(\'0\')\n'
+            '\t).arg(tm.tm_mday, 2, 10, QChar(\'0\')\n'
+            '\t).arg(tm.tm_hour, 2, 10, QChar(\'0\')\n'
+            '\t).arg(tm.tm_min, 2, 10, QChar(\'0\')\n'
+            '\t).arg(tm.tm_sec, 2, 10, QChar(\'0\')\n'
+            '\t).arg(v);\n'
+            '\t_logsWrite(LogDataMain, msg);\n'
+            '\n'
+            '\twriteDebug(v);\n'
+            '}'
+        )
+        new_wm = (
+            'void writeMain(const QString &v) {\n'
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("INFO", "CORE", v.toUtf8().toStdString());\n'
+            '}'
+        )
+        assert old_wm in ltxt, 'Missing writeMain anchor in logs.cpp'
+        ltxt = ltxt.replace(old_wm, new_wm, 1)
+
+        old_wd = (
+            'void writeDebug(const QString &v) {\n'
+            '\tconst auto msg = QString("%1 %2\\n").arg(_logsEntryStart(), v);\n'
+            '\t_logsWrite(LogDataDebug, msg);'
+        )
+        new_wd = (
+            'void writeDebug(const QString &v) {\n'
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("DEBUG", "DEBUG", v.toUtf8().toStdString());'
+        )
+        assert old_wd in ltxt, 'Missing writeDebug anchor in logs.cpp'
+        ltxt = ltxt.replace(old_wd, new_wd, 1)
+
+        old_mtp_write = '\t_logsWrite(LogDataMtp, msg);'
+        new_mtp_write = '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("TRACE", "MTPROTO", (u"(dc:%1) "_q.arg(expanded) + v).toUtf8().toStdString());'
+        assert old_mtp_write in ltxt, 'Missing _logsWrite(LogDataMtp, msg) anchor in logs.cpp'
+        ltxt = ltxt.replace(old_mtp_write, new_mtp_write, 1)
+
+        old_full = (
+            'QString full() {\n'
+            '\tif (LogsData) {\n'
+            '\t\treturn LogsData->full();\n'
+            '\t}'
+        )
+        new_full = (
+            'QString full() {\n'
+            '\tconst auto u = ::TeleStream::TeleStreamRuntime::instance().hub().read_unified_log();\n'
+            '\tif (!u.empty()) {\n'
+            '\t\treturn QString::fromUtf8(u.data(), int(u.size()));\n'
+            '\t}\n'
+            '\tif (LogsData) {\n'
+            '\t\treturn LogsData->full();\n'
+            '\t}'
+        )
+        assert old_full in ltxt, 'Missing full() anchor in logs.cpp'
+        ltxt = ltxt.replace(old_full, new_full, 1)
+
+        logs_cpp.write_text(ltxt, encoding='utf-8')
+        print('[OK] Wired Unified Centralized TSB-Style Logger into Telegram/SourceFiles/logs.cpp')
+
+    ver_h = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'core' / 'version.h'
+    vtxt = ver_h.read_text(encoding='utf-8')
+    vtxt = vtxt.replace('AppNameOld = "Telegram Win (Unofficial)"_cs;', 'AppNameOld = "Somethinggram Win (Unofficial)"_cs;')
+    vtxt = vtxt.replace('AppName = "Telegram Desktop"_cs;', 'AppName = "Somethinggram"_cs;')
+    vtxt = vtxt.replace('AppFile = "Telegram"_cs;', 'AppFile = "Somethinggram"_cs;')
+    ver_h.write_text(vtxt, encoding='utf-8')
+    print('[OK] Renamed AppName/AppFile -> Somethinggram in core/version.h')
+
+    win_rc = tdesktop_dir / 'Telegram' / 'Resources' / 'winrc' / 'Telegram.rc'
+    if win_rc.exists():
+        rtxt = win_rc.read_text(encoding='utf-8', errors='replace')
+        rtxt = rtxt.replace('"Telegram FZ-LLC"', '"Somethinggram"')
+        rtxt = rtxt.replace('"Telegram Desktop"', '"Somethinggram"')
+        win_rc.write_text(rtxt, encoding='utf-8')
+        print('[OK] Renamed Win32 VERSIONINFO -> Somethinggram in Telegram.rc')
+
+    lang_file = tdesktop_dir / 'Telegram' / 'Resources' / 'langs' / 'lang.strings'
+    if lang_file.exists():
+        lines = lang_file.read_text(encoding='utf-8').splitlines(keepends=True)
+        replaced_cnt = 0
+        pat = _re.compile(r'^("[^"]+"\s*=\s*")(.*)(";\s*)$')
+        out_lines = []
+        for ln in lines:
+            m = pat.match(ln)
+            if m and 'Telegram' in m.group(2):
+                val = m.group(2)
+                val = val.replace('Telegram Desktop', 'Somethinggram')
+                val = _re.sub(r'(?<!//)(?<!@)\bTelegram\b(?!\.org)', 'Somethinggram', val)
+                if val != m.group(2):
+                    replaced_cnt += 1
+                out_lines.append(m.group(1) + val + m.group(3))
+            else:
+                out_lines.append(ln)
+        lang_file.write_text(''.join(out_lines), encoding='utf-8')
+        print(f'[OK] Renamed {replaced_cnt} UI strings Telegram -> Somethinggram in lang.strings')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--tdesktop', required=True, help='Path to cloned tdesktop directory')
@@ -531,6 +710,7 @@ def main() -> int:
     patch_msvc_hardening(td)
     stage_telestream_module(td)
     patch_tsb_native_hooks(td)
+    patch_unified_logging_and_brand(td)
     return 0
 
 

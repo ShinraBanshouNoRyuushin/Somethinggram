@@ -1,4 +1,4 @@
-name: Telegram-Client-Telestream CI, Security Audit & LBBDSA (Win64)
+name: Somethinggram CI, Security Audit & LBBDSA (Win64)
 
 on:
   push:
@@ -12,6 +12,11 @@ on:
         required: false
         default: '1'
         type: string
+      bug_fix_only:
+        description: 'Run [GATE 1/2] + [GATE 1.5/2] error-catch check only (skip full link & release)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -213,6 +218,7 @@ jobs:
           $modifiedPatterns = @(
             'SourceFiles/telestream/',
             'SourceFiles/main.cpp.obj',
+            'SourceFiles/logs.cpp.obj',
             'SourceFiles/core/sandbox.cpp.obj',
             'SourceFiles/settings/sections/settings_main.cpp.obj',
             'SourceFiles/window/window_main_menu.cpp.obj',
@@ -281,6 +287,11 @@ jobs:
           } else {
             Write-Host '[GATE 1.5/2] lib_telestream.lib not yet emitted; deferring to [GATE 2/2].' -ForegroundColor Yellow
           }
+          if ('${{ inputs.bug_fix_only }}' -eq 'true') {
+            Write-Host '=== [BUG_FIX_ONLY PASS] [GATE 1/2] + [GATE 1.5/2] passed with 0 errors! Stopping before full link per bug_fix_only=true. ===' -ForegroundColor Green
+            sccache --show-stats
+            exit 0
+          }
           python scripts/sccache_checkpoint_daemon.py run `
             --cache-dir "C:\sccache_dir" `
             --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
@@ -321,24 +332,24 @@ jobs:
         run: python scripts/step_eta.py --step "Enforce Windows VM Max Display Resolution" --est-sec 15 -- pwsh -NoProfile -File scripts/enforce_max_resolution.ps1
 
       - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate (60s ETA)
-        if: steps.cache_check.outputs.ready == 'true'
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
         shell: pwsh
         run: python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 30 -- pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
 
       - name: Upload LBBDSA Evidence Artifact
-        if: steps.cache_check.outputs.ready == 'true'
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
         uses: actions/upload-artifact@v7
         with:
           name: lbbdsa-phase0-evidence
-          path: ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_launch.png
+          path: ${{ runner.temp }}\lbbdsa_clean_room\*.png
           retention-days: 7
 
-      - name: Upload Hardened Telegram.exe Release Package
-        if: steps.cache_check.outputs.ready == 'true'
+      - name: Upload Hardened Somethinggram.exe Release Package
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
         uses: actions/upload-artifact@v7
         with:
-          name: telegram-win64-hardened-release
-          path: ${{ runner.temp }}\telegram_release_pkg
+          name: somethinggram-win64-hardened-release
+          path: ${{ runner.temp }}\somethinggram_release_pkg
           retention-days: 7
 
       - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer, 60s ETA)
@@ -348,7 +359,7 @@ jobs:
         run: python scripts/step_eta.py --step "Hard Compliance Gate" --est-sec 15 -- pwsh -NoProfile -File scripts/hard_gate.ps1
 
       - name: Publish Permanent GitHub Release (Win64 Package + LBBDSA Evidence + SHA256SUMS, 60s ETA)
-        if: success() && steps.cache_check.outputs.ready == 'true' && github.event_name != 'pull_request'
+        if: success() && steps.cache_check.outputs.ready == 'true' && github.event_name != 'pull_request' && inputs.bug_fix_only != true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -359,16 +370,16 @@ jobs:
           $rtHpp = Get-Content 'telestream/tsb_runtime.hpp' -Raw
           $tsbVer = if ($rtHpp -match 'kVersionString\s*=\s*"([^"]+)"') { $Matches[1] } else { '4.48.6' }
           $relTag = "v$tsbVer-tdesktop-$tdTag"
-          $relTitle = "Telegram-Client-Telestream v$tsbVer (tdesktop v$tdTag Hardened Win64)"
+          $relTitle = "Somethinggram v$tsbVer (tdesktop v$tdTag Hardened Win64)"
 
           $stageDir = Join-Path $env:RUNNER_TEMP 'permanent_release_stage'
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          $pkgZip = Join-Path $stageDir "Telegram-Client-Telestream-v$tsbVer-tdesktop-$tdTag-Win64.zip"
+          $pkgZip = Join-Path $stageDir "Somethinggram-v$tsbVer-tdesktop-$tdTag-Win64.zip"
           $evZip  = Join-Path $stageDir "LBBDSA_Evidence_v$($tsbVer -replace '\.','_').zip"
           $shaTxt = Join-Path $stageDir 'SHA256SUMS.txt'
 
-          $pkgSrc = Join-Path $env:RUNNER_TEMP 'telegram_release_pkg'
+          $pkgSrc = Join-Path $env:RUNNER_TEMP 'somethinggram_release_pkg'
           $evSrc  = Join-Path $env:RUNNER_TEMP 'lbbdsa_clean_room'
           Compress-Archive -Path (Join-Path $pkgSrc '*') -DestinationPath $pkgZip -Force
           Compress-Archive -Path (Join-Path $evSrc '*')  -DestinationPath $evZip  -Force

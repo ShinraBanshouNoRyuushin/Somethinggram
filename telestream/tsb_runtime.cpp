@@ -113,7 +113,7 @@ void TeleStreamRuntime::start(int argc, char** argv) {
     }
     show_panel_on_start_.store(show_panel, std::memory_order_relaxed);
 
-    hub_.log("INFO", std::string("TeleStream Native Engine ") + kVersionString + " initialized inside Telegram Desktop (" + kUpstreamTag + ").");
+    hub_.log("INFO", std::string("Somethinggram Native Engine ") + kVersionString + " initialized inside Somethinggram (" + kUpstreamTag + ").");
     hub_.trace("lifecycle", "native_startup", {
         {"tsb_version", std::string(kVersionString)},
         {"upstream_tag", std::string(kUpstreamTag)},
@@ -150,7 +150,7 @@ void TeleStreamRuntime::shutdown() {
     if (mtu_thread_.joinable()) mtu_thread_.join();
     if (evict_thread_.joinable()) evict_thread_.join();
 
-    hub_.log("INFO", "TeleStream Native Engine shut down cleanly (0 orphan threads/sockets).");
+    hub_.log("INFO", "Somethinggram Native Engine shut down cleanly (0 orphan threads/sockets).");
     hub_.shutdown();
 }
 
@@ -227,6 +227,37 @@ uint64_t TeleStreamRuntime::enqueueUploadFile(const std::string& abs_path) {
 std::vector<UploadQueueItem> TeleStreamRuntime::snapshotUploadQueue() const {
     std::lock_guard<std::mutex> lk(queue_mu_);
     return upload_queue_;
+}
+
+void TeleStreamRuntime::clearUploadQueue() {
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    upload_queue_.clear();
+    hub_.log_module("INFO", "UPLOAD", "Cleared Batch-of-8 upload queue.");
+}
+
+size_t TeleStreamRuntime::retryFailedUploads() {
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    size_t count = 0;
+    for (auto& it : upload_queue_) {
+        if (it.status == "failed") {
+            it.status = "queued";
+            ++count;
+        }
+    }
+    if (count > 0) {
+        hub_.log_module("INFO", "UPLOAD", "Re-queued " + std::to_string(count) + " failed upload(s).");
+    }
+    return count;
+}
+
+std::vector<StreamTarget> TeleStreamRuntime::snapshotStreamTargets() const {
+    std::lock_guard<std::mutex> lk(stream_mu_);
+    std::vector<StreamTarget> out;
+    out.reserve(stream_targets_.size());
+    for (const auto& [id, target] : stream_targets_) {
+        out.push_back(target);
+    }
+    return out;
 }
 
 size_t TeleStreamRuntime::sweepStagingCache() {

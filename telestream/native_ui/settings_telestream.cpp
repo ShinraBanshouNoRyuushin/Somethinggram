@@ -1,6 +1,6 @@
 /*
-TeleStream Engine — Native Telegram Desktop Settings Section & Modal Layer.
-100% native Telegram Desktop GUI management protocol (Settings::Section,
+Somethinggram Engine — 1:1 Native TeleStreamBot Feature Parity Settings & Modal Layer.
+100% native Somethinggram GUI management protocol (Settings::Section,
 Ui::VerticalLayout, Ui::GenericBox, SingleChoiceBox, native st::* themes/icons).
 Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 */
@@ -52,16 +52,29 @@ void SaveRuntimeWithToast(
 	tsb::RuntimeSettings saved{};
 	std::string err;
 	if (::TeleStream::TeleStreamRuntime::instance().config().save_runtime(next, saved, err)) {
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"INFO", "SETTINGS", okMessage.toUtf8().toStdString());
 		window->showToast(okMessage);
 	} else {
-		window->showToast(u"TeleStream save failed: "_q + ToQ(err));
+		window->showToast(u"Somethinggram save failed: "_q + ToQ(err));
 	}
 }
 
-void ShowUploadQueueBox(not_null<Ui::GenericBox*> box) {
-	box->setTitle(rpl::single(u"TeleStream Batch-of-8 Upload Queue"_q));
+void ShowUploadQueueBox(
+		not_null<Ui::GenericBox*> box,
+		not_null<Window::Controller*> window) {
+	box->setTitle(rpl::single(u"Somethinggram Batch-of-8 Upload Queue"_q));
 	box->setWidth(st::boxWideWidth);
 	box->addButton(rpl::single(u"Close"_q), [=] { box->closeBox(); });
+	box->addLeftButton(rpl::single(u"Retry Failed"_q), [=] {
+		const auto n = ::TeleStream::TeleStreamRuntime::instance().retryFailedUploads();
+		window->showToast(u"Re-queued %1 failed upload(s)"_q.arg(int(n)));
+	});
+	box->addLeftButton(rpl::single(u"Clear Queue"_q), [=] {
+		::TeleStream::TeleStreamRuntime::instance().clearUploadQueue();
+		window->showToast(u"Cleared Batch-of-8 upload queue"_q);
+		box->closeBox();
+	});
 
 	const auto container = box->verticalLayout();
 	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
@@ -76,8 +89,8 @@ void ShowUploadQueueBox(not_null<Ui::GenericBox*> box) {
 		container->add(
 			object_ptr<Ui::FlatLabel>(
 				container,
-				u"No files queued in TeleStream Batch-of-8 orchestrator yet.\n"
-				"Use 'Queue Local Files into TeleStream Batch' or drag files directly into any Telegram chat "
+				u"No files queued in Somethinggram Batch-of-8 orchestrator yet.\n"
+				"Use 'Queue Local Files into Batch-of-8' or drag files directly into any Somethinggram chat "
 				"(MTProto Storage::Uploader automatically uses your active Batch-of-8 32 MiB Fair-Share settings)."_q,
 				st::boxLabel),
 			st::boxRowPadding);
@@ -99,41 +112,137 @@ void ShowUploadQueueBox(not_null<Ui::GenericBox*> box) {
 	Ui::AddSkip(container);
 }
 
-void ShowConsoleHubBox(
+void ShowActiveStreamsBox(
 		not_null<Ui::GenericBox*> box,
 		not_null<Window::Controller*> window) {
-	box->setTitle(rpl::single(u"TeleStream Live Console & Trace Hub"_q));
+	box->setTitle(rpl::single(u"Somethinggram Active Loopback Streams"_q));
+	box->setWidth(st::boxWideWidth);
+	box->addButton(rpl::single(u"Close"_q), [=] { box->closeBox(); });
+
+	const auto container = box->verticalLayout();
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
+	const auto targets = rt.snapshotStreamTargets();
+
+	Ui::AddSkip(container);
+	Ui::AddSubsectionTitle(
+		container,
+		rpl::single(u"Registered Loopback Targets (%1)"_q.arg(int(targets.size()))));
+
+	if (targets.empty()) {
+		container->add(
+			object_ptr<Ui::FlatLabel>(
+				container,
+				u"No active loopback media streams yet.\n"
+				"Right-click any video, audio, or document in any Somethinggram chat and select "
+				"'Stream via Somethinggram Loopback' to register an authenticated 127.0.0.1 RFC 7233 Range URL."_q,
+				st::boxLabel),
+			st::boxRowPadding);
+	} else {
+		for (const auto &t : targets) {
+			AddButtonWithLabel(
+				container,
+				rpl::single(u"#%1  %2"_q.arg(t.id).arg(ToQ(t.display_name))),
+				rpl::single(u"Copy URL"_q),
+				st::settingsButtonNoIcon
+			)->setClickedCallback([=] {
+				const auto url = u"http://127.0.0.1:%1/stream/%2?token=%3"_q
+					.arg(::TeleStream::TeleStreamRuntime::instance().loopbackPort())
+					.arg(t.id)
+					.arg(ToQ(::TeleStream::TeleStreamRuntime::instance().sessionToken()));
+				QGuiApplication::clipboard()->setText(url);
+				window->showToast(u"Copied authenticated stream URL #%1"_q.arg(t.id));
+			});
+		}
+	}
+	Ui::AddSkip(container);
+}
+
+void ShowDiagnosticsBox(
+		not_null<Ui::GenericBox*> box,
+		not_null<Window::Controller*> window) {
+	box->setTitle(rpl::single(u"Somethinggram System Diagnostics & Integrity"_q));
 	box->setWidth(st::boxWideWidth);
 
 	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
-	const auto lines = rt.recentLogLines(80);
+	const auto health = rt.hub().logging_health_json();
+	const auto metrics = rt.hub().metrics_json(4);
+	const auto integ = tsb::ConsoleHub::integrity_json();
+
+	const auto report = u"Engine: %1\n"
+		"Uptime: %2  |  RSS Memory: %3\n"
+		"Loopback Server: %4  |  Total Requests: %5\n"
+		"Unified Log File: %6 (%7, %8 rotation(s))\n"
+		"Log Level: %9  |  Ring Buffer: %10/%11\n"
+		"Integrity Status: %12 (DB: %13, Logs: %14, Corrupted: %15)\n"
+		"Security: CFG + CET + High-Entropy ASLR + DEP + 127.0.0.1 Only"_q
+		.arg(ToQ(metrics.value("engine", std::string("Somethinggram Native C++23"))))
+		.arg(ToQ(rt.hub().uptime_str()))
+		.arg(ToQ(metrics.value("memory_used", std::string("0 B"))))
+		.arg(rt.isLoopbackServerRunning() ? u"127.0.0.1:%1"_q.arg(rt.loopbackPort()) : u"Stopped"_q)
+		.arg(rt.hub().total_requests())
+		.arg(ToQ(health.value("log_file_path", std::string("Somethinggram.log"))))
+		.arg(ToQ(tsb::ConsoleHub::format_bytes(health.value("log_bytes_written", uint64_t(0)))))
+		.arg(health.value("log_rotations", 0))
+		.arg(ToQ(rt.hub().get_log_level()))
+		.arg(health.value("console_ring_size", 0))
+		.arg(health.value("console_ring_cap", 1000))
+		.arg(ToQ(integ.value("summary", std::string("All systems healthy"))))
+		.arg(ToQ(integ.value("db_status", std::string("Healthy"))))
+		.arg(ToQ(integ.value("log_status", std::string("Healthy"))))
+		.arg(integ.value("corrupted_logs", 0));
+
+	box->addButton(rpl::single(u"Close"_q), [=] { box->closeBox(); });
+	box->addLeftButton(rpl::single(u"Copy Report"_q), [=] {
+		QGuiApplication::clipboard()->setText(report);
+		window->showToast(u"Copied Somethinggram diagnostics report"_q);
+	});
+
+	const auto container = box->verticalLayout();
+	Ui::AddSkip(container);
+	container->add(
+		object_ptr<Ui::FlatLabel>(container, report, st::boxLabel),
+		st::boxRowPadding);
+	Ui::AddSkip(container);
+}
+
+void ShowConsoleHubBox(
+		not_null<Ui::GenericBox*> box,
+		not_null<Window::Controller*> window) {
+	box->setTitle(rpl::single(u"Somethinggram Unified Live Console & Trace Hub"_q));
+	box->setWidth(st::boxWideWidth);
+
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
+	const auto lines = rt.hub().recent_lines(80, "ALL");
 	QString joined;
 	for (const auto &l : lines) {
 		joined += ToQ(l);
 		joined += QLatin1Char('\n');
 	}
 	if (joined.isEmpty()) {
-		joined = u"(No console events recorded yet.)"_q;
+		joined = u"(No unified console events recorded yet.)"_q;
 	}
 
 	box->addButton(rpl::single(u"Close"_q), [=] { box->closeBox(); });
 	box->addLeftButton(rpl::single(u"Copy Logs"_q), [=] {
 		QGuiApplication::clipboard()->setText(joined);
-		window->showToast(u"Copied TeleStream console trace to clipboard"_q);
+		window->showToast(u"Copied Somethinggram unified console trace to clipboard"_q);
+	});
+	box->addLeftButton(rpl::single(u"Clear View"_q), [=] {
+		::TeleStream::TeleStreamRuntime::instance().hub().clear_console_ring();
+		window->showToast(u"Cleared live console ring buffer (disk log preserved)"_q);
+		box->closeBox();
 	});
 
 	const auto container = box->verticalLayout();
 	Ui::AddSkip(container);
 	Ui::AddSubsectionTitle(
 		container,
-		rpl::single(u"Engine Uptime: %1  |  Loopback Requests: %2"_q
+		rpl::single(u"Uptime: %1  |  Level: %2  |  Unified File: %3"_q
 			.arg(ToQ(rt.hub().uptime_str()))
-			.arg(rt.hub().total_requests())));
+			.arg(ToQ(rt.hub().get_log_level()))
+			.arg(ToQ(rt.hub().log_file_path()))));
 	container->add(
-		object_ptr<Ui::FlatLabel>(
-			container,
-			joined,
-			st::boxLabel),
+		object_ptr<Ui::FlatLabel>(container, joined, st::boxLabel),
 		st::boxRowPadding);
 	Ui::AddSkip(container);
 }
@@ -148,7 +257,6 @@ public:
 
 private:
 	void setupContent();
-
 };
 
 TeleStream::TeleStream(
@@ -159,7 +267,7 @@ TeleStream::TeleStream(
 }
 
 rpl::producer<QString> TeleStream::title() {
-	return rpl::single(u"TeleStream Engine"_q);
+	return rpl::single(u"Somethinggram Engine"_q);
 }
 
 void TeleStream::setupContent() {
@@ -209,21 +317,21 @@ void FillTeleStreamContent(
 	auto rs = rt.config().get_runtime();
 
 	// =========================================================================
-	// 1. Vessel & Zero-Trust Security Posture
+	// 1. Somethinggram Engine & Zero-Trust Security
 	// =========================================================================
 	Ui::AddSkip(container);
-	Ui::AddSubsectionTitle(container, rpl::single(u"TeleStream Engine & Zero-Trust Security"_q));
+	Ui::AddSubsectionTitle(container, rpl::single(u"Somethinggram Engine & Zero-Trust Security"_q));
 
 	AddButtonWithLabel(
 		container,
 		rpl::single(u"Engine & Vessel"_q),
-		rpl::single(u"v%1 (Telegram %2)"_q
+		rpl::single(u"v%1 (Somethinggram %2)"_q
 			.arg(ToQ(std::string(::TeleStream::kVersionString)))
 			.arg(ToQ(std::string(::TeleStream::kUpstreamTag)))),
 		st::settingsButton,
 		{ &st::menuIconPowerUsage }
 	)->setClickedCallback([=] {
-		window->showToast(u"Native C++23 TeleStream Engine baked directly into Telegram Desktop"_q);
+		window->showToast(u"100% Native C++23 Somethinggram Engine — 1:1 TSB Feature Parity"_q);
 	});
 
 	AddButtonWithLabel(
@@ -249,7 +357,7 @@ void FillTeleStreamContent(
 
 	AddButtonWithLabel(
 		container,
-		rpl::single(u"Live Console & Trace Hub"_q),
+		rpl::single(u"Unified Live Console & Trace Hub"_q),
 		rpl::single(u"Uptime %1"_q.arg(ToQ(rt.hub().uptime_str()))),
 		st::settingsButton,
 		{ &st::menuIconStats }
@@ -257,10 +365,19 @@ void FillTeleStreamContent(
 		window->show(Box(ShowConsoleHubBox, window));
 	});
 
+	AddButtonWithIcon(
+		container,
+		rpl::single(u"System Diagnostics & Integrity Report"_q),
+		st::settingsButton,
+		{ &st::menuIconFactcheck }
+	)->setClickedCallback([=] {
+		window->show(Box(ShowDiagnosticsBox, window));
+	});
+
 	Ui::AddSkip(container);
 	Ui::AddDividerText(
 		container,
-		rpl::single(u"100% native Telegram GUI protocol — zero HTML, JS, CSS, or WebView2. Press Ctrl+Shift+T anywhere to open TeleStream Engine."_q));
+		rpl::single(u"100% native Somethinggram GUI protocol — zero HTML, JS, CSS, or WebView2. Press Ctrl+Shift+T anywhere to open Somethinggram Engine."_q));
 
 	// =========================================================================
 	// 2. Batch-of-8 Fair-Share Upload Engine (Wired to MTProto Storage::Uploader)
@@ -278,19 +395,11 @@ void FillTeleStreamContent(
 		{ &st::menuIconSend }
 	)->setClickedCallback([=] {
 		const std::vector<QString> options = {
-			u"1 slot (Sequential)"_q,
-			u"2 slots"_q,
-			u"3 slots"_q,
-			u"4 slots (Balanced)"_q,
-			u"5 slots"_q,
-			u"6 slots"_q,
-			u"7 slots"_q,
-			u"8 slots (Full Batch-of-8)"_q,
+			u"1 slot (Sequential)"_q, u"2 slots"_q, u"3 slots"_q, u"4 slots (Balanced)"_q,
+			u"5 slots"_q, u"6 slots"_q, u"7 slots"_q, u"8 slots (Full Batch-of-8)"_q,
 		};
 		const int currentIdx = std::clamp(
-			::TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads() - 1,
-			0,
-			7);
+			::TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads() - 1, 0, 7);
 		window->show(Box([=](not_null<Ui::GenericBox*> box) {
 			SingleChoiceBox(box, {
 				.title = rpl::single(u"Concurrent Upload Slots (Batch-of-N)"_q),
@@ -301,8 +410,7 @@ void FillTeleStreamContent(
 					next.max_concurrent_uploads = std::clamp(idx + 1, 1, 8);
 					*slotsLabel = u"%1 slots"_q.arg(next.max_concurrent_uploads);
 					SaveRuntimeWithToast(
-						window,
-						next,
+						window, next,
 						u"MTProto Uploader set to %1 concurrent slots"_q.arg(next.max_concurrent_uploads));
 				},
 			});
@@ -333,10 +441,7 @@ void FillTeleStreamContent(
 	) | rpl::on_next([=](bool enabled) {
 		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		next.upload_cross_group_pipeline = enabled;
-		SaveRuntimeWithToast(
-			window,
-			next,
-			enabled ? u"Cross-Group Pipelining enabled"_q : u"Cross-Group Pipelining disabled"_q);
+		SaveRuntimeWithToast(window, next, enabled ? u"Cross-Group Pipelining enabled"_q : u"Cross-Group Pipelining disabled"_q);
 	}, container->lifetime());
 
 	AddButtonWithIcon(
@@ -349,43 +454,93 @@ void FillTeleStreamContent(
 	) | rpl::on_next([=](bool enabled) {
 		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		next.upload_staggered_hybrid = enabled;
-		SaveRuntimeWithToast(
-			window,
-			next,
-			enabled ? u"Staggered Hybrid 4+4 mode enabled"_q : u"Staggered Hybrid 4+4 mode disabled"_q);
+		SaveRuntimeWithToast(window, next, enabled ? u"Staggered Hybrid 4+4 mode enabled"_q : u"Staggered Hybrid 4+4 mode disabled"_q);
 	}, container->lifetime());
 
-	const auto retryLabel = container->lifetime().make_state<rpl::variable<QString>>(
-		u"%1s"_q.arg(rs.upload_retry_interval_sec));
+	const auto sendModeLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.default_send_mode.empty() ? "media" : rs.default_send_mode));
 	AddButtonWithLabel(
 		container,
-		rpl::single(u"Auto-Retry Backoff Interval"_q),
-		retryLabel->value(),
+		rpl::single(u"Default Send Mode"_q),
+		sendModeLabel->value(),
 		st::settingsButton,
-		{ &st::menuIconRestore }
+		{ &st::menuIconPhoto }
 	)->setClickedCallback([=] {
-		const std::vector<int> vals = { 5, 15, 30, 60 };
-		const std::vector<QString> opts = {
-			u"5 seconds"_q, u"15 seconds (Default)"_q, u"30 seconds"_q, u"60 seconds"_q
-		};
-		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().upload_retry_interval_sec;
-		int initIdx = 1;
-		for (int i = 0; i < int(vals.size()); ++i) {
-			if (vals[i] == cur) initIdx = i;
-		}
+		const std::vector<std::string> vals = { "media", "document" };
+		const std::vector<QString> opts = { u"Media (Streamable / Album)"_q, u"Document (Uncompressed File)"_q };
+		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().default_send_mode;
+		int initIdx = (cur == "document") ? 1 : 0;
 		window->show(Box([=](not_null<Ui::GenericBox*> box) {
 			SingleChoiceBox(box, {
-				.title = rpl::single(u"Upload Auto-Retry Interval"_q),
+				.title = rpl::single(u"Default Send Mode"_q),
 				.options = opts,
 				.initialSelection = initIdx,
 				.callback = [=](int idx) {
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-					next.upload_retry_interval_sec = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
-					*retryLabel = u"%1s"_q.arg(next.upload_retry_interval_sec);
-					SaveRuntimeWithToast(
-						window,
-						next,
-						u"Upload retry interval set to %1s"_q.arg(next.upload_retry_interval_sec));
+					next.default_send_mode = vals[std::clamp(idx, 0, 1)];
+					*sendModeLabel = ToQ(next.default_send_mode);
+					SaveRuntimeWithToast(window, next, u"Default send mode: "_q + ToQ(next.default_send_mode));
+				},
+			});
+		}));
+	});
+
+	const auto multiModeLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.channel_multi_upload_mode.empty() ? "album" : rs.channel_multi_upload_mode));
+	AddButtonWithLabel(
+		container,
+		rpl::single(u"Multi-File Upload Mode"_q),
+		multiModeLabel->value(),
+		st::settingsButton,
+		{ &st::menuIconFolder }
+	)->setClickedCallback([=] {
+		const std::vector<std::string> vals = { "album", "individual" };
+		const std::vector<QString> opts = { u"Album (Batch-of-8 Grouped)"_q, u"Individual Messages"_q };
+		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().channel_multi_upload_mode;
+		int initIdx = (cur == "individual") ? 1 : 0;
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Multi-File Upload Mode"_q),
+				.options = opts,
+				.initialSelection = initIdx,
+				.callback = [=](int idx) {
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.channel_multi_upload_mode = vals[std::clamp(idx, 0, 1)];
+					*multiModeLabel = ToQ(next.channel_multi_upload_mode);
+					SaveRuntimeWithToast(window, next, u"Multi-file upload mode: "_q + ToQ(next.channel_multi_upload_mode));
+				},
+			});
+		}));
+	});
+
+	const auto retryLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		u"%1s / %2x"_q.arg(rs.upload_retry_interval_sec).arg(rs.upload_max_retries));
+	AddButtonWithLabel(
+		container,
+		rpl::single(u"Auto-Retry Backoff & Max Retries"_q),
+		retryLabel->value(),
+		st::settingsButton,
+		{ &st::menuIconRestore }
+	)->setClickedCallback([=] {
+		const std::vector<std::pair<int, int>> presets = { {5, 5}, {15, 10}, {30, 10}, {60, 20} };
+		const std::vector<QString> opts = {
+			u"5s backoff / 5 retries (Aggressive)"_q,
+			u"15s backoff / 10 retries (Default)"_q,
+			u"30s backoff / 10 retries (Balanced)"_q,
+			u"60s backoff / 20 retries (Resilient)"_q,
+		};
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Upload Auto-Retry Policy"_q),
+				.options = opts,
+				.initialSelection = 1,
+				.callback = [=](int idx) {
+					const auto p = presets[std::clamp(idx, 0, int(presets.size()) - 1)];
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.upload_retry_interval_sec = p.first;
+					next.upload_max_retries = p.second;
+					*retryLabel = u"%1s / %2x"_q.arg(p.first).arg(p.second);
+					SaveRuntimeWithToast(window, next, u"Retry policy: %1s backoff, %2 max retries"_q.arg(p.first).arg(p.second));
 				},
 			});
 		}));
@@ -393,28 +548,27 @@ void FillTeleStreamContent(
 
 	AddButtonWithIcon(
 		container,
-		rpl::single(u"Queue Local Files into TeleStream Batch"_q),
+		rpl::single(u"Queue Local Files into Batch-of-8"_q),
 		st::settingsButton,
 		{ &st::menuIconAdd }
 	)->setClickedCallback([=] {
 		const auto files = QFileDialog::getOpenFileNames(
-			nullptr,
-			u"Select Files for TeleStream Batch-of-8 Queue"_q);
+			nullptr, u"Select Files for Somethinggram Batch-of-8 Queue"_q);
 		if (files.isEmpty()) return;
 		for (const auto &f : files) {
 			::TeleStream::TeleStreamRuntime::instance().enqueueUploadFile(f.toUtf8().toStdString());
 		}
-		window->showToast(u"Queued %1 file(s) into TeleStream Batch-of-8 orchestrator"_q.arg(files.size()));
+		window->showToast(u"Queued %1 file(s) into Somethinggram Batch-of-8 orchestrator"_q.arg(files.size()));
 	});
 
 	AddButtonWithLabel(
 		container,
-		rpl::single(u"View Batch-of-8 Upload Queue"_q),
+		rpl::single(u"Manage Batch-of-8 Upload Queue"_q),
 		rpl::single(u"%1 items"_q.arg(int(rt.snapshotUploadQueue().size()))),
 		st::settingsButton,
 		{ &st::menuIconStorage }
 	)->setClickedCallback([=] {
-		window->show(Box(ShowUploadQueueBox));
+		window->show(Box(ShowUploadQueueBox, window));
 	});
 
 	AddButtonWithIcon(
@@ -431,7 +585,77 @@ void FillTeleStreamContent(
 	Ui::AddDivider(container);
 
 	// =========================================================================
-	// 3. Loopback-Only Zero-Trust Media Streaming Server (127.0.0.1)
+	// 3. MTProto Rate-Limit & Throughput Engineering
+	// =========================================================================
+	Ui::AddSkip(container);
+	Ui::AddSubsectionTitle(container, rpl::single(u"MTProto Rate-Limit & Throughput Engineering"_q));
+
+	const auto rateModeLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.userbot_rate_mode.empty() ? "adaptive" : rs.userbot_rate_mode));
+	AddButtonWithLabel(
+		container,
+		rpl::single(u"MTProto Rate-Limit Mode"_q),
+		rateModeLabel->value(),
+		st::settingsButton,
+		{ &st::menuIconSpeed }
+	)->setClickedCallback([=] {
+		const std::vector<std::string> vals = { "adaptive", "strict", "unlimited" };
+		const std::vector<QString> opts = {
+			u"Adaptive (Flood-Wait Aware)"_q, u"Strict (Fixed RPS Cap)"_q, u"Unlimited (Max Line Rate)"_q
+		};
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"MTProto Rate-Limit Mode"_q),
+				.options = opts,
+				.initialSelection = 0,
+				.callback = [=](int idx) {
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.userbot_rate_mode = vals[std::clamp(idx, 0, 2)];
+					*rateModeLabel = ToQ(next.userbot_rate_mode);
+					SaveRuntimeWithToast(window, next, u"MTProto rate mode: "_q + ToQ(next.userbot_rate_mode));
+				},
+			});
+		}));
+	});
+
+	const auto rpsLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		u"%1 RPS / %2 burst"_q.arg(rs.userbot_rate_rps).arg(rs.userbot_burst));
+	AddButtonWithLabel(
+		container,
+		rpl::single(u"Rate RPS & Burst Allowance"_q),
+		rpsLabel->value(),
+		st::settingsButton,
+		{ &st::menuIconStats }
+	)->setClickedCallback([=] {
+		const std::vector<std::pair<double, int>> presets = { {2.0, 4}, {5.0, 10}, {10.0, 20}, {25.0, 50} };
+		const std::vector<QString> opts = {
+			u"2 RPS / 4 burst (Conservative)"_q,
+			u"5 RPS / 10 burst (Balanced)"_q,
+			u"10 RPS / 20 burst (High Throughput)"_q,
+			u"25 RPS / 50 burst (Turbo)"_q,
+		};
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Rate RPS & Burst Allowance"_q),
+				.options = opts,
+				.initialSelection = 1,
+				.callback = [=](int idx) {
+					const auto p = presets[std::clamp(idx, 0, int(presets.size()) - 1)];
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.userbot_rate_rps = p.first;
+					next.userbot_burst = p.second;
+					*rpsLabel = u"%1 RPS / %2 burst"_q.arg(p.first).arg(p.second);
+					SaveRuntimeWithToast(window, next, u"Rate cap set to %1 RPS / %2 burst"_q.arg(p.first).arg(p.second));
+				},
+			});
+		}));
+	});
+
+	Ui::AddSkip(container);
+	Ui::AddDivider(container);
+
+	// =========================================================================
+	// 4. Zero-Trust Loopback Media Streaming (127.0.0.1)
 	// =========================================================================
 	Ui::AddSkip(container);
 	Ui::AddSubsectionTitle(container, rpl::single(u"Zero-Trust Loopback Media Streaming (127.0.0.1)"_q));
@@ -450,19 +674,15 @@ void FillTeleStreamContent(
 	)->toggledChanges(
 	) | rpl::on_next([=](bool enabled) {
 		auto &runtime = ::TeleStream::TeleStreamRuntime::instance();
-		if (enabled) {
-			runtime.startLoopbackServer();
-		} else {
-			runtime.stopLoopbackServer();
-		}
+		if (enabled) runtime.startLoopbackServer();
+		else runtime.stopLoopbackServer();
 		*srvLabel = runtime.isLoopbackServerRunning()
 			? u"127.0.0.1:%1"_q.arg(runtime.loopbackPort())
 			: u"Stopped"_q;
 		auto next = runtime.config().get_runtime();
 		next.local_server_enabled = enabled;
 		SaveRuntimeWithToast(
-			window,
-			next,
+			window, next,
 			enabled
 				? u"Loopback Streaming Server active on 127.0.0.1:%1"_q.arg(runtime.loopbackPort())
 				: u"Loopback Streaming Server stopped (0 open ports)"_q);
@@ -485,6 +705,52 @@ void FillTeleStreamContent(
 		window->showToast(u"Copied "_q + url);
 	});
 
+	const auto chunkLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		u"%1 KB / %2 prefetch"_q.arg(rs.stream_chunk_size_kb).arg(rs.stream_prefetch_chunks));
+	AddButtonWithLabel(
+		container,
+		rpl::single(u"Stream Chunk Size & Prefetch Read-Ahead"_q),
+		chunkLabel->value(),
+		st::settingsButton,
+		{ &st::menuIconVideo }
+	)->setClickedCallback([=] {
+		const std::vector<std::pair<int, int>> presets = { {256, 2}, {512, 4}, {1024, 6}, {2048, 8} };
+		const std::vector<QString> opts = {
+			u"256 KB / 2 chunks (Low RAM)"_q,
+			u"512 KB / 4 chunks (Default)"_q,
+			u"1024 KB / 6 chunks (4K High Bitrate)"_q,
+			u"2048 KB / 8 chunks (Remux Max)"_q,
+		};
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Stream Chunk & Prefetch Tuning"_q),
+				.options = opts,
+				.initialSelection = 1,
+				.callback = [=](int idx) {
+					const auto p = presets[std::clamp(idx, 0, int(presets.size()) - 1)];
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.stream_chunk_size_kb = p.first;
+					next.stream_prefetch_chunks = p.second;
+					*chunkLabel = u"%1 KB / %2 prefetch"_q.arg(p.first).arg(p.second);
+					SaveRuntimeWithToast(window, next, u"Stream chunk %1 KB, prefetch %2 chunks"_q.arg(p.first).arg(p.second));
+				},
+			});
+		}));
+	});
+
+	AddButtonWithIcon(
+		container,
+		rpl::single(u"Adaptive Stream Fallback"_q),
+		st::settingsButton,
+		{ &st::menuIconExperimental }
+	)->toggleOn(rpl::single(rs.stream_adaptive_fallback)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.stream_adaptive_fallback = enabled;
+		SaveRuntimeWithToast(window, next, enabled ? u"Adaptive stream fallback enabled"_q : u"Adaptive stream fallback disabled"_q);
+	}, container->lifetime());
+
 	const auto ttlLabel = container->lifetime().make_state<rpl::variable<QString>>(
 		u"%1s"_q.arg(rs.stream_max_cache_seconds));
 	AddButtonWithLabel(
@@ -500,9 +766,7 @@ void FillTeleStreamContent(
 		};
 		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().stream_max_cache_seconds;
 		int initIdx = 1;
-		for (int i = 0; i < int(vals.size()); ++i) {
-			if (vals[i] == cur) initIdx = i;
-		}
+		for (int i = 0; i < int(vals.size()); ++i) if (vals[i] == cur) initIdx = i;
 		window->show(Box([=](not_null<Ui::GenericBox*> box) {
 			SingleChoiceBox(box, {
 				.title = rpl::single(u"Stream Cache Sliding-Window TTL"_q),
@@ -512,13 +776,20 @@ void FillTeleStreamContent(
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					next.stream_max_cache_seconds = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
 					*ttlLabel = u"%1s"_q.arg(next.stream_max_cache_seconds);
-					SaveRuntimeWithToast(
-						window,
-						next,
-						u"Stream cache TTL set to %1s"_q.arg(next.stream_max_cache_seconds));
+					SaveRuntimeWithToast(window, next, u"Stream cache TTL set to %1s"_q.arg(next.stream_max_cache_seconds));
 				},
 			});
 		}));
+	});
+
+	AddButtonWithLabel(
+		container,
+		rpl::single(u"Active Loopback Streams Monitor"_q),
+		rpl::single(u"%1 active"_q.arg(int(rt.streamTargetCount()))),
+		st::settingsButton,
+		{ &st::menuIconPlay }
+	)->setClickedCallback([=] {
+		window->show(Box(ShowActiveStreamsBox, window));
 	});
 
 	AddButtonWithIcon(
@@ -534,10 +805,10 @@ void FillTeleStreamContent(
 	Ui::AddSkip(container);
 	Ui::AddDividerText(
 		container,
-		rpl::single(u"Right-click any video, audio, or document in any Telegram chat and select 'Stream via TeleStream Loopback' to generate an authenticated RFC 7233 Range URL for VLC or mpv."_q));
+		rpl::single(u"Right-click any video, audio, or document in any Somethinggram chat and select 'Stream via Somethinggram Loopback' to generate an authenticated RFC 7233 Range URL for VLC or mpv."_q));
 
 	// =========================================================================
-	// 4. Split-NIC Adapter Routing & Smart MTU Guard
+	// 5. Split-NIC Adapter Routing & Smart MTU Guard
 	// =========================================================================
 	Ui::AddSkip(container);
 	Ui::AddSubsectionTitle(container, rpl::single(u"Split-NIC Adapter Routing & Smart MTU Guard"_q));
@@ -563,9 +834,7 @@ void FillTeleStreamContent(
 				.arg(ToQ(nic.name))
 				.arg(ToQ(nic.ipv4.empty() ? "no IPv4" : nic.ipv4))
 				.arg(nic.is_up ? u", UP"_q : u", DOWN"_q);
-			if (nic.name == curVal || nic.id == curVal) {
-				initIdx = int(opts.size());
-			}
+			if (nic.name == curVal || nic.id == curVal) initIdx = int(opts.size());
 			opts.push_back(label);
 			ids.push_back(nic.name);
 		}
@@ -579,17 +848,9 @@ void FillTeleStreamContent(
 				.callback = [=](int idx) {
 					const auto chosen = ids[std::clamp(idx, 0, int(ids.size()) - 1)];
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-					if (isUpload) {
-						next.net_iface_upload = chosen;
-						*upNicLabel = ToQ(chosen);
-					} else {
-						next.net_iface_download = chosen;
-						*dlNicLabel = ToQ(chosen);
-					}
-					SaveRuntimeWithToast(
-						window,
-						next,
-						(isUpload ? u"Upload NIC: "_q : u"Download NIC: "_q) + ToQ(chosen));
+					if (isUpload) { next.net_iface_upload = chosen; *upNicLabel = ToQ(chosen); }
+					else { next.net_iface_download = chosen; *dlNicLabel = ToQ(chosen); }
+					SaveRuntimeWithToast(window, next, (isUpload ? u"Upload NIC: "_q : u"Download NIC: "_q) + ToQ(chosen));
 					::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
 				},
 			});
@@ -597,60 +858,40 @@ void FillTeleStreamContent(
 	};
 
 	AddButtonWithLabel(
-		container,
-		rpl::single(u"Upload Network Adapter"_q),
-		upNicLabel->value(),
-		st::settingsButton,
-		{ &st::menuIconNetwork }
+		container, rpl::single(u"Upload Network Adapter"_q), upNicLabel->value(),
+		st::settingsButton, { &st::menuIconNetwork }
 	)->setClickedCallback([=] { openNicPicker(true); });
 
 	AddButtonWithLabel(
-		container,
-		rpl::single(u"Download Network Adapter"_q),
-		dlNicLabel->value(),
-		st::settingsButton,
-		{ &st::menuIconDownload }
+		container, rpl::single(u"Download Network Adapter"_q), dlNicLabel->value(),
+		st::settingsButton, { &st::menuIconDownload }
 	)->setClickedCallback([=] { openNicPicker(false); });
 
 	AddButtonWithIcon(
-		container,
-		rpl::single(u"Smart MTU Guard (Auto-Fix Download NIC)"_q),
-		st::settingsButton,
-		{ &st::menuIconSettings }
+		container, rpl::single(u"Smart MTU Guard (Auto-Fix Download NIC)"_q),
+		st::settingsButton, { &st::menuIconSettings }
 	)->toggleOn(rpl::single(rs.mtu_auto_fix_enabled)
 	)->toggledChanges(
 	) | rpl::on_next([=](bool enabled) {
 		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		next.mtu_auto_fix_enabled = enabled;
-		SaveRuntimeWithToast(
-			window,
-			next,
-			enabled ? u"Smart MTU Guard enabled"_q : u"Smart MTU Guard disabled"_q);
+		SaveRuntimeWithToast(window, next, enabled ? u"Smart MTU Guard enabled"_q : u"Smart MTU Guard disabled"_q);
 	}, container->lifetime());
 
 	const auto mtuLabel = container->lifetime().make_state<rpl::variable<QString>>(
 		u"%1 bytes"_q.arg(rs.mtu_target_value));
 	AddButtonWithLabel(
-		container,
-		rpl::single(u"Target MTU Size"_q),
-		mtuLabel->value(),
-		st::settingsButton,
-		{ &st::menuIconEdit }
+		container, rpl::single(u"Target MTU Size"_q), mtuLabel->value(),
+		st::settingsButton, { &st::menuIconEdit }
 	)->setClickedCallback([=] {
 		const std::vector<int> vals = { 1500, 1492, 1450, 1420, 1400, 1280 };
 		const std::vector<QString> opts = {
-			u"1500 (Gigabit Standard)"_q,
-			u"1492 (PPPoE)"_q,
-			u"1450 (LTE / 5G)"_q,
-			u"1420 (WireGuard / VPN)"_q,
-			u"1400 (Safe Tunnel)"_q,
-			u"1280 (IPv6 Minimum)"_q,
+			u"1500 (Gigabit Standard)"_q, u"1492 (PPPoE)"_q, u"1450 (LTE / 5G)"_q,
+			u"1420 (WireGuard / VPN)"_q, u"1400 (Safe Tunnel)"_q, u"1280 (IPv6 Minimum)"_q,
 		};
 		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().mtu_target_value;
 		int initIdx = 0;
-		for (int i = 0; i < int(vals.size()); ++i) {
-			if (vals[i] == cur) initIdx = i;
-		}
+		for (int i = 0; i < int(vals.size()); ++i) if (vals[i] == cur) initIdx = i;
 		window->show(Box([=](not_null<Ui::GenericBox*> box) {
 			SingleChoiceBox(box, {
 				.title = rpl::single(u"Target MTU Size"_q),
@@ -660,23 +901,122 @@ void FillTeleStreamContent(
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					next.mtu_target_value = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
 					*mtuLabel = u"%1 bytes"_q.arg(next.mtu_target_value);
-					SaveRuntimeWithToast(
-						window,
-						next,
-						u"Target MTU set to %1 bytes"_q.arg(next.mtu_target_value));
+					SaveRuntimeWithToast(window, next, u"Target MTU set to %1 bytes"_q.arg(next.mtu_target_value));
 				},
 			});
 		}));
 	});
 
 	AddButtonWithIcon(
-		container,
-		rpl::single(u"Check & Apply MTU Guard Now"_q),
-		st::settingsButton,
-		{ &st::menuIconFactcheck }
+		container, rpl::single(u"Check & Apply MTU Guard Now"_q),
+		st::settingsButton, { &st::menuIconFactcheck }
 	)->setClickedCallback([=] {
 		const auto res = ::TeleStream::TeleStreamRuntime::instance().applyMtuNow();
 		window->showToast(ToQ(res.detail));
+	});
+
+	Ui::AddSkip(container);
+	Ui::AddDivider(container);
+
+	// =========================================================================
+	// 6. Workspace Feed, Sorting & Startup Behavior (TSB 1:1 Parity)
+	// =========================================================================
+	Ui::AddSkip(container);
+	Ui::AddSubsectionTitle(container, rpl::single(u"Workspace Feed, Sorting & Startup Behavior"_q));
+
+	const auto viewLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.default_view_mode.empty() ? "feed" : rs.default_view_mode));
+	AddButtonWithLabel(
+		container, rpl::single(u"Default Feed View Mode"_q), viewLabel->value(),
+		st::settingsButton, { &st::menuIconChats }
+	)->setClickedCallback([=] {
+		const std::vector<std::string> vals = { "feed", "compact", "gallery" };
+		const std::vector<QString> opts = { u"Chat Feed"_q, u"Compact List"_q, u"Media Gallery"_q };
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Default Feed View Mode"_q),
+				.options = opts,
+				.initialSelection = 0,
+				.callback = [=](int idx) {
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.default_view_mode = vals[std::clamp(idx, 0, 2)];
+					*viewLabel = ToQ(next.default_view_mode);
+					SaveRuntimeWithToast(window, next, u"Feed view mode: "_q + ToQ(next.default_view_mode));
+				},
+			});
+		}));
+	});
+
+	const auto sortLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.default_sort_by.empty() ? "newest" : rs.default_sort_by));
+	AddButtonWithLabel(
+		container, rpl::single(u"Default Sort Order"_q), sortLabel->value(),
+		st::settingsButton, { &st::menuIconOrder }
+	)->setClickedCallback([=] {
+		const std::vector<std::string> vals = { "newest", "oldest", "size", "name" };
+		const std::vector<QString> opts = { u"Newest First"_q, u"Oldest First"_q, u"Largest First"_q, u"Name (A-Z)"_q };
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Default Sort Order"_q),
+				.options = opts,
+				.initialSelection = 0,
+				.callback = [=](int idx) {
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.default_sort_by = vals[std::clamp(idx, 0, 3)];
+					*sortLabel = ToQ(next.default_sort_by);
+					SaveRuntimeWithToast(window, next, u"Sort order: "_q + ToQ(next.default_sort_by));
+				},
+			});
+		}));
+	});
+
+	Ui::AddSkip(container);
+	Ui::AddDivider(container);
+
+	// =========================================================================
+	// 7. Unified Centralized Logging & Trace Controls (Single Somethinggram.log)
+	// =========================================================================
+	Ui::AddSkip(container);
+	Ui::AddSubsectionTitle(container, rpl::single(u"Unified Centralized Logging (All Modules)"_q));
+
+	const auto logLvLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rt.hub().get_log_level()));
+	AddButtonWithLabel(
+		container, rpl::single(u"Centralized Log Level"_q), logLvLabel->value(),
+		st::settingsButton, { &st::menuIconInfo }
+	)->setClickedCallback([=] {
+		const std::vector<std::string> vals = { "TRACE", "DEBUG", "INFO", "WARN", "ERROR" };
+		const std::vector<QString> opts = { u"TRACE (All Events)"_q, u"DEBUG"_q, u"INFO"_q, u"WARN"_q, u"ERROR"_q };
+		const auto cur = ::TeleStream::TeleStreamRuntime::instance().hub().get_log_level();
+		int initIdx = 0;
+		for (int i = 0; i < int(vals.size()); ++i) if (vals[i] == cur) initIdx = i;
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Unified Centralized Log Level"_q),
+				.options = opts,
+				.initialSelection = initIdx,
+				.callback = [=](int idx) {
+					const auto chosen = vals[std::clamp(idx, 0, 4)];
+					::TeleStream::TeleStreamRuntime::instance().hub().set_log_level(chosen);
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.log_level = chosen;
+					*logLvLabel = ToQ(chosen);
+					SaveRuntimeWithToast(window, next, u"Centralized log level set to "_q + ToQ(chosen));
+				},
+			});
+		}));
+	});
+
+	AddButtonWithLabel(
+		container,
+		rpl::single(u"Unified Log File (All Somethinggram Modules)"_q),
+		rpl::single(ToQ(rt.hub().log_file_path())),
+		st::settingsButton,
+		{ &st::menuIconCopy }
+	)->setClickedCallback([=] {
+		const auto p = ToQ(::TeleStream::TeleStreamRuntime::instance().hub().log_file_path());
+		QGuiApplication::clipboard()->setText(p);
+		window->showToast(u"Copied unified log path: "_q + p);
 	});
 
 	Ui::AddSkip(container);
@@ -684,7 +1024,7 @@ void FillTeleStreamContent(
 
 void ShowTeleStreamBox(not_null<Window::Controller*> window) {
 	window->show(Box([=](not_null<Ui::GenericBox*> box) {
-		box->setTitle(rpl::single(u"TeleStream Engine"_q));
+		box->setTitle(rpl::single(u"Somethinggram Engine"_q));
 		box->setWidth(st::boxWideWidth);
 		box->addButton(rpl::single(u"Done"_q), [=] { box->closeBox(); });
 		FillTeleStreamContent(box->verticalLayout(), window);

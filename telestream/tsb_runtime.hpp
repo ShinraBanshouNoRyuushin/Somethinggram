@@ -91,6 +91,9 @@ public:
     // Batch-of-8 Fair-Share Upload Queue Orchestrator
     uint64_t enqueueUploadFile(const std::string& abs_path);
     std::vector<UploadQueueItem> snapshotUploadQueue() const;
+    void clearUploadQueue();
+    size_t retryFailedUploads();
+    std::vector<StreamTarget> snapshotStreamTargets() const;
     size_t sweepStagingCache();
 
     // Stream cache eviction stats

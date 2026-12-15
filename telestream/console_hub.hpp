@@ -21,6 +21,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #ifdef small
@@ -43,6 +46,7 @@ using json = nlohmann::json;
 struct ConsoleLine {
     std::string timestamp;
     std::string level;
+    std::string module;
     std::string message;
 };
 
@@ -74,50 +78,68 @@ public:
         shutdown();
     }
 
-    // v4.42.0 Perpetual Leak-Free Logging: idempotent clean flush & close (prevents truncated final JSONL lines)
+    // Rebind unified Somethinggram.log to the resolved application working directory
+    void set_unified_log_dir(const std::string& dir) {
+        if (dir.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string clean_dir = dir;
+        while (clean_dir.size() > 1 && (clean_dir.back() == '/' || clean_dir.back() == '\\')) {
+            clean_dir.pop_back();
+        }
+        if (clean_dir == log_dir_ && log_file_.is_open()) return;
+        std::string prev_path = log_file_path_;
+        if (log_file_.is_open()) {
+            log_file_.flush();
+            log_file_.close();
+        }
+        log_dir_ = clean_dir;
+        shutdown_called_ = false;
+        log_part_idx_ = 0;
+        log_bytes_written_ = 0;
+        init_disk_logs_locked();
+        // If we opened an early log in a different directory, merge its lines into the target unified log and remove the early file
+        if (!prev_path.empty() && prev_path != log_file_path_ && fs::exists(prev_path, ec)) {
+            std::ifstream prev_in(prev_path, std::ios::in);
+            if (prev_in && log_file_.is_open()) {
+                std::string buf((std::istreambuf_iterator<char>(prev_in)), std::istreambuf_iterator<char>());
+                if (!buf.empty()) {
+                    log_file_ << buf;
+                    log_file_.flush();
+                    log_bytes_written_ += buf.size();
+                }
+            }
+            prev_in.close();
+            fs::remove(prev_path, ec);
+        }
+    }
+
     void shutdown() {
         std::lock_guard<std::mutex> lk(mu_);
         if (shutdown_called_) return;
         shutdown_called_ = true;
-        if (trace_file_.is_open()) {
-            uint64_t seq = ++trace_seq_;
-            std::string ts = iso_now();
-            json rec = {
-                {"seq", seq},
-                {"level", "TRACE"},
-                {"timestamp", ts},
-                {"category", "lifecycle"},
-                {"event", "shutdown"},
-                {"fields", {{"log_rotations", log_part_idx_}, {"trace_rotations", trace_part_idx_}}}
-            };
-            std::string line = rec.dump() + "\n";
-            trace_file_ << line;
-            trace_bytes_written_ += line.size();
-            trace_file_.flush();
-            trace_file_.close();
-        }
         if (log_file_.is_open()) {
+            std::string ts = iso_now();
+            std::string line = "[" + ts + "] [INFO] [LIFECYCLE] Somethinggram unified logger shut down cleanly (rotations=" + std::to_string(log_part_idx_) + ").\n";
+            log_file_ << line;
+            log_bytes_written_ += line.size();
             log_file_.flush();
             log_file_.close();
         }
     }
 
-    // Allows tests or runtime config to tune rotation/retention ceilings
-    void configure_log_limits(uint64_t max_log_bytes, uint64_t max_trace_bytes, size_t max_retained_per_prefix,
+    void configure_log_limits(uint64_t max_log_bytes, uint64_t /*max_trace_bytes*/, size_t max_retained_per_prefix,
                               const std::string& custom_dir = "") {
         std::lock_guard<std::mutex> lk(mu_);
         max_log_bytes_ = std::max<uint64_t>(4096, max_log_bytes);
-        max_trace_bytes_ = std::max<uint64_t>(4096, max_trace_bytes);
         max_retained_files_ = std::max<size_t>(2, max_retained_per_prefix);
         if (!custom_dir.empty() && custom_dir != log_dir_) {
             if (log_file_.is_open()) { log_file_.flush(); log_file_.close(); }
-            if (trace_file_.is_open()) { trace_file_.flush(); trace_file_.close(); }
             log_dir_ = custom_dir;
             shutdown_called_ = false;
             log_part_idx_ = 0;
-            trace_part_idx_ = 0;
             log_bytes_written_ = 0;
-            trace_bytes_written_ = 0;
             init_disk_logs_locked();
         }
     }
@@ -126,16 +148,13 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return json{
             {"perpetual", true},
+            {"unified_single_log", true},
             {"log_level", min_level_name_},
             {"log_file_path", log_file_path_},
-            {"trace_file_path", trace_file_path_},
             {"log_bytes_written", log_bytes_written_},
-            {"trace_bytes_written", trace_bytes_written_},
             {"max_log_bytes", max_log_bytes_},
-            {"max_trace_bytes", max_trace_bytes_},
-            {"max_retained_files_per_prefix", max_retained_files_},
+            {"max_retained_files", max_retained_files_},
             {"log_rotations", log_part_idx_},
-            {"trace_rotations", trace_part_idx_},
             {"console_ring_size", lines_.size()},
             {"console_ring_cap", 1000}
         };
@@ -163,8 +182,32 @@ public:
     }
 
     std::string trace_file_path() const {
+        return log_file_path();
+    }
+
+    std::string read_unified_log(size_t max_bytes = 512 * 1024) const {
+        std::string path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = log_file_path_;
+        }
+        if (path.empty()) return {};
+        std::ifstream ifs(path, std::ios::in | std::ios::binary);
+        if (!ifs) return {};
+        ifs.seekg(0, std::ios::end);
+        auto sz = static_cast<size_t>(ifs.tellg());
+        if (sz > max_bytes) {
+            ifs.seekg(static_cast<std::streamoff>(sz - max_bytes), std::ios::beg);
+        } else {
+            ifs.seekg(0, std::ios::beg);
+        }
+        std::string out((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        return out;
+    }
+
+    void clear_console_ring() {
         std::lock_guard<std::mutex> lk(mu_);
-        return trace_file_path_;
+        lines_.clear();
     }
 
     static int level_rank(const std::string& lv) {
@@ -172,7 +215,7 @@ public:
         if (lv == "DEBUG") return 1;
         if (lv == "INFO")  return 2;
         if (lv == "WARN" || lv == "WARNING") return 3;
-        if (lv == "ERROR") return 4;
+        if (lv == "ERROR" || lv == "FATAL") return 4;
         return 2;
     }
 
@@ -195,7 +238,7 @@ public:
 
     void io_trace(const std::string& direction, const std::string& component,
                   const std::string& target, int64_t bytes, const json& extra = json::object()) {
-        if (min_level_rank_.load() > 0) return; // TRACE level
+        if (min_level_rank_.load() > 0) return;
         json f = extra.is_object() ? extra : json::object();
         f["dir"] = direction;
         f["component"] = component;
@@ -205,75 +248,79 @@ public:
     }
 
     void log(const std::string& level, const std::string& msg) {
+        log_module(level, "TSB", msg);
+    }
+
+    void log_module(const std::string& level, const std::string& module, const std::string& msg) {
         if (level_rank(level) < min_level_rank_.load()) return;
         std::string ts = iso_now();
+        std::string clean_msg = msg;
+        while (!clean_msg.empty() && (clean_msg.back() == '\n' || clean_msg.back() == '\r')) {
+            clean_msg.pop_back();
+        }
+        std::string mod = module.empty() ? "CORE" : module;
+        std::string formatted = "[" + ts + "] [" + level + "] [" + mod + "] " + clean_msg;
         std::function<void(const std::string&)> cb;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            lines_.push_back(ConsoleLine{ts, level, msg});
+            lines_.push_back(ConsoleLine{ts, level, mod, clean_msg});
             if (lines_.size() > 1000) lines_.pop_front();
             cb = broadcast_cb_;
             if (log_file_.is_open()) {
-                std::string lline = "[" + ts + "] [" + level + "] " + msg + "\n";
+                std::string lline = formatted + "\n";
                 maybe_rotate_log_locked(lline.size());
                 log_file_ << lline;
                 log_file_.flush();
                 log_bytes_written_ += lline.size();
             }
-            if (trace_file_.is_open()) {
-                uint64_t seq = ++trace_seq_;
-                json trec = {
-                    {"seq", seq},
-                    {"level", level},
-                    {"timestamp", ts},
-                    {"category", "log"},
-                    {"event", level},
-                    {"fields", {{"message", msg}}}
-                };
-                std::string tline = trec.dump() + "\n";
-                maybe_rotate_trace_locked(tline.size());
-                trace_file_ << tline;
-                trace_file_.flush();
-                trace_bytes_written_ += tline.size();
-            }
         }
 #ifndef _WIN32
-        std::fprintf(stderr, "[%s] [%s] %s\n", ts.c_str(), level.c_str(), msg.c_str());
+        std::fprintf(stderr, "%s\n", formatted.c_str());
 #else
         if (GetConsoleWindow() != nullptr) {
-            std::fprintf(stderr, "[%s] [%s] %s\n", ts.c_str(), level.c_str(), msg.c_str());
+            std::fprintf(stderr, "%s\n", formatted.c_str());
             std::fflush(stderr);
         }
 #endif
         if (cb) {
-            json j = {
-                {"type", "console_line"},
-                {"data", {{"timestamp", ts}, {"level", level}, {"message", msg}}}
-            };
-            cb(j.dump());
+            cb(formatted);
         }
     }
 
     void trace(const std::string& category, const std::string& event, const json& fields = json::object()) {
         if (min_level_rank_.load() > 0 && category != "lifecycle") return;
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!trace_file_.is_open()) return;
-        // Acquire seq & timestamp INSIDE mu_ so trace lines are 100% strictly monotonic across all threads!
         uint64_t seq = ++trace_seq_;
         std::string ts = iso_now();
         json rec = {
             {"seq", seq},
-            {"level", "TRACE"},
-            {"timestamp", ts},
             {"category", category},
             {"event", event},
             {"fields", fields}
         };
-        std::string tline = rec.dump() + "\n";
-        maybe_rotate_trace_locked(tline.size());
-        trace_file_ << tline;
-        trace_file_.flush();
-        trace_bytes_written_ += tline.size();
+        std::string formatted = "[" + ts + "] [TRACE] [" + category + "." + event + "] " + rec.dump();
+        std::lock_guard<std::mutex> lk(mu_);
+        lines_.push_back(ConsoleLine{ts, "TRACE", category + "." + event, rec.dump()});
+        if (lines_.size() > 1000) lines_.pop_front();
+        if (log_file_.is_open()) {
+            std::string lline = formatted + "\n";
+            maybe_rotate_log_locked(lline.size());
+            log_file_ << lline;
+            log_file_.flush();
+            log_bytes_written_ += lline.size();
+        }
+    }
+
+    std::vector<std::string> recent_lines(size_t max_lines = 200, const std::string& filter_level = "ALL") const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<std::string> out;
+        for (const auto& l : lines_) {
+            if (filter_level != "ALL" && l.level != filter_level) continue;
+            out.push_back("[" + l.timestamp + "] [" + l.level + "] [" + l.module + "] " + l.message);
+        }
+        if (out.size() > max_lines) {
+            out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(out.size() - max_lines));
+        }
+        return out;
     }
 
     json console_history_json(const std::string& since) const {
@@ -281,8 +328,8 @@ public:
         json arr = json::array();
         for (const auto& l : lines_) {
             if (!since.empty() && l.timestamp <= since) continue;
-            const std::string fmt_line = "[" + l.timestamp + "] [" + l.level + "] " + l.message;
-            arr.push_back({{"timestamp", l.timestamp}, {"level", l.level}, {"message", l.message}, {"text", fmt_line}, {"raw", fmt_line}, {"line", fmt_line}});
+            const std::string fmt_line = "[" + l.timestamp + "] [" + l.level + "] [" + l.module + "] " + l.message;
+            arr.push_back({{"timestamp", l.timestamp}, {"level", l.level}, {"module", l.module}, {"message", l.message}, {"text", fmt_line}, {"raw", fmt_line}, {"line", fmt_line}});
         }
         return json{{"lines", arr}, {"count", arr.size()}};
     }
@@ -370,9 +417,7 @@ public:
             {"active_playbacks", active_pb},
             {"uptime", uptime_str()},
             {"uptime_seconds", uptime_seconds()},
-            {"gc_runs", 0},
-            {"heap_objects", 0},
-            {"engine", "C++23 + TDLib"}
+            {"engine", "Somethinggram Native C++23 + MTProto"}
         };
     }
 
@@ -391,7 +436,7 @@ public:
             {"corrupted_logs", 0},
             {"total_checks", 1},
             {"server_restarts", 1},
-            {"summary", "All systems healthy (TDLib + disk logs active)"}
+            {"summary", "All systems healthy (Unified Somethinggram.log active)"}
         };
     }
 
@@ -418,40 +463,19 @@ private:
     void init_disk_logs_locked() {
         namespace fs = std::filesystem;
         std::error_code ec;
-        fs::create_directories(log_dir_, ec);
+        if (!log_dir_.empty() && log_dir_ != ".") {
+            fs::create_directories(log_dir_, ec);
+        }
         fs::create_directories("cache", ec);
 
-        auto now = std::chrono::system_clock::now();
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
-        std::time_t tt = std::chrono::system_clock::to_time_t(now);
-        std::tm tm_val{};
-#ifdef _WIN32
-        localtime_s(&tm_val, &tt);
-#else
-        localtime_r(&tt, &tm_val);
-#endif
-        char log_stem[128];
-        std::snprintf(log_stem, sizeof(log_stem),
-                      "telestreambot_log_%02d-%02d-%04d_%02d-%02d-%02d-%03d",
-                      tm_val.tm_mday, tm_val.tm_mon + 1, tm_val.tm_year + 1900,
-                      tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, static_cast<int>(ms.count()));
-        log_base_stem_ = log_dir_ + "/" + log_stem;
+        log_base_stem_ = (log_dir_.empty() || log_dir_ == ".")
+            ? "Somethinggram"
+            : (log_dir_ + "/Somethinggram");
         log_file_path_ = log_base_stem_ + ".log";
         log_file_.open(log_file_path_, std::ios::out | std::ios::app);
-        log_bytes_written_ = 0;
+        log_bytes_written_ = fs::exists(log_file_path_, ec) ? fs::file_size(log_file_path_, ec) : 0;
 
-        char trace_stem[128];
-        std::snprintf(trace_stem, sizeof(trace_stem),
-                      "tsb_trace_%04d-%02d-%02d_%02d-%02d-%02d",
-                      tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
-                      tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
-        trace_base_stem_ = log_dir_ + "/" + trace_stem;
-        trace_file_path_ = trace_base_stem_ + ".log";
-        trace_file_.open(trace_file_path_, std::ios::out | std::ios::app);
-        trace_bytes_written_ = 0;
-
-        prune_old_logs_locked("telestreambot_log_");
-        prune_old_logs_locked("tsb_trace_");
+        prune_old_logs_locked("Somethinggram_p");
     }
 
     void maybe_rotate_log_locked(size_t incoming_bytes) {
@@ -462,37 +486,26 @@ private:
         log_file_path_ = log_base_stem_ + "_p" + std::to_string(log_part_idx_) + ".log";
         log_file_.open(log_file_path_, std::ios::out | std::ios::app);
         log_bytes_written_ = 0;
-        prune_old_logs_locked("telestreambot_log_");
-    }
-
-    void maybe_rotate_trace_locked(size_t incoming_bytes) {
-        if (trace_bytes_written_ == 0 || trace_bytes_written_ + incoming_bytes <= max_trace_bytes_) return;
-        trace_file_.flush();
-        trace_file_.close();
-        ++trace_part_idx_;
-        trace_file_path_ = trace_base_stem_ + "_p" + std::to_string(trace_part_idx_) + ".log";
-        trace_file_.open(trace_file_path_, std::ios::out | std::ios::app);
-        trace_bytes_written_ = 0;
-        prune_old_logs_locked("tsb_trace_");
+        prune_old_logs_locked("Somethinggram_p");
     }
 
     void prune_old_logs_locked(const std::string& prefix) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        if (!fs::exists(log_dir_, ec)) return;
+        fs::path scan_dir = (log_dir_.empty() || log_dir_ == ".") ? fs::current_path(ec) : fs::path(log_dir_);
+        if (!fs::exists(scan_dir, ec)) return;
         struct Entry { fs::file_time_type mtime; fs::path p; };
         std::vector<Entry> matches;
-        for (const auto& e : fs::directory_iterator(log_dir_, ec)) {
+        for (const auto& e : fs::directory_iterator(scan_dir, ec)) {
             if (!e.is_regular_file(ec)) continue;
             std::string fn = e.path().filename().string();
             if (fn.rfind(prefix, 0) == 0 && fn.size() > 4 && fn.substr(fn.size() - 4) == ".log") {
                 std::string full = e.path().generic_string();
-                if (full == log_file_path_ || full == trace_file_path_) continue;
+                if (full == log_file_path_) continue;
                 auto mt = e.last_write_time(ec);
                 matches.push_back({mt, e.path()});
             }
         }
-        // Keep up to (max_retained_files_ - 1) historical files + the 1 active file = max_retained_files_ total
         size_t max_hist = (max_retained_files_ > 1) ? (max_retained_files_ - 1) : 1;
         if (matches.size() <= max_hist) return;
         std::sort(matches.begin(), matches.end(), [](const Entry& a, const Entry& b) {
@@ -505,7 +518,6 @@ private:
     }
 
     void run_startup_integrity_check() {
-        namespace fs = std::filesystem;
         json prev = json::object();
         {
             std::ifstream ifs("cache/integrity.json");
@@ -520,18 +532,15 @@ private:
         int server_restarts = prev.value("server_restarts", 0) + 1;
         int corrupted_logs = 0;
 
-        std::error_code ec;
-        if (fs::exists("logs", ec)) {
-            for (const auto& entry : fs::directory_iterator("logs", ec)) {
-                if (!entry.is_regular_file()) continue;
-                std::ifstream check_f(entry.path(), std::ios::binary);
-                if (!check_f) ++corrupted_logs;
-            }
+        if (!log_file_path_.empty()) {
+            std::ifstream check_f(log_file_path_, std::ios::binary);
+            if (!check_f) ++corrupted_logs;
         }
 
         json report = {
             {"db_status", "Healthy"},
             {"log_status", corrupted_logs == 0 ? "Healthy" : "Warning"},
+            {"unified_log_file", log_file_path_},
             {"last_check", iso_now()},
             {"db_recreations", prev.value("db_recreations", 0)},
             {"corruption_events", prev.value("corruption_events", 0)},
@@ -539,7 +548,7 @@ private:
             {"corrupted_logs", corrupted_logs},
             {"total_checks", total_checks},
             {"server_restarts", server_restarts},
-            {"summary", corrupted_logs == 0 ? "All systems healthy" : "Detected unreadable log files"}
+            {"summary", corrupted_logs == 0 ? "All systems healthy (Unified Somethinggram.log)" : "Detected unreadable unified log"}
         };
 
         std::ofstream ofs("cache/integrity.json", std::ios::out | std::ios::trunc);
@@ -586,21 +595,15 @@ private:
     std::unordered_map<std::string, PlaybackSession> sessions_;
     std::function<void(const std::string&)> broadcast_cb_;
     std::ofstream log_file_;
-    std::ofstream trace_file_;
-    std::string log_dir_ = "logs";
+    std::string log_dir_ = ".";
     std::string log_base_stem_;
-    std::string trace_base_stem_;
     std::string log_file_path_;
-    std::string trace_file_path_;
     uint64_t log_bytes_written_ = 0;
-    uint64_t trace_bytes_written_ = 0;
-    uint64_t max_log_bytes_ = 10ULL * 1024 * 1024;   // 10 MiB per log segment
-    uint64_t max_trace_bytes_ = 25ULL * 1024 * 1024; // 25 MiB per trace segment
-    size_t max_retained_files_ = 20;                 // Max 20 files per prefix (bounded disk, zero leak)
+    uint64_t max_log_bytes_ = 10ULL * 1024 * 1024;
+    size_t max_retained_files_ = 20;
     uint32_t log_part_idx_ = 0;
-    uint32_t trace_part_idx_ = 0;
     bool shutdown_called_ = false;
-    std::atomic<int> min_level_rank_{0}; // Default ALWAYS TRACE (0)
+    std::atomic<int> min_level_rank_{0};
     std::string min_level_name_ = "TRACE";
     std::atomic<uint64_t> trace_seq_{0};
     std::chrono::steady_clock::time_point start_time_;
