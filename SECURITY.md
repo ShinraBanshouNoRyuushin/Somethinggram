@@ -1,4 +1,4 @@
-# Security & Privacy Policy — Telegram-Client-Telestream
+# Security & Privacy Policy — Somethinggram
 
 ## Defense-in-Depth Security Model
 1. **Telegram Native MTProto 2.0 & Encrypted Local Storage:** Preserves 100% of official `telegramdesktop/tdesktop`'s cryptographic stack (2048-bit DH, AES-256-IGE, SHA-256, Perfect Forward Secrecy, Secret Chats, encrypted `tdata`, and Passcode Lock).

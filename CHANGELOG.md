@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **TeleStream Bot** are documented in this file.
+All notable changes to **Somethinggram** are documented in this file.
 
 ## [v4.44.0] - 2026-12-04
 

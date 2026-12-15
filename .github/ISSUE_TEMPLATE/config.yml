@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability (Private Advisory)
-    url: https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/security/advisories/new
+    url: https://github.com/ShinraBanshouNoRyuushin/Somethinggram/security/advisories/new
     about: Privately report security vulnerabilities instead of opening a public issue.
   - name: Latest Verified Releases
-    url: https://github.com/ShinraBanshouNoRyuushin/TeleStreamBot/releases/latest
+    url: https://github.com/ShinraBanshouNoRyuushin/Somethinggram/releases/latest
     about: Download the latest permanent release and LBBDSA verification bundle.
