@@ -22,6 +22,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #ifdef small
 #undef small
 #endif
@@ -31,7 +32,6 @@
 #ifdef max
 #undef max
 #endif
-#include <psapi.h>
 #else
 #include <unistd.h>
 #endif

@@ -17,6 +17,18 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#ifdef small
+#undef small
+#endif
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+#endif
+
 namespace TeleStream {
 
 struct UploadQueueItem {

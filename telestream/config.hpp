@@ -589,7 +589,17 @@ struct AppConfig {
         }
 
         auto get_str = [&](const char* key, const std::string& def = "") -> std::string {
+#ifdef _WIN32
+            char* ev_buf = nullptr;
+            size_t ev_len = 0;
+            if (_dupenv_s(&ev_buf, &ev_len, key) == 0 && ev_buf != nullptr) {
+                std::string ev_val = trim_copy(ev_buf);
+                std::free(ev_buf);
+                if (!ev_val.empty()) return ev_val;
+            }
+#else
             if (const char* ev = std::getenv(key); ev && *ev) return trim_copy(ev);
+#endif
             auto it = env_map.find(key);
             if (it != env_map.end() && !it->second.empty()) return it->second;
             return def;

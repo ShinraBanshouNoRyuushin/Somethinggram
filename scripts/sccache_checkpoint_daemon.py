@@ -321,7 +321,7 @@ def resolve_best_prefix(prefix: str, release_tag: str, repo: Optional[str]) -> s
             mp = os.path.join(td, f"{cand}-manifest.json")
             if r.returncode == 0 and os.path.isfile(mp):
                 try:
-                    cnt = int(json.load(open(mp, encoding="utf-8")).get("object_count", 0))
+                    mdata = json.load(open(mp, encoding="utf-8")); cnt = int(mdata.get("file_count", mdata.get("object_count", 0)))
                     if cnt > best_cnt:
                         best_cnt = cnt
                         best_pref = cand
