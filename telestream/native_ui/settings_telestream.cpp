@@ -492,7 +492,7 @@ void FillTeleStreamContent(
 		rpl::single(u"Multi-File Upload Mode"_q),
 		multiModeLabel->value(),
 		st::settingsButton,
-		{ &st::menuIconFolder }
+		{ &st::menuIconManage }
 	)->setClickedCallback([=] {
 		const std::vector<std::string> vals = { "album", "individual" };
 		const std::vector<QString> opts = { u"Album (Batch-of-8 Grouped)"_q, u"Individual Messages"_q };
@@ -597,7 +597,7 @@ void FillTeleStreamContent(
 		rpl::single(u"MTProto Rate-Limit Mode"_q),
 		rateModeLabel->value(),
 		st::settingsButton,
-		{ &st::menuIconSpeed }
+		{ &st::menuIconManage }
 	)->setClickedCallback([=] {
 		const std::vector<std::string> vals = { "adaptive", "strict", "unlimited" };
 		const std::vector<QString> opts = {
@@ -712,7 +712,7 @@ void FillTeleStreamContent(
 		rpl::single(u"Stream Chunk Size & Prefetch Read-Ahead"_q),
 		chunkLabel->value(),
 		st::settingsButton,
-		{ &st::menuIconVideo }
+		{ &st::menuIconManage }
 	)->setClickedCallback([=] {
 		const std::vector<std::pair<int, int>> presets = { {256, 2}, {512, 4}, {1024, 6}, {2048, 8} };
 		const std::vector<QString> opts = {
@@ -787,7 +787,7 @@ void FillTeleStreamContent(
 		rpl::single(u"Active Loopback Streams Monitor"_q),
 		rpl::single(u"%1 active"_q.arg(int(rt.streamTargetCount()))),
 		st::settingsButton,
-		{ &st::menuIconPlay }
+		{ &st::menuIconManage }
 	)->setClickedCallback([=] {
 		window->show(Box(ShowActiveStreamsBox, window));
 	});
@@ -951,7 +951,7 @@ void FillTeleStreamContent(
 		ToQ(rs.default_sort_by.empty() ? "newest" : rs.default_sort_by));
 	AddButtonWithLabel(
 		container, rpl::single(u"Default Sort Order"_q), sortLabel->value(),
-		st::settingsButton, { &st::menuIconOrder }
+		st::settingsButton, { &st::menuIconReorder }
 	)->setClickedCallback([=] {
 		const std::vector<std::string> vals = { "newest", "oldest", "size", "name" };
 		const std::vector<QString> opts = { u"Newest First"_q, u"Oldest First"_q, u"Largest First"_q, u"Name (A-Z)"_q };
