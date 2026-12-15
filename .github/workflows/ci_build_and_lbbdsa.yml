@@ -207,6 +207,43 @@ jobs:
         run: |
           $interval = "${{ inputs.checkpoint_interval_minutes || '1' }}"
           $outDir = Join-Path $env:TBUILD 'tdesktop\out'
+          # === 4-STEP INTEGRATION GATE: Compile modified/added targets FIRST (ninja -k 0) ===
+          Write-Host '=== [GATE 1/2] Modified-Files-First Compilation Check (ninja -k 0) ===' -ForegroundColor Cyan
+          $ninjaFile = if (Test-Path (Join-Path $outDir 'build-Release.ninja')) { 'build-Release.ninja' } else { 'build.ninja' }
+          $modifiedPatterns = @(
+            'SourceFiles/telestream/',
+            'SourceFiles/main.cpp.obj',
+            'SourceFiles/core/sandbox.cpp.obj',
+            'SourceFiles/settings/sections/settings_main.cpp.obj',
+            'SourceFiles/window/window_main_menu.cpp.obj',
+            'SourceFiles/history/view/history_view_context_menu.cpp.obj',
+            'SourceFiles/storage/file_upload.cpp.obj',
+            'SourceFiles/settings/sections/settings_telestream.cpp.obj'
+          )
+          $allTargets = & ninja -C "$outDir" -f $ninjaFile -t targets all | ForEach-Object { ($_ -split ':')[0].Trim() }
+          $gateTargets = @()
+          foreach ($t in $allTargets) {
+            if ($t -eq 'lib_telestream') { $gateTargets += $t; continue }
+            foreach ($p in $modifiedPatterns) {
+              if ($t.EndsWith($p) -or ($p.EndsWith('/') -and $t.Contains($p) -and $t.EndsWith('.obj'))) {
+                $gateTargets += $t
+                break
+              }
+            }
+          }
+          $gateTargets = $gateTargets | Sort-Object -Unique
+          Write-Host "[GATE 1/2] Ninja file: $ninjaFile | Resolved $($gateTargets.Count) modified/added targets:" -ForegroundColor Cyan
+          $gateTargets | ForEach-Object { Write-Host "  - $_" }
+          if ($gateTargets.Count -gt 0) {
+            & ninja -C "$outDir" -f $ninjaFile -k 0 @gateTargets
+            $gateRc = $LASTEXITCODE
+            if ($gateRc -ne 0) {
+              Write-Host '=== [GATE 1/2 FAILED] Modified source files have compilation errors (all surfaced via -k 0). Halting before full build. ===' -ForegroundColor Red
+              sccache --show-stats
+              exit $gateRc
+            }
+            Write-Host '=== [GATE 1/2 PASSED] 0 errors across all modified/added source files! Proceeding to [GATE 2/2] Full Project Compilation ===' -ForegroundColor Green
+          }
           python scripts/sccache_checkpoint_daemon.py run `
             --cache-dir "C:\sccache_dir" `
             --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `

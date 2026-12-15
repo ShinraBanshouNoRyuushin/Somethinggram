@@ -224,6 +224,10 @@ def upload_snapshot(
             f"to '{release_tag}' in {dt:.1f}s.",
             flush=True,
         )
+        try:
+            refresh_master_vault_body(release_tag, repo)
+        except Exception as _exc:
+            print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: refresh_master_vault_body failed: {_exc}", flush=True)
         return True, count
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

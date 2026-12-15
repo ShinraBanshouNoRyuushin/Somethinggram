@@ -51,7 +51,7 @@ void SaveRuntimeWithToast(
 		const QString &okMessage) {
 	tsb::RuntimeSettings saved{};
 	std::string err;
-	if (TeleStream::TeleStreamRuntime::instance().config().save_runtime(next, saved, err)) {
+	if (::TeleStream::TeleStreamRuntime::instance().config().save_runtime(next, saved, err)) {
 		window->showToast(okMessage);
 	} else {
 		window->showToast(u"TeleStream save failed: "_q + ToQ(err));
@@ -64,7 +64,7 @@ void ShowUploadQueueBox(not_null<Ui::GenericBox*> box) {
 	box->addButton(rpl::single(u"Close"_q), [=] { box->closeBox(); });
 
 	const auto container = box->verticalLayout();
-	auto &rt = TeleStream::TeleStreamRuntime::instance();
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 	const auto items = rt.snapshotUploadQueue();
 
 	Ui::AddSkip(container);
@@ -105,7 +105,7 @@ void ShowConsoleHubBox(
 	box->setTitle(rpl::single(u"TeleStream Live Console & Trace Hub"_q));
 	box->setWidth(st::boxWideWidth);
 
-	auto &rt = TeleStream::TeleStreamRuntime::instance();
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 	const auto lines = rt.recentLogLines(80);
 	QString joined;
 	for (const auto &l : lines) {
@@ -205,7 +205,7 @@ Type TeleStreamId() {
 void FillTeleStreamContent(
 		not_null<Ui::VerticalLayout*> container,
 		not_null<Window::Controller*> window) {
-	auto &rt = TeleStream::TeleStreamRuntime::instance();
+	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 	auto rs = rt.config().get_runtime();
 
 	// =========================================================================
@@ -218,8 +218,8 @@ void FillTeleStreamContent(
 		container,
 		rpl::single(u"Engine & Vessel"_q),
 		rpl::single(u"v%1 (Telegram %2)"_q
-			.arg(ToQ(std::string(TeleStream::kVersionString)))
-			.arg(ToQ(std::string(TeleStream::kUpstreamTag)))),
+			.arg(ToQ(std::string(::TeleStream::kVersionString)))
+			.arg(ToQ(std::string(::TeleStream::kUpstreamTag)))),
 		st::settingsButton,
 		{ &st::menuIconPowerUsage }
 	)->setClickedCallback([=] {
@@ -242,7 +242,7 @@ void FillTeleStreamContent(
 		st::settingsButton,
 		{ &st::menuIconCopy }
 	)->setClickedCallback([=] {
-		const auto tok = ToQ(TeleStream::TeleStreamRuntime::instance().sessionToken());
+		const auto tok = ToQ(::TeleStream::TeleStreamRuntime::instance().sessionToken());
 		QGuiApplication::clipboard()->setText(tok);
 		window->showToast(u"Copied 256-bit Zero-Trust session token to clipboard"_q);
 	});
@@ -288,7 +288,7 @@ void FillTeleStreamContent(
 			u"8 slots (Full Batch-of-8)"_q,
 		};
 		const int currentIdx = std::clamp(
-			TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads() - 1,
+			::TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads() - 1,
 			0,
 			7);
 		window->show(Box([=](not_null<Ui::GenericBox*> box) {
@@ -297,7 +297,7 @@ void FillTeleStreamContent(
 				.options = options,
 				.initialSelection = currentIdx,
 				.callback = [=](int idx) {
-					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					next.max_concurrent_uploads = std::clamp(idx + 1, 1, 8);
 					*slotsLabel = u"%1 slots"_q.arg(next.max_concurrent_uploads);
 					SaveRuntimeWithToast(
@@ -317,7 +317,7 @@ void FillTeleStreamContent(
 	)->toggleOn(rpl::single(rt.isFairShare32MiBEnabled())
 	)->toggledChanges(
 	) | rpl::on_next([=](bool enabled) {
-		TeleStream::TeleStreamRuntime::instance().setFairShare32MiBEnabled(enabled);
+		::TeleStream::TeleStreamRuntime::instance().setFairShare32MiBEnabled(enabled);
 		window->showToast(enabled
 			? u"32 MiB Fair-Share MTProto Upload Pipeline ENABLED"_q
 			: u"Reverted to stock 1 MiB/session MTProto upload budget"_q);
@@ -331,7 +331,7 @@ void FillTeleStreamContent(
 	)->toggleOn(rpl::single(rs.upload_cross_group_pipeline)
 	)->toggledChanges(
 	) | rpl::on_next([=](bool enabled) {
-		auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		next.upload_cross_group_pipeline = enabled;
 		SaveRuntimeWithToast(
 			window,
@@ -347,7 +347,7 @@ void FillTeleStreamContent(
 	)->toggleOn(rpl::single(rs.upload_staggered_hybrid)
 	)->toggledChanges(
 	) | rpl::on_next([=](bool enabled) {
-		auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		next.upload_staggered_hybrid = enabled;
 		SaveRuntimeWithToast(
 			window,
@@ -368,7 +368,7 @@ void FillTeleStreamContent(
 		const std::vector<QString> opts = {
 			u"5 seconds"_q, u"15 seconds (Default)"_q, u"30 seconds"_q, u"60 seconds"_q
 		};
-		const auto cur = TeleStream::TeleStreamRuntime::instance().config().get_runtime().upload_retry_interval_sec;
+		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().upload_retry_interval_sec;
 		int initIdx = 1;
 		for (int i = 0; i < int(vals.size()); ++i) {
 			if (vals[i] == cur) initIdx = i;
@@ -379,7 +379,7 @@ void FillTeleStreamContent(
 				.options = opts,
 				.initialSelection = initIdx,
 				.callback = [=](int idx) {
-					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					next.upload_retry_interval_sec = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
 					*retryLabel = u"%1s"_q.arg(next.upload_retry_interval_sec);
 					SaveRuntimeWithToast(
@@ -402,7 +402,7 @@ void FillTeleStreamContent(
 			u"Select Files for TeleStream Batch-of-8 Queue"_q);
 		if (files.isEmpty()) return;
 		for (const auto &f : files) {
-			TeleStream::TeleStreamRuntime::instance().enqueueUploadFile(f.toUtf8().toStdString());
+			::TeleStream::TeleStreamRuntime::instance().enqueueUploadFile(f.toUtf8().toStdString());
 		}
 		window->showToast(u"Queued %1 file(s) into TeleStream Batch-of-8 orchestrator"_q.arg(files.size()));
 	});
@@ -423,7 +423,7 @@ void FillTeleStreamContent(
 		st::settingsButton,
 		{ &st::menuIconDelete }
 	)->setClickedCallback([=] {
-		const auto removed = TeleStream::TeleStreamRuntime::instance().sweepStagingCache();
+		const auto removed = ::TeleStream::TeleStreamRuntime::instance().sweepStagingCache();
 		window->showToast(u"Swept %1 orphaned staging cache entry(s)"_q.arg(int(removed)));
 	});
 
@@ -449,7 +449,7 @@ void FillTeleStreamContent(
 	)->toggleOn(rpl::single(rt.isLoopbackServerRunning())
 	)->toggledChanges(
 	) | rpl::on_next([=](bool enabled) {
-		auto &runtime = TeleStream::TeleStreamRuntime::instance();
+		auto &runtime = ::TeleStream::TeleStreamRuntime::instance();
 		if (enabled) {
 			runtime.startLoopbackServer();
 		} else {
@@ -475,7 +475,7 @@ void FillTeleStreamContent(
 		st::settingsButton,
 		{ &st::menuIconCopy }
 	)->setClickedCallback([=] {
-		auto &runtime = TeleStream::TeleStreamRuntime::instance();
+		auto &runtime = ::TeleStream::TeleStreamRuntime::instance();
 		if (!runtime.isLoopbackServerRunning()) {
 			window->showToast(u"Loopback Streaming Server is currently stopped"_q);
 			return;
@@ -498,7 +498,7 @@ void FillTeleStreamContent(
 		const std::vector<QString> opts = {
 			u"30 seconds"_q, u"60 seconds (Default)"_q, u"5 minutes (300s)"_q, u"15 minutes (900s)"_q, u"1 hour (3600s)"_q
 		};
-		const auto cur = TeleStream::TeleStreamRuntime::instance().config().get_runtime().stream_max_cache_seconds;
+		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().stream_max_cache_seconds;
 		int initIdx = 1;
 		for (int i = 0; i < int(vals.size()); ++i) {
 			if (vals[i] == cur) initIdx = i;
@@ -509,7 +509,7 @@ void FillTeleStreamContent(
 				.options = opts,
 				.initialSelection = initIdx,
 				.callback = [=](int idx) {
-					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					next.stream_max_cache_seconds = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
 					*ttlLabel = u"%1s"_q.arg(next.stream_max_cache_seconds);
 					SaveRuntimeWithToast(
@@ -527,7 +527,7 @@ void FillTeleStreamContent(
 		st::settingsButton,
 		{ &st::menuIconDelete }
 	)->setClickedCallback([=] {
-		const auto removed = TeleStream::TeleStreamRuntime::instance().evictExpiredStreamCaches();
+		const auto removed = ::TeleStream::TeleStreamRuntime::instance().evictExpiredStreamCaches();
 		window->showToast(u"Evicted %1 expired stream cache file(s)"_q.arg(int(removed)));
 	});
 
@@ -554,8 +554,8 @@ void FillTeleStreamContent(
 		opts.push_back(u"System Default (auto)"_q);
 		ids.push_back("auto");
 		const auto curVal = isUpload
-			? TeleStream::TeleStreamRuntime::instance().config().get_runtime().net_iface_upload
-			: TeleStream::TeleStreamRuntime::instance().config().get_runtime().net_iface_download;
+			? ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().net_iface_upload
+			: ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().net_iface_download;
 		int initIdx = 0;
 		for (const auto &nic : ifaces) {
 			if (nic.is_loopback) continue;
@@ -578,7 +578,7 @@ void FillTeleStreamContent(
 				.initialSelection = initIdx,
 				.callback = [=](int idx) {
 					const auto chosen = ids[std::clamp(idx, 0, int(ids.size()) - 1)];
-					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					if (isUpload) {
 						next.net_iface_upload = chosen;
 						*upNicLabel = ToQ(chosen);
@@ -590,7 +590,7 @@ void FillTeleStreamContent(
 						window,
 						next,
 						(isUpload ? u"Upload NIC: "_q : u"Download NIC: "_q) + ToQ(chosen));
-					TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
+					::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
 				},
 			});
 		}));
@@ -620,7 +620,7 @@ void FillTeleStreamContent(
 	)->toggleOn(rpl::single(rs.mtu_auto_fix_enabled)
 	)->toggledChanges(
 	) | rpl::on_next([=](bool enabled) {
-		auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		next.mtu_auto_fix_enabled = enabled;
 		SaveRuntimeWithToast(
 			window,
@@ -646,7 +646,7 @@ void FillTeleStreamContent(
 			u"1400 (Safe Tunnel)"_q,
 			u"1280 (IPv6 Minimum)"_q,
 		};
-		const auto cur = TeleStream::TeleStreamRuntime::instance().config().get_runtime().mtu_target_value;
+		const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().mtu_target_value;
 		int initIdx = 0;
 		for (int i = 0; i < int(vals.size()); ++i) {
 			if (vals[i] == cur) initIdx = i;
@@ -657,7 +657,7 @@ void FillTeleStreamContent(
 				.options = opts,
 				.initialSelection = initIdx,
 				.callback = [=](int idx) {
-					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					next.mtu_target_value = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
 					*mtuLabel = u"%1 bytes"_q.arg(next.mtu_target_value);
 					SaveRuntimeWithToast(
@@ -675,7 +675,7 @@ void FillTeleStreamContent(
 		st::settingsButton,
 		{ &st::menuIconFactcheck }
 	)->setClickedCallback([=] {
-		const auto res = TeleStream::TeleStreamRuntime::instance().applyMtuNow();
+		const auto res = ::TeleStream::TeleStreamRuntime::instance().applyMtuNow();
 		window->showToast(ToQ(res.detail));
 	});
 
@@ -696,7 +696,7 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 		g_shortcutFilter = new TeleStreamShortcutFilter(app.get());
 		app->installEventFilter(g_shortcutFilter);
 	}
-	if (TeleStream::TeleStreamRuntime::instance().showPanelOnStart()) {
+	if (::TeleStream::TeleStreamRuntime::instance().showPanelOnStart()) {
 		QTimer::singleShot(1200, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
 				if (const auto session = window->sessionController()) {
