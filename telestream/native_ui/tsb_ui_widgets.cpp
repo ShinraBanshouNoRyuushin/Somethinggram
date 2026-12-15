@@ -23,7 +23,10 @@ Interactive Upload Queue Box, Docked Special Messages Panel, Search/Filter Strip
 
 #include "telestream/tsb_runtime.hpp"
 
+#include <QtCore/QCoreApplication>
 #include <QtGui/QFont>
+#include <QtGui/QResizeEvent>
+#include <QtWidgets/QLineEdit>
 #include <QtGui/QFontMetrics>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>

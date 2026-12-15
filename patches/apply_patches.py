@@ -892,7 +892,11 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
     if li_cpp.exists():
         litxt = li_cpp.read_text(encoding='utf-8')
         if 'TSB_CLOUD_LANGPACK_BRAND_FILTER' not in litxt:
-            old_av = 'void Instance::applyValue(const QByteArray &key, const QByteArray &value) {\n\t_nonDefaultValues[key] = value;'
+            old_av = (
+                'void Instance::applyValue(const QByteArray &key, const QByteArray &value) {\n'
+                '\t_nonDefaultValues[key] = value;\n'
+                '\tParseKeyValue(key, value, [&]('
+            )
             new_av = (
                 'void Instance::applyValue(const QByteArray &key, const QByteArray &value) {\n'
                 '\t// [TSB_CLOUD_LANGPACK_BRAND_FILTER] Prevent Telegram cloud langpack from overwriting Somethinggram branding\n'
@@ -900,11 +904,11 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
                 '\tif (filteredValue.contains("Telegram Desktop")) {\n'
                 '\t\tfilteredValue.replace("Telegram Desktop", "Somethinggram");\n'
                 '\t}\n'
-                '\t_nonDefaultValues[key] = filteredValue;'
+                '\t_nonDefaultValues[key] = filteredValue;\n'
+                '\tParseKeyValue(key, filteredValue, [&]('
             )
             assert old_av in litxt, 'Missing applyValue anchor in lang_instance.cpp'
             litxt = litxt.replace(old_av, new_av, 1)
-            litxt = litxt.replace('ParseKeyValue(key, value, [&](', 'ParseKeyValue(key, filteredValue, [&](', 1)
             li_cpp.write_text(litxt, encoding='utf-8')
             print('[OK] Wired runtime cloud langpack brand filter into lang/lang_instance.cpp')
 
