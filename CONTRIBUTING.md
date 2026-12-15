@@ -1,6 +1,6 @@
-# Contributing to TeleStream Bot
+# Contributing to Somethinggram
 
-Thank you for your interest in contributing to **TeleStream Bot**!
+Thank you for your interest in contributing to **Somethinggram**!
 
 ## Development & Verification Principles
 

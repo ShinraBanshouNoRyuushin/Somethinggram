@@ -1,0 +1,437 @@
+name: Somethinggram CI, Security Audit & LBBDSA (Win64)
+
+on:
+  push:
+    branches: [Master]
+  pull_request:
+    branches: [Master]
+  workflow_dispatch:
+    inputs:
+      checkpoint_interval_minutes:
+        description: 'Minute interval for live rolling sccache backup (default: 1)'
+        required: false
+        default: '1'
+        type: string
+      bug_fix_only:
+        description: 'Run [GATE 1/2] + [GATE 1.5/2] error-catch check only (skip full link & release)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+  checks: read
+
+concurrency:
+  group: telestream-client-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
+jobs:
+  build_and_lbbdsa:
+    name: Build Hardened Win64 Client + LBBDSA Verification
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout Telegram-Client-Telestream
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12 (Node 24 native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Windows VM Disk Guard on C:\ (>= 45 GB, 60s ETA)
+        shell: pwsh
+        run: python scripts/step_eta.py --step "Windows VM Disk Guard (C:)" --est-sec 90 -- pwsh -NoProfile -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 45 -CriticalMinGb 15
+
+      - name: Resolve pinned upstream metadata & CACHE_KEY (60s ETA)
+        id: meta
+        shell: pwsh
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_resolve_meta.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
+          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
+          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
+          Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$($u.version)" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "windows_sdk=$($u.windows_sdk)" >> $env:GITHUB_OUTPUT
+          Write-Output "msvc_toolset=$($u.msvc_toolset)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
+          Write-Host "[OK] Resolved CACHE_KEY=$cacheKey"
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Resolve metadata & CACHE_KEY" --est-sec 10 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Verify permanent tdesktop-libs-cache availability (60s ETA)
+        id: cache_check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_verify_cache.ps1'
+          @'
+          $ErrorActionPreference = 'Continue'
+          $assets = gh release view '${{ steps.meta.outputs.cache_release_tag }}' --json assets --jq '.assets[].name' 2>$null
+          if ($LASTEXITCODE -eq 0 -and ($assets -match '${{ steps.meta.outputs.cache_key }}-final\.sha256')) {
+            Write-Output 'ready=true' >> $env:GITHUB_OUTPUT
+            Write-Host '[OK] Permanent tdesktop-libs-cache is ready: ${{ steps.meta.outputs.cache_key }}'
+          } else {
+            Write-Output 'ready=false' >> $env:GITHUB_OUTPUT
+            Write-Host '[INFO] Permanent tdesktop-libs-cache not yet published.'
+          }
+          exit 0
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Verify tdesktop-libs-cache" --est-sec 15 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Validate overlay scripts, shim & security header (60s ETA)
+        shell: pwsh
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_validate_overlay.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile patches/apply_patches.py scripts/step_eta.py scripts/sccache_checkpoint_daemon.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path patches/pch_to_fi_shim.cmake)) { throw 'Missing patches/pch_to_fi_shim.cmake' }
+          $hdr = Get-Content telestream/tsb_security.hpp -Raw
+          if ($hdr -notmatch 'kLoopbackBindAddress = "127\.0\.0\.1"' -or $hdr -notmatch 'kAllowNonLoopbackBind = false') {
+            throw 'Security invariant violation in telestream/tsb_security.hpp'
+          }
+          Get-ChildItem -Path scripts -Filter '*.ps1' | ForEach-Object {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) {
+              $msg = ($errs | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join '; '
+              throw "PowerShell syntax error in $($_.Name): $msg"
+            }
+          }
+          Write-Host '[OK] Overlay patcher, PCH-to-/FI shim, checkpoint daemon, scripts/*.ps1 AST & security invariants verified.'
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Validate overlay & security header" --est-sec 10 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Restore sccache MSVC compiler cache (Actions Cache)
+        if: steps.cache_check.outputs.ready == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\sccache_dir
+          key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
+          restore-keys: |
+            sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-
+            sccache-fi-${{ steps.meta.outputs.cache_key }}-
+
+      - name: Restore newer sccache checkpoint from permanent Pre-Release (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/step_eta.py --step "Restore Telegram-modified sccache Pre-Release (with clean baseline fallback)" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
+
+      - name: Install native sccache binary (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_install_sccache.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $scDir = 'C:\sccache_bin'
+          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='TeleStreamBot-CI'}
+          $asset = $rel.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc\.zip$' } | Select-Object -First 1
+          $zipPath = Join-Path $env:RUNNER_TEMP 'sccache.zip'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $scDir -Force
+          $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.Directory.FullName
+          Write-Output 'SCCACHE_DIR=C:\sccache_dir' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_CACHE_SIZE=6G' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_IDLE_TIMEOUT=0' >> $env:GITHUB_ENV
+          Write-Host "[OK] Installed sccache at $($exe.FullName)"
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Install native sccache" --est-sec 20 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Initialize native MSVC x64 environment (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        run: python scripts/step_eta.py --step "Initialize MSVC x64 env" --est-sec 15 -- pwsh -NoProfile -File scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
+
+      - name: Hydrate permanent tdesktop-libs-cache & apply TeleStream overlay (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'step_hydrate_libs.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $key = '${{ steps.meta.outputs.cache_key }}'
+          gh release download '${{ steps.meta.outputs.cache_release_tag }}' --pattern "$key-final.*" --dir $dlDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $firstPart = Get-ChildItem $dlDir -Filter "$key-final.7z.001" | Select-Object -First 1
+          7z x -y "-o$tbuild" $firstPart.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $dlDir -Recurse -Force
+          git clone --depth 1 --branch '${{ steps.meta.outputs.upstream_tag }}' --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+          Write-Host "[OK] Hydrated tdesktop-libs-cache & applied TeleStream overlay in $tbuild"
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Hydrate libs cache & clone tdesktop" --est-sec 180 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Configure hardened Release Telegram.exe (PCH-to-/FI shim, 60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          if ($env:TDESKTOP_API_ID -and $env:TDESKTOP_API_HASH) {
+            Write-Host "[OK] Using encrypted repository secrets TDESKTOP_API_ID & TDESKTOP_API_HASH for Somethinggram API identity."
+            $apiFlags = "-D TDESKTOP_API_ID=$($env:TDESKTOP_API_ID) -D TDESKTOP_API_HASH=$($env:TDESKTOP_API_HASH)"
+          } else {
+            Write-Host "[WARN] TDESKTOP_API_ID/HASH secrets not set; falling back to TDESKTOP_API_TEST=ON"
+            $apiFlags = "-D TDESKTOP_API_TEST=ON"
+          }
+          $batPath = Join-Path $env:RUNNER_TEMP 'step_configure_tdesktop.bat'
+          @"
+          @echo off
+          cd /d "$($env:TBUILD)\tdesktop\Telegram" || exit /b 1
+          call configure.bat -G "Ninja Multi-Config" $apiFlags -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$($env:GITHUB_WORKSPACE)\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          "@ | Set-Content -Path $batPath -Encoding ASCII
+          python scripts/step_eta.py --step "Configure tdesktop (CMake + PCH-to-/FI)" --est-sec 120 -- cmd /c $batPath
+
+      - name: Compile hardened Release Telegram.exe (1-Min Live Backup + 60s ETA)
+        if: steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $interval = "${{ inputs.checkpoint_interval_minutes || '1' }}"
+          $outDir = Join-Path $env:TBUILD 'tdesktop\out'
+          # === 4-STEP INTEGRATION GATE: Compile modified/added targets FIRST (ninja -k 0) ===
+          Write-Host '=== [GATE 1/2] Modified-Files-First Compilation Check (ninja -k 0) ===' -ForegroundColor Cyan
+          $ninjaFile = if (Test-Path (Join-Path $outDir 'build-Release.ninja')) { 'build-Release.ninja' } else { 'build.ninja' }
+          $modifiedPatterns = @(
+            'SourceFiles/telestream/',
+            'SourceFiles/main.cpp.obj',
+            'SourceFiles/logs.cpp.obj',
+            'SourceFiles/core/sandbox.cpp.obj',
+            'SourceFiles/settings/sections/settings_main.cpp.obj',
+            'SourceFiles/window/window_main_menu.cpp.obj',
+            'SourceFiles/history/view/history_view_context_menu.cpp.obj',
+            'SourceFiles/storage/file_upload.cpp.obj',
+            'SourceFiles/settings/sections/settings_telestream.cpp.obj'
+          )
+          $allTargets = & ninja -C "$outDir" -f $ninjaFile -t targets all | ForEach-Object { ($_ -split ':')[0].Trim() }
+          $gateTargets = @()
+          foreach ($t in $allTargets) {
+            if ($t -eq 'lib_telestream') { $gateTargets += $t; continue }
+            foreach ($p in $modifiedPatterns) {
+              if ($t.EndsWith($p) -or ($p.EndsWith('/') -and $t.Contains($p) -and $t.EndsWith('.obj'))) {
+                $gateTargets += $t
+                break
+              }
+            }
+          }
+          $gateTargets = $gateTargets | Sort-Object -Unique
+          Write-Host "[GATE 1/2] Ninja file: $ninjaFile | Resolved $($gateTargets.Count) modified/added targets:" -ForegroundColor Cyan
+          $gateTargets | ForEach-Object { Write-Host "  - $_" }
+          if ($gateTargets.Count -gt 0) {
+            & ninja -C "$outDir" -f $ninjaFile -k 0 @gateTargets
+            $gateRc = $LASTEXITCODE
+            if ($gateRc -ne 0) {
+              Write-Host '=== [GATE 1/2 FAILED] Modified source files have compilation errors (all surfaced via -k 0). Halting before full build. ===' -ForegroundColor Red
+              sccache --show-stats
+              exit $gateRc
+            }
+            Write-Host '=== [GATE 1/2 PASSED] 0 errors across all modified/added source files! Proceeding to [GATE 2/2] Full Project Compilation ===' -ForegroundColor Green
+          }
+          # === [GATE 1.5/2] 2-Second Standalone Linker, Dual-TU ODR & CRT Parity Pre-Flight Gate ===
+          Write-Host '=== [GATE 1.5/2] Linker, Dual-TU ODR & CRT Parity Pre-Flight Check ===' -ForegroundColor Cyan
+          $tsbLib = Get-ChildItem -Path $outDir -Recurse -Filter 'lib_telestream.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($tsbLib) {
+            $probeDir = Join-Path $env:TEMP "tsb_link_probe_$($env:GITHUB_RUN_ID)"
+            New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+            $tsbInc = Join-Path $env:TBUILD 'tdesktop\Telegram\SourceFiles\telestream'
+            $tsbThird = Join-Path $tsbInc 'third_party'
+            @(
+              '#include "tsb_runtime.hpp"',
+              'void tsb_odr_probe_a() { (void)::TeleStream::TeleStreamRuntime::instance(); }'
+            ) | Set-Content (Join-Path $probeDir 'probe_a.cpp') -Encoding UTF8
+            @(
+              '#include "tsb_runtime.hpp"',
+              'extern void tsb_odr_probe_a();',
+              'int main() { tsb_odr_probe_a(); (void)::TeleStream::TeleStreamRuntime::instance(); return 0; }'
+            ) | Set-Content (Join-Path $probeDir 'probe_b.cpp') -Encoding UTF8
+            $crtDirectives = & dumpbin /nologo /directives $tsbLib.FullName | Select-String 'DEFAULTLIB:' | Select-Object -First 6
+            Write-Host "[GATE 1.5/2] lib_telestream.lib CRT directives:" -ForegroundColor Cyan
+            $crtDirectives | ForEach-Object { Write-Host "  $_" }
+            $crtFlag = if (($crtDirectives -join ' ') -match 'LIBCMT') { '/MT' } else { '/MD' }
+            & cl /nologo /std:c++latest /EHsc $crtFlag /DWIN32_LEAN_AND_MEAN /DNOMINMAX `
+              /I "$tsbInc" /I "$tsbThird" `
+              (Join-Path $probeDir 'probe_a.cpp') (Join-Path $probeDir 'probe_b.cpp') `
+              $tsbLib.FullName `
+              /Fe:"$(Join-Path $probeDir 'tsb_link_probe.exe')" `
+              /link ws2_32.lib iphlpapi.lib bcrypt.lib mfplat.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib ole32.lib shlwapi.lib crypt32.lib shell32.lib
+            $probeRc = $LASTEXITCODE
+            Remove-Item -Recurse -Force $probeDir -ErrorAction SilentlyContinue
+            if ($probeRc -ne 0) {
+              Write-Host '=== [GATE 1.5/2 FAILED] Linker/ODR/Missing-.lib errors detected in lib_telestream before full link! ===' -ForegroundColor Red
+              exit $probeRc
+            }
+            Write-Host '=== [GATE 1.5/2 PASSED] 0 Linker/ODR/CRT errors in lib_telestream! Proceeding to [GATE 2/2] Full Project Build & Link ===' -ForegroundColor Green
+          } else {
+            Write-Host '[GATE 1.5/2] lib_telestream.lib not yet emitted; deferring to [GATE 2/2].' -ForegroundColor Yellow
+          }
+          if ('${{ inputs.bug_fix_only }}' -eq 'true') {
+            Write-Host '=== [BUG_FIX_ONLY PASS] [GATE 1/2] + [GATE 1.5/2] passed with 0 errors! Stopping before full link per bug_fix_only=true. ===' -ForegroundColor Green
+            sccache --show-stats
+            exit 0
+          }
+          python scripts/sccache_checkpoint_daemon.py run `
+            --cache-dir "C:\sccache_dir" `
+            --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
+            --release-tag "${{ steps.meta.outputs.cache_release_tag }}" `
+            --run-id "${{ github.run_id }}" `
+            --step "Compile Telegram.exe (Ninja + sccache)" `
+            --interval-minutes $interval `
+            --eta-interval-sec 30 `
+            --est-sec 14400 `
+            --soft-timeout-minutes 300 `
+            -- cmake --build "$outDir" --config Release --target Telegram --parallel
+          $buildRc = $LASTEXITCODE
+          sccache --show-stats
+          if ($buildRc -eq 124) {
+            Write-Host "[CHECKPOINT] Graceful 300m soft-timeout reached. All compiled objects saved to master-cache-vault (temporary run cache); re-run to resume from cache."
+            exit 1
+          }
+          exit $buildRc
+
+      - name: Save Fail-Safe sccache Checkpoint (Actions Cache, Always)
+        if: always() && steps.cache_check.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: C:\sccache_dir
+          key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Promote Verified sccache & Prune Temporary Run Caches (Master Pre-Release, 60s ETA)
+        if: success() && steps.cache_check.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/step_eta.py --step "Promote sccache & prune temp run caches" --est-sec 60 -- python scripts/sccache_checkpoint_daemon.py promote --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
+
+      - name: Enforce Windows VM True Max Display Resolution (60s ETA)
+        shell: pwsh
+        run: python scripts/step_eta.py --step "Enforce Windows VM Max Display Resolution" --est-sec 15 -- pwsh -NoProfile -File scripts/enforce_max_resolution.ps1
+
+      - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate (60s ETA)
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
+        shell: pwsh
+        run: python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 30 -- pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
+
+      - name: Upload LBBDSA Evidence Artifact
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
+        uses: actions/upload-artifact@v7
+        with:
+          name: lbbdsa-phase0-evidence
+          path: |
+            ${{ runner.temp }}\lbbdsa_clean_room\*.png
+            ${{ runner.temp }}\lbbdsa_clean_room\LBBDSA_FEATURE_PARITY_RECEIPT.json
+            ${{ runner.temp }}\lbbdsa_clean_room\Somethinggram.log
+          retention-days: 7
+
+      - name: Upload Hardened Somethinggram.exe Release Package
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
+        uses: actions/upload-artifact@v7
+        with:
+          name: somethinggram-win64-hardened-release
+          path: ${{ runner.temp }}\somethinggram_release_pkg
+          retention-days: 7
+
+      - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer, 60s ETA)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/step_eta.py --step "Hard Compliance Gate" --est-sec 15 -- pwsh -NoProfile -File scripts/hard_gate.ps1
+
+      - name: Publish Permanent GitHub Release (Win64 Package + LBBDSA Evidence + SHA256SUMS, 60s ETA)
+        if: success() && steps.cache_check.outputs.ready == 'true' && github.event_name != 'pull_request' && inputs.bug_fix_only != true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          $tdTag = (($u.upstream_tag ?? 'v7.5.3') -replace '^v', '')
+          $verHpp = Get-Content 'telestream/tsb_version.hpp' -Raw
+          $tsbVer = if ($verHpp -match 'kVersionString\s*=\s*"([^"]+)"') { $Matches[1] } else { '5.0.0' }
+          $relTag = "v$tsbVer-tdesktop-$tdTag"
+          $relTitle = "Somethinggram v$tsbVer (tdesktop v$tdTag Hardened Win64)"
+
+          $stageDir = Join-Path $env:RUNNER_TEMP 'permanent_release_stage'
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $pkgZip = Join-Path $stageDir "Somethinggram-v$tsbVer-tdesktop-$tdTag-Win64.zip"
+          $evZip  = Join-Path $stageDir "LBBDSA_Evidence_v$($tsbVer -replace '\.','_').zip"
+          $shaTxt = Join-Path $stageDir 'SHA256SUMS.txt'
+
+          $pkgSrc = Join-Path $env:RUNNER_TEMP 'somethinggram_release_pkg'
+          $evSrc  = Join-Path $env:RUNNER_TEMP 'lbbdsa_clean_room'
+          Compress-Archive -Path (Join-Path $pkgSrc '*') -DestinationPath $pkgZip -Force
+          $evFiles = Get-ChildItem -Path $evSrc -File | Where-Object { $_.Extension -in @('.png', '.json', '.log', '.txt') } | Select-Object -ExpandProperty FullName
+          Compress-Archive -Path $evFiles -DestinationPath $evZip -Force
+
+          $hashes = @()
+          foreach ($f in @($pkgZip, $evZip)) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLowerInvariant()
+            $hashes += "$h  $(Split-Path -Leaf $f)"
+          }
+          $hashes | Set-Content -Path $shaTxt -Encoding UTF8
+
+          $notesPath = Join-Path $stageDir 'RELEASE_NOTES.md'
+          $runUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          @"
+          ## Somethinggram ``v$tsbVer`` (Hardened Win64 — ``tdesktop v$tdTag``)
+
+          - **Build & Verification Run:** [Run $($env:GITHUB_RUN_ID)]($runUrl) (100% Green, 0 Errors, Hard Compliance Gate Passed)
+          - **Commit SHA:** ``$($env:GITHUB_SHA)``
+          - **Tracked Issues:** #60, #61, #62, #63
+          - **Architecture:** 100% Native Somethinggram C++23 engine (``lib_telestream``) with 1:1 TSB feature parity (38/38 config keys, 7 native Qt UI sections, Zero-Trust loopback streaming, Batch-of-8 Fair-Share upload engine, Split-NIC/Smart MTU Guard, and unified centralized ``Somethinggram.log``).
+          - **Security Mitigations Verified (``dumpbin /headers``):** ASLR, High-Entropy VA, DEP/NX, CFG, CET, and Clean-Room LBBDSA Launch Gate passed.
+
+          ### Included Assets
+          - ``$(Split-Path -Leaf $pkgZip)`` — Complete portable hardened Win64 ``Somethinggram.exe`` package
+          - ``$(Split-Path -Leaf $evZip)`` — Clean-room LBBDSA 1920x1080 multi-scroll screenshots, Side-by-Side comparison, Feature Parity Receipt JSON & unified ``Somethinggram.log``
+          - ``SHA256SUMS.txt`` — SHA-256 checksums for all release assets
+          "@ | Set-Content -Path $notesPath -Encoding UTF8
+
+          $exists = $false
+          try {
+            gh release view $relTag --repo $env:GITHUB_REPOSITORY | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release edit $relTag --repo $env:GITHUB_REPOSITORY --title $relTitle --notes-file $notesPath --latest
+            gh release upload $relTag $pkgZip $evZip $shaTxt --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $relTag $pkgZip $evZip $shaTxt --repo $env:GITHUB_REPOSITORY --title $relTitle --notes-file $notesPath --latest
+          }
+          Write-Host "=== Permanent GitHub Release Published: $relTag ===" -ForegroundColor Green

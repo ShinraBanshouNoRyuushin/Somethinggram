@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Report a crash, upload queue anomaly, or UI issue in TeleStream Bot
+about: Report a crash, upload queue anomaly, or UI issue in Somethinggram
 title: "[Bug] "
 labels: bug
 ---
@@ -9,7 +9,7 @@ labels: bug
 A clear and concise description of the issue.
 
 ## Environment
-- **TeleStream Bot Version**: (e.g., `v4.44.0`)
+- **Somethinggram Version**: (e.g., `v4.44.0`)
 - **OS**: Windows 10 / 11 (x64)
 - **TDLib Engine**: Fair-Share 32 MiB (`tdjson.dll` from Permanent Release)
 

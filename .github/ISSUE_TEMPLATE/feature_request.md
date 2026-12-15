@@ -1,6 +1,6 @@
 ---
 name: Feature Request
-about: Suggest an enhancement for TeleStream Bot
+about: Suggest an enhancement for Somethinggram
 title: "[Feature] "
 labels: enhancement
 ---

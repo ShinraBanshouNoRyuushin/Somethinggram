@@ -1,0 +1,194 @@
+name: Build Optional Qt 6.12.1 Debug Overlay (Win64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force rebuild even if qt-debug-addon already exists'
+        required: false
+        default: 'false'
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+  checks: read
+
+concurrency:
+  group: qt-debug-overlay-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
+jobs:
+  build_qt_debug_overlay:
+    name: Build Qt 6.12.1 Debug Delta Overlay (Win64)
+    runs-on: windows-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: Checkout TeleStreamBot
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12 (Node 24 native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Windows VM Disk Guard on C:\ (>= 45 GB, 60s ETA)
+        shell: pwsh
+        run: python scripts/step_eta.py --step "Windows VM Disk Guard (C:)" --est-sec 90 -- pwsh -NoProfile -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 45 -CriticalMinGb 15
+
+      - name: Resolve pinned upstream metadata & CACHE_KEY (60s ETA)
+        id: meta
+        shell: pwsh
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'qt_dbg_meta.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
+          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
+          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
+          Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
+          Write-Host "[OK] Resolved CACHE_KEY=$cacheKey"
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Resolve metadata & CACHE_KEY" --est-sec 10 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Check if Qt Debug Overlay already exists (60s ETA)
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.meta.outputs.cache_key }}
+          CACHE_TAG: ${{ steps.meta.outputs.cache_release_tag }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'qt_dbg_check.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $relJson = gh release view $env:CACHE_TAG --json assets
+          if ($LASTEXITCODE -ne 0) { throw "gh release view failed with exit $LASTEXITCODE" }
+          $rel = $relJson | ConvertFrom-Json
+          $hasFinal = ($rel.assets | Where-Object { $_.name -eq "$($env:CACHE_KEY)-final.sha256" }) -ne $null
+          if (-not $hasFinal) { throw "Permanent Release cache $($env:CACHE_KEY)-final.sha256 not found in $($env:CACHE_TAG)" }
+          $hasSha = ($rel.assets | Where-Object { $_.name -eq "$($env:CACHE_KEY)-qt-debug-addon.sha256" }) -ne $null
+          $hasVol1 = ($rel.assets | Where-Object { $_.name -eq "$($env:CACHE_KEY)-qt-debug-addon.7z.001" -and $_.size -gt 0 }) -ne $null
+          if ($hasSha -and $hasVol1 -and $env:FORCE_REBUILD -ne 'true') {
+            Write-Host "[OK] Qt Debug Overlay (.7z.001 + .sha256) already exists for $($env:CACHE_KEY) — skipping build."
+            Write-Output "already_cached=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "[INFO] Qt Debug Overlay will be built for $($env:CACHE_KEY) (hasSha=$hasSha, hasVol1=$hasVol1)."
+            Write-Output "already_cached=false" >> $env:GITHUB_OUTPUT
+          }
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Check Qt Debug Overlay availability" --est-sec 10 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Hydrate Release tdesktop-libs-cache & prepare Qt Debug-only build (60s ETA)
+        if: steps.check.outputs.already_cached != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.meta.outputs.cache_key }}
+          CACHE_TAG: ${{ steps.meta.outputs.cache_release_tag }}
+          UPSTREAM_TAG: ${{ steps.meta.outputs.upstream_tag }}
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'qt_dbg_hydrate.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dlDir = Join-Path $env:RUNNER_TEMP 'libs_dl'
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          gh release download $env:CACHE_TAG --pattern "$($env:CACHE_KEY)-final.7z.*" --dir $dlDir
+          if ($LASTEXITCODE -ne 0) { throw "gh release download failed with exit $LASTEXITCODE" }
+          $firstPart = Get-ChildItem $dlDir -Filter "$($env:CACHE_KEY)-final.7z.001" | Select-Object -First 1
+          if (-not $firstPart) { throw 'Missing Release cache .001 archive' }
+          7z x -y "-o$tbuild" $firstPart.FullName
+          if ($LASTEXITCODE -ne 0) { throw "7z extract failed with exit $LASTEXITCODE" }
+          Remove-Item -Recurse -Force $dlDir
+          git clone --depth 1 --branch $env:UPSTREAM_TAG --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { throw "git clone tdesktop failed with exit $LASTEXITCODE" }
+          $snapFile = Join-Path $env:RUNNER_TEMP 'qt_before_snapshot.json'
+          python scripts/build_qt_debug_overlay.py --mode prepare --tbuild $tbuild --snapshot-file $snapFile
+          if ($LASTEXITCODE -ne 0) { throw "build_qt_debug_overlay.py prepare failed with exit $LASTEXITCODE" }
+          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+          Write-Output "QT_SNAP=$snapFile" >> $env:GITHUB_ENV
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Hydrate Release cache & prepare Qt Debug build" --est-sec 240 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Initialize native MSVC x64 environment (60s ETA)
+        if: steps.check.outputs.already_cached != 'true'
+        shell: pwsh
+        run: python scripts/step_eta.py --step "Initialize MSVC x64 environment" --est-sec 10 -- pwsh -NoProfile -File scripts/msvc_env.ps1
+
+      - name: Build & install Qt 6.12.1 Debug configuration (60s ETA)
+        if: steps.check.outputs.already_cached != 'true'
+        shell: cmd
+        run: python scripts/step_eta.py --step "Build Qt 6.12.1 Debug" --est-sec 1800 -- cmd /c call "%TBUILD%\tdesktop\Telegram\build\prepare\win.bat" silent
+
+      - name: Package & upload Qt 6.12.1 Debug delta overlay to tdesktop-libs-cache (60s ETA)
+        if: steps.check.outputs.already_cached != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.meta.outputs.cache_key }}
+          CACHE_TAG: ${{ steps.meta.outputs.cache_release_tag }}
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'qt_dbg_pkg.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'qt_debug_out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          python scripts/build_qt_debug_overlay.py --mode package --tbuild $env:TBUILD --snapshot-file $env:QT_SNAP --cache-key $env:CACHE_KEY --out-dir $outDir
+          if ($LASTEXITCODE -ne 0) { throw "build_qt_debug_overlay.py package failed with exit $LASTEXITCODE" }
+          $files = Get-ChildItem $outDir -File | Sort-Object Name
+          if ($files.Count -lt 2) { throw "Expected split .7z.00* volumes + .sha256, found $($files.Count) file(s)" }
+          foreach ($f in $files) {
+            Write-Host "[UPLOAD] Uploading $($f.Name) ($([math]::Round($f.Length / 1MB, 2)) MB) to $($env:CACHE_TAG)..."
+            gh release upload $env:CACHE_TAG $f.FullName --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload FAILED for $($f.Name) with exit code $LASTEXITCODE" }
+          }
+          # Post-upload live verification on GitHub Release API
+          $relJson = gh release view $env:CACHE_TAG --json assets
+          if ($LASTEXITCODE -ne 0) { throw "Post-upload gh release view failed with exit $LASTEXITCODE" }
+          $rel = $relJson | ConvertFrom-Json
+          foreach ($f in $files) {
+            $match = $rel.assets | Where-Object { $_.name -eq $f.Name -and $_.size -eq $f.Length }
+            if (-not $match) {
+              throw "Post-upload verification FAILED: asset $($f.Name) ($($f.Length) B) not found on release $($env:CACHE_TAG)!"
+            }
+          }
+          Write-Host "[OK] Verified all $($files.Count) Qt 6.12.1 Debug overlay assets on $($env:CACHE_TAG) (Release cache untouched)."
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Package & upload Qt Debug Overlay" --est-sec 480 -- pwsh -NoProfile -File $scriptPath
+
+      - name: Hard Compliance Gate (PATH & Zero-Annotation Enforcer, 60s ETA)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'qt_dbg_gate.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $failures = @()
+          $has7z = (Get-Command 7z -ErrorAction SilentlyContinue) -or (Test-Path 'C:\Program Files\7-Zip\7z.exe')
+          if (-not $has7z) { $failures += '7z executable missing from PATH.' }
+          $hdr = @{ Authorization = "Bearer $($env:GH_TOKEN)"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'Hard-Compliance-Gate' }
+          $jobsResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/jobs?per_page=100" -Headers $hdr
+          $badAnns = @()
+          foreach ($j in $jobsResp.jobs) {
+            $anns = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/check-runs/$($j.id)/annotations?per_page=100" -Headers $hdr
+            foreach ($a in $anns) {
+              if ($a.annotation_level -in @('warning', 'failure')) { $badAnns += "$($j.name) [$($a.annotation_level)]: $($a.message)" }
+            }
+          }
+          if ($badAnns.Count -gt 0) { $failures += "Detected $($badAnns.Count) warning/failure annotation(s)." }
+          if ($failures.Count -gt 0) { Write-Host "::error::Hard Compliance Gate FAILED: $($failures -join ' | ')"; exit 1 }
+          Write-Host "[GATE PASS] 7-Zip reachable & 0 warning/failure annotations."
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+          python scripts/step_eta.py --step "Hard Compliance Gate" --est-sec 15 -- pwsh -NoProfile -File $scriptPath
