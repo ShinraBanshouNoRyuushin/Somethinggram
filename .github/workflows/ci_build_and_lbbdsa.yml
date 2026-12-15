@@ -195,12 +195,22 @@ jobs:
       - name: Configure hardened Release Telegram.exe (PCH-to-/FI shim, 60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
+        env:
+          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
         run: |
+          if ($env:TDESKTOP_API_ID -and $env:TDESKTOP_API_HASH) {
+            Write-Host "[OK] Using encrypted repository secrets TDESKTOP_API_ID & TDESKTOP_API_HASH for Somethinggram API identity."
+            $apiFlags = "-D TDESKTOP_API_ID=$($env:TDESKTOP_API_ID) -D TDESKTOP_API_HASH=$($env:TDESKTOP_API_HASH)"
+          } else {
+            Write-Host "[WARN] TDESKTOP_API_ID/HASH secrets not set; falling back to TDESKTOP_API_TEST=ON"
+            $apiFlags = "-D TDESKTOP_API_TEST=ON"
+          }
           $batPath = Join-Path $env:RUNNER_TEMP 'step_configure_tdesktop.bat'
           @"
           @echo off
           cd /d "$($env:TBUILD)\tdesktop\Telegram" || exit /b 1
-          call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$($env:GITHUB_WORKSPACE)\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          call configure.bat -G "Ninja Multi-Config" $apiFlags -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$($env:GITHUB_WORKSPACE)\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
           "@ | Set-Content -Path $batPath -Encoding ASCII
           python scripts/step_eta.py --step "Configure tdesktop (CMake + PCH-to-/FI)" --est-sec 120 -- cmd /c $batPath
 

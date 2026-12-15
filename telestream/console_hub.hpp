@@ -251,6 +251,38 @@ public:
         log_module(level, "TSB", msg);
     }
 
+    static std::string current_tid_str() {
+#ifdef _WIN32
+        return std::to_string(static_cast<unsigned long>(::GetCurrentThreadId()));
+#else
+        return std::to_string(static_cast<unsigned long>(std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xFFFFF));
+#endif
+    }
+
+    void log_system_telemetry(size_t active_uploads, size_t queued_uploads, size_t completed_uploads,
+                              size_t failed_uploads, size_t stream_targets, int loopback_port) {
+        double ws_mb = 0.0;
+        double priv_mb = 0.0;
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        if (::GetProcessMemoryInfo(::GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+            ws_mb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+            priv_mb = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+        }
+#endif
+        trace("system", "telemetry", {
+            {"working_set_mb", std::round(ws_mb * 10.0) / 10.0},
+            {"private_mb", std::round(priv_mb * 10.0) / 10.0},
+            {"active_uploads", active_uploads},
+            {"queued_uploads", queued_uploads},
+            {"completed_uploads", completed_uploads},
+            {"failed_uploads", failed_uploads},
+            {"stream_targets", stream_targets},
+            {"loopback_port", loopback_port},
+            {"log_level", get_log_level()}
+        });
+    }
+
     void log_module(const std::string& level, const std::string& module, const std::string& msg) {
         if (level_rank(level) < min_level_rank_.load()) return;
         std::string ts = iso_now();
@@ -259,7 +291,7 @@ public:
             clean_msg.pop_back();
         }
         std::string mod = module.empty() ? "CORE" : module;
-        std::string formatted = "[" + ts + "] [" + level + "] [" + mod + "] " + clean_msg;
+        std::string formatted = "[" + ts + "] [TID:" + current_tid_str() + "] [" + level + "] [" + mod + "] " + clean_msg;
         std::function<void(const std::string&)> cb;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -297,7 +329,7 @@ public:
             {"event", event},
             {"fields", fields}
         };
-        std::string formatted = "[" + ts + "] [TRACE] [" + category + "." + event + "] " + rec.dump();
+        std::string formatted = "[" + ts + "] [TID:" + current_tid_str() + "] [TRACE] [" + category + "." + event + "] " + rec.dump();
         std::lock_guard<std::mutex> lk(mu_);
         lines_.push_back(ConsoleLine{ts, "TRACE", category + "." + event, rec.dump()});
         if (lines_.size() > 1000) lines_.pop_front();

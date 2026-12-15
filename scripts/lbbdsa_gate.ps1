@@ -149,6 +149,9 @@ if (-not (Test-Path $unifiedLog)) { throw "Unified log Somethinggram.log was NOT
 $logContent = Get-Content $unifiedLog -Raw
 if ($logContent -notmatch '\[CORE\]') { throw 'Unified Somethinggram.log missing [CORE] entries from Somethinggram modules!' }
 if ($logContent -notmatch '\[TSB\]')  { throw 'Unified Somethinggram.log missing [TSB] entries from TeleStream engine!' }
+if ($logContent -notmatch '\[TID:')   { throw 'Unified Somethinggram.log missing [TID:xxxx] Legacy TSB thread-ID telemetry!' }
+if ($logContent -notmatch '\[TRACE\]') { throw 'Unified Somethinggram.log missing [TRACE] structured JSON telemetry!' }
+if ($logContent -notmatch 'system\.telemetry') { throw 'Unified Somethinggram.log missing system.telemetry heartbeat!' }
 $forbidden = @(
     (Join-Path $cleanDir 'log.txt'),
     (Join-Path $cleanDir 'logs')
@@ -164,7 +167,7 @@ foreach ($fp in $forbidden) {
 $logBytes = (Get-Item $unifiedLog).Length
 Write-Host "[LOGGING PASS] Single unified Somethinggram.log verified ($logBytes B, contains BOTH [CORE] and [TSB], 0 separate log.txt or logs/tsb_* files)!"
 
-# === SIDE-BY-SIDE PIXEL-TO-PIXEL COMPARISON CANVAS (Legacy TSB v4.48.6 vs Live Somethinggram v5.0.0) ===
+# === SIDE-BY-SIDE PIXEL-TO-PIXEL COMPARISON CANVAS (Legacy TSB v4.48.6 vs Live Somethinggram v5.1.0) ===
 try {
     $legacyRef = Join-Path $cleanDir 'legacy_tsb_v4486_settings.png'
     $legacyUrl = "https://raw.githubusercontent.com/$($env:GITHUB_REPOSITORY)/legacy-webview-tdlib/releases/v4.48.6/ci_shot_04_settings_engineering.png"
@@ -181,7 +184,7 @@ try {
         $gc.DrawImage($imgR, $imgL.Width, 0, $imgR.Width, $imgR.Height)
         $canvas.Save((Join-Path $cleanDir 'lbbdsa_side_by_side_tsb_vs_somethinggram.png'), [System.Drawing.Imaging.ImageFormat]::Png)
         $gc.Dispose(); $canvas.Dispose(); $imgL.Dispose(); $imgR.Dispose()
-        Write-Host '[LBBDSA PASS] Generated pixel-to-pixel Side-by-Side comparison (Legacy TSB v4.48.6 vs Live Somethinggram v5.0.0)!'
+        Write-Host '[LBBDSA PASS] Generated pixel-to-pixel Side-by-Side comparison (Legacy TSB v4.48.6 vs Live Somethinggram v5.1.0)!'
     }
 } catch {
     Write-Host "[WARN] Optional side-by-side stitch skipped: $_"

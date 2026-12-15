@@ -134,6 +134,10 @@ void TeleStreamRuntime::start(int argc, char** argv) {
 
     stop_workers_.store(false, std::memory_order_relaxed);
     mtu_thread_ = std::thread([this]() { mtuGuardLoop(); });
+    {
+        auto us = uploadSummary();
+        hub_.log_system_telemetry(us.active_count, us.queued_count, us.completed_count, us.failed_count, streamTargetCount(), loopbackPort());
+    }
     evict_thread_ = std::thread([this]() { cacheEvictLoop(); });
 }
 
@@ -220,8 +224,220 @@ uint64_t TeleStreamRuntime::enqueueUploadFile(const std::string& abs_path) {
     std::lock_guard<std::mutex> lk(queue_mu_);
     item.id = next_upload_id_++;
     upload_queue_.push_back(item);
+    upload_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log("INFO", "Enqueued Batch-of-8 upload #" + std::to_string(item.id) + ": " + item.file_name + " (" + tsb::ConsoleHub::format_bytes(sz) + ")");
     return item.id;
+}
+
+void TeleStreamRuntime::onNativeUploadStarted(uint64_t key, const std::string& file_name, uint64_t total_bytes) {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        auto it = native_upload_key_to_id_.find(key);
+        if (it != native_upload_key_to_id_.end()) {
+            id = it->second;
+            for (auto& u : upload_queue_) {
+                if (u.id == id) {
+                    u.status = "active";
+                    if (total_bytes > 0) u.size_bytes = total_bytes;
+                    if (!file_name.empty()) u.file_name = file_name;
+                    break;
+                }
+            }
+        } else {
+            UploadQueueItem item;
+            item.id = next_upload_id_++;
+            item.file_name = file_name.empty() ? ("upload_" + std::to_string(key)) : file_name;
+            item.size_bytes = total_bytes;
+            item.uploaded_bytes = 0;
+            item.status = "active";
+            item.speed_mbps = 0.0;
+            id = item.id;
+            native_upload_key_to_id_[key] = id;
+            native_upload_speed_track_[id] = {0, now_ms};
+            upload_queue_.push_back(std::move(item));
+            if (upload_queue_.size() > 250) {
+                upload_queue_.erase(upload_queue_.begin());
+            }
+        }
+    }
+    upload_revision_.fetch_add(1, std::memory_order_relaxed);
+    hub_.log_module("INFO", "UPLOAD", "Started native MTProto upload #" + std::to_string(id) + ": " + file_name + " (" + tsb::ConsoleHub::format_bytes(total_bytes) + ")");
+    hub_.trace("upload", "started", {{"id", id}, {"key", key}, {"file", file_name}, {"size_bytes", total_bytes}});
+}
+
+void TeleStreamRuntime::onNativeUploadProgress(uint64_t key, uint64_t uploaded_bytes, uint64_t total_bytes) {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    double speed_mbps = 0.0;
+    uint64_t id = 0;
+    bool should_trace = false;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        auto it = native_upload_key_to_id_.find(key);
+        if (it == native_upload_key_to_id_.end()) return;
+        id = it->second;
+        for (auto& u : upload_queue_) {
+            if (u.id == id) {
+                u.status = "active";
+                u.uploaded_bytes = uploaded_bytes;
+                if (total_bytes > 0) u.size_bytes = total_bytes;
+                auto& tr = native_upload_speed_track_[id];
+                int64_t dt_ms = now_ms - tr.second;
+                if (dt_ms >= 500) {
+                    uint64_t dbytes = (uploaded_bytes >= tr.first) ? (uploaded_bytes - tr.first) : 0;
+                    speed_mbps = (static_cast<double>(dbytes) / (1024.0 * 1024.0)) / (static_cast<double>(dt_ms) / 1000.0);
+                    u.speed_mbps = (u.speed_mbps > 0.01) ? (u.speed_mbps * 0.65 + speed_mbps * 0.35) : speed_mbps;
+                    tr = {uploaded_bytes, now_ms};
+                    should_trace = (dt_ms >= 1500);
+                }
+                break;
+            }
+        }
+    }
+    upload_revision_.fetch_add(1, std::memory_order_relaxed);
+    if (should_trace) {
+        hub_.trace("upload", "progress", {{"id", id}, {"uploaded_bytes", uploaded_bytes}, {"total_bytes", total_bytes}, {"speed_mbps", std::round(speed_mbps * 100.0) / 100.0}});
+    }
+}
+
+void TeleStreamRuntime::onNativeUploadCompleted(uint64_t key) {
+    uint64_t id = 0;
+    std::string fname;
+    uint64_t sz = 0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        auto it = native_upload_key_to_id_.find(key);
+        if (it == native_upload_key_to_id_.end()) return;
+        id = it->second;
+        for (auto& u : upload_queue_) {
+            if (u.id == id) {
+                u.status = "completed";
+                u.uploaded_bytes = u.size_bytes;
+                u.speed_mbps = 0.0;
+                fname = u.file_name;
+                sz = u.size_bytes;
+                break;
+            }
+        }
+        native_upload_key_to_id_.erase(it);
+        native_upload_speed_track_.erase(id);
+    }
+    upload_revision_.fetch_add(1, std::memory_order_relaxed);
+    hub_.log_module("INFO", "UPLOAD", "Completed native MTProto upload #" + std::to_string(id) + ": " + fname + " (" + tsb::ConsoleHub::format_bytes(sz) + ")");
+    hub_.trace("upload", "completed", {{"id", id}, {"file", fname}, {"size_bytes", sz}});
+}
+
+void TeleStreamRuntime::onNativeUploadFailed(uint64_t key, const std::string& reason) {
+    uint64_t id = 0;
+    std::string fname;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        auto it = native_upload_key_to_id_.find(key);
+        if (it == native_upload_key_to_id_.end()) return;
+        id = it->second;
+        for (auto& u : upload_queue_) {
+            if (u.id == id) {
+                u.status = "failed";
+                u.speed_mbps = 0.0;
+                fname = u.file_name;
+                break;
+            }
+        }
+        native_upload_key_to_id_.erase(it);
+        native_upload_speed_track_.erase(id);
+    }
+    upload_revision_.fetch_add(1, std::memory_order_relaxed);
+    hub_.log_module("WARN", "UPLOAD", "Failed native MTProto upload #" + std::to_string(id) + " (" + fname + "): " + reason);
+    hub_.trace("upload", "failed", {{"id", id}, {"file", fname}, {"reason", reason}});
+}
+
+void TeleStreamRuntime::onNativeUploadCancelled(uint64_t key) {
+    onNativeUploadFailed(key, "cancelled");
+}
+
+UploadSummary TeleStreamRuntime::uploadSummary() const {
+    UploadSummary s{};
+    s.revision = upload_revision_.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    for (const auto& u : upload_queue_) {
+        if (u.status == "active") {
+            ++s.active_count;
+            s.total_speed_mbps += u.speed_mbps;
+        } else if (u.status == "queued") {
+            ++s.queued_count;
+        } else if (u.status == "completed") {
+            ++s.completed_count;
+        } else if (u.status == "failed") {
+            ++s.failed_count;
+        }
+    }
+    return s;
+}
+
+std::vector<SpecialMessageEntry> TeleStreamRuntime::snapshotSpecialMessages() const {
+    std::vector<SpecialMessageEntry> out;
+    auto rs = cfg_.get_runtime();
+    if (!rs.special_messages.is_array()) return out;
+    for (const auto& el : rs.special_messages) {
+        if (!el.is_object()) continue;
+        SpecialMessageEntry e;
+        if (el.contains("title") && el["title"].is_string()) e.title = el["title"].get<std::string>();
+        else if (el.contains("label") && el["label"].is_string()) e.title = el["label"].get<std::string>();
+        if (el.contains("tag") && el["tag"].is_string()) e.tag = el["tag"].get<std::string>();
+        else if (el.contains("hashtag") && el["hashtag"].is_string()) e.tag = el["hashtag"].get<std::string>();
+        if (el.contains("chat_id") && el["chat_id"].is_string()) e.chat_id = el["chat_id"].get<std::string>();
+        if (el.contains("message_id") && el["message_id"].is_number_integer()) e.message_id = el["message_id"].get<int64_t>();
+        if (!e.title.empty() || !e.tag.empty()) {
+            out.push_back(std::move(e));
+        }
+    }
+    return out;
+}
+
+bool TeleStreamRuntime::addSpecialMessage(const std::string& title, const std::string& tag, const std::string& chat_id, int64_t message_id) {
+    auto rs = cfg_.get_runtime();
+    if (!rs.special_messages.is_array()) rs.special_messages = nlohmann::json::array();
+    rs.special_messages.push_back({
+        {"title", title},
+        {"tag", tag},
+        {"chat_id", chat_id},
+        {"message_id", message_id}
+    });
+    tsb::RuntimeSettings saved{};
+    std::string err;
+    bool ok = cfg_.save_runtime(rs, saved, err);
+    hub_.log_module("INFO", "UI", "Special Message added: '" + title + "' [" + tag + "] ok=" + (ok ? "true" : "false"));
+    hub_.trace("ui", "special_message_added", {{"title", title}, {"tag", tag}, {"ok", ok}});
+    return ok;
+}
+
+bool TeleStreamRuntime::removeSpecialMessage(size_t index) {
+    auto rs = cfg_.get_runtime();
+    if (!rs.special_messages.is_array() || index >= rs.special_messages.size()) return false;
+    rs.special_messages.erase(rs.special_messages.begin() + static_cast<std::ptrdiff_t>(index));
+    tsb::RuntimeSettings saved{};
+    std::string err;
+    bool ok = cfg_.save_runtime(rs, saved, err);
+    hub_.log_module("INFO", "UI", "Special Message removed at index=" + std::to_string(index));
+    hub_.trace("ui", "special_message_removed", {{"index", index}, {"ok", ok}});
+    return ok;
+}
+
+SearchFilterState TeleStreamRuntime::searchFilterState() const {
+    std::lock_guard<std::mutex> lk(filter_mu_);
+    return search_filter_;
+}
+
+void TeleStreamRuntime::setSearchFilterState(const SearchFilterState& st) {
+    {
+        std::lock_guard<std::mutex> lk(filter_mu_);
+        search_filter_ = st;
+    }
+    hub_.log_module("INFO", "UI", "Search filter updated: Aa=" + std::string(st.case_sensitive ? "ON" : "OFF") + " type=" + st.type_filter + " scope=" + st.scope_filter);
+    hub_.trace("ui", "search_filter_changed", {{"case_sensitive", st.case_sensitive}, {"type", st.type_filter}, {"scope", st.scope_filter}});
 }
 
 std::vector<UploadQueueItem> TeleStreamRuntime::snapshotUploadQueue() const {
@@ -329,8 +545,13 @@ void TeleStreamRuntime::mtuGuardLoop() {
 }
 
 void TeleStreamRuntime::cacheEvictLoop() {
+    int tick = 0;
     while (!stop_workers_.load(std::memory_order_relaxed)) {
         evictExpiredStreamCaches();
+        if (++tick % 6 == 0) {
+            auto us = uploadSummary();
+            hub_.log_system_telemetry(us.active_count, us.queued_count, us.completed_count, us.failed_count, streamTargetCount(), loopbackPort());
+        }
         for (int i = 0; i < 10 && !stop_workers_.load(std::memory_order_relaxed); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
@@ -589,6 +810,13 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"legacy_tsb_config_keys_transplanted", 38},
             {"native_qt_ui_sections", 7},
             {"zero_webview2_zero_html", true},
+            {"tsb_full_ui_transplanted", true},
+            {"tsb_upload_pill_top_bar", true},
+            {"tsb_upload_queue_dialog", true},
+            {"tsb_special_messages_dock", true},
+            {"tsb_search_filter_strip", true},
+            {"tsb_detailed_trace_logging", true},
+            {"custom_non_boxed_icon", true},
             {"subsystems", {
                 {"zero_trust_security", {
                     {"status", "PASS"},

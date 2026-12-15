@@ -42,6 +42,28 @@ struct UploadQueueItem {
     double speed_mbps = 0.0;
 };
 
+struct UploadSummary {
+    size_t active_count = 0;
+    size_t queued_count = 0;
+    size_t completed_count = 0;
+    size_t failed_count = 0;
+    double total_speed_mbps = 0.0;
+    uint64_t revision = 0;
+};
+
+struct SpecialMessageEntry {
+    std::string title;
+    std::string tag;
+    std::string chat_id;
+    int64_t message_id = 0;
+};
+
+struct SearchFilterState {
+    bool case_sensitive = false;
+    std::string type_filter = "All";          // All | Media | Text | Other
+    std::string scope_filter = "Current Chat"; // Current Chat | All Chats
+};
+
 struct StreamTarget {
     uint64_t id = 0;
     std::string file_path;
@@ -99,6 +121,24 @@ public:
     // Stream cache eviction stats
     size_t evictExpiredStreamCaches();
 
+    // Live native MTProto Storage::Uploader bridge (drives Top-Bar Uploads Pill & Upload Queue Dialog)
+    void onNativeUploadStarted(uint64_t key, const std::string& file_name, uint64_t total_bytes);
+    void onNativeUploadProgress(uint64_t key, uint64_t uploaded_bytes, uint64_t total_bytes);
+    void onNativeUploadCompleted(uint64_t key);
+    void onNativeUploadFailed(uint64_t key, const std::string& reason);
+    void onNativeUploadCancelled(uint64_t key);
+    UploadSummary uploadSummary() const;
+    uint64_t uploadRevision() const noexcept { return upload_revision_.load(std::memory_order_relaxed); }
+
+    // Docked Special Messages persistence (telestreambot.settings.json special_messages)
+    std::vector<SpecialMessageEntry> snapshotSpecialMessages() const;
+    bool addSpecialMessage(const std::string& title, const std::string& tag, const std::string& chat_id = "", int64_t message_id = 0);
+    bool removeSpecialMessage(size_t index);
+
+    // Top-left Search & Filter bar state (Aa, All/Media/Text/Other, Current Chat/All Chats)
+    SearchFilterState searchFilterState() const;
+    void setSearchFilterState(const SearchFilterState& st);
+
     // Recent console lines for native Telegram TeleStream Console Box
     std::vector<std::string> recentLogLines(size_t max_lines = 200) const;
 
@@ -146,6 +186,11 @@ private:
     mutable std::mutex queue_mu_;
     uint64_t next_upload_id_{1};
     std::vector<UploadQueueItem> upload_queue_;
+    std::unordered_map<uint64_t, uint64_t> native_upload_key_to_id_;
+    std::unordered_map<uint64_t, std::pair<uint64_t, int64_t>> native_upload_speed_track_; // id -> (last_bytes, last_ms)
+    std::atomic<uint64_t> upload_revision_{1};
+    mutable std::mutex filter_mu_;
+    SearchFilterState search_filter_;
 
     // Ring buffer mirror for native Telegram Console Box
     mutable std::mutex log_ring_mu_;
