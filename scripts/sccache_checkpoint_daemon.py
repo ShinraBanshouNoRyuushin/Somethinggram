@@ -427,6 +427,37 @@ def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def render_progress_bar(pct: float, width: int = 20) -> str:
+    pct_clamped = max(0.0, min(100.0, pct))
+    filled = int(round((pct_clamped / 100.0) * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+
+
+def probe_linker_status() -> str:
+    """Return live link.exe PID + RAM telemetry on Windows, or empty string if inactive."""
+    if os.name != "nt":
+        return ""
+    try:
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq link.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=5,
+        )
+        parts = []
+        for raw in (r.stdout or "").splitlines():
+            raw = raw.strip()
+            if not raw or "link.exe" not in raw.lower():
+                continue
+            cols = [c.strip().strip('"') for c in raw.split('","')]
+            if len(cols) >= 5:
+                pid = cols[1]
+                mem_digits = re.sub(r"[^0-9]", "", cols[4])
+                mem_mb = (int(mem_digits) / 1024.0) if mem_digits else 0.0
+                parts.append(f"link.exe PID={pid} RAM={mem_mb:,.0f} MB")
+        return " | ".join(parts)
+    except Exception:
+        return ""
+
+
 def do_run(args: argparse.Namespace) -> int:
     active_prefix = f"tmp-run-{args.run_id}-{args.prefix}" if getattr(args, "run_id", None) else args.prefix
     cmd = list(args.cmd)
@@ -456,6 +487,9 @@ def do_run(args: argparse.Namespace) -> int:
         "last_uploaded": init_count,
         "ticks_saved": 0,
         "soft_timed_out": False,
+        "phase": "OBJ",
+        "link_target": "",
+        "link_start": 0.0,
     }
     lock = threading.Lock()
     upload_lock = threading.Lock()
@@ -474,17 +508,38 @@ def do_run(args: argparse.Namespace) -> int:
                 cur = state["cur"]
                 tot = state["tot"]
                 ticks = state["ticks_saved"]
+                phase = state["phase"]
+                link_target = state["link_target"]
+                link_start = state["link_start"]
             elapsed = time.monotonic() - start
             c_cnt, c_bytes = scan_cache_dir(args.cache_dir)
             now_dt = datetime.datetime.now(IST)
-            if tot > 0 and cur > 0:
-                pct = (cur / tot) * 100.0
+            linker_info = probe_linker_status()
+            is_linking = (phase == "LINKING") or bool(linker_info)
+            pct = (cur / tot) * 100.0 if (tot > 0 and cur > 0) else 0.0
+            bar = render_progress_bar(pct)
+            if is_linking:
+                if link_start <= 0.0:
+                    link_start = time.monotonic()
+                    with lock:
+                        if state["link_start"] <= 0.0:
+                            state["link_start"] = link_start
+                link_dur = max(0.0, time.monotonic() - link_start)
+                tgt = link_target or "Telegram.exe"
+                l_str = f" | {linker_info}" if linker_info else " | link.exe active"
+                print(
+                    f"[LINKING | {tgt}] {bar} {pct:.1f}% ({cur}/{tot}) | "
+                    f"Link Elapsed: {fmt_dur(link_dur)}{l_str} | "
+                    f"Total Elapsed: {fmt_dur(elapsed)} | Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
+                    flush=True,
+                )
+            elif tot > 0 and cur > 0:
                 rem = max(0.0, (tot - cur) * (elapsed / cur))
                 eta_dt = now_dt + datetime.timedelta(seconds=rem)
                 print(
-                    f"[ETA | {args.step}] Elapsed: {fmt_dur(elapsed)} | Progress: {cur}/{tot} ({pct:.1f}%) | "
-                    f"Est. Remaining: {fmt_dur(rem)} | Est. Done: {fmt_ist(eta_dt)} | "
-                    f"Live Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
+                    f"[PROGRESS | OBJ] {bar} {pct:.1f}% ({cur}/{tot}) | "
+                    f"Elapsed: {fmt_dur(elapsed)} | ETA: {fmt_dur(rem)} (~{fmt_ist(eta_dt)}) | "
+                    f"Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
                     flush=True,
                 )
             else:
@@ -492,8 +547,8 @@ def do_run(args: argparse.Namespace) -> int:
                 eta_dt = now_dt + datetime.timedelta(seconds=rem)
                 note = f"~{fmt_dur(rem)}" if elapsed < args.est_sec else "over baseline (still running)"
                 print(
-                    f"[ETA | {args.step}] Elapsed: {fmt_dur(elapsed)} | Est. Remaining: {note} | "
-                    f"Est. Done: {fmt_ist(eta_dt)} | Live Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
+                    f"[PROGRESS | INIT] {bar} Elapsed: {fmt_dur(elapsed)} | Est. Remaining: {note} | "
+                    f"Est. Done: {fmt_ist(eta_dt)} | Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
                     flush=True,
                 )
             next_tick += eta_sec
@@ -582,6 +637,14 @@ def do_run(args: argparse.Namespace) -> int:
                 with lock:
                     state["cur"] = int(m.group(1))
                     state["tot"] = int(m.group(2))
+                    if "Linking CXX executable" in line or "Linking C executable" in line:
+                        tgt_name = line.strip().split()[-1].split("\\")[-1].split("/")[-1]
+                        if state["phase"] != "LINKING" or state["link_target"] != tgt_name:
+                            state["phase"] = "LINKING"
+                            state["link_target"] = tgt_name
+                            state["link_start"] = time.monotonic()
+                    elif "Building CXX object" in line or "Building C object" in line:
+                        state["phase"] = "OBJ"
     finally:
         rc = proc.wait()
         with lock:

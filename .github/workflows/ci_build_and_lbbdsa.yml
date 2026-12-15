@@ -244,6 +244,43 @@ jobs:
             }
             Write-Host '=== [GATE 1/2 PASSED] 0 errors across all modified/added source files! Proceeding to [GATE 2/2] Full Project Compilation ===' -ForegroundColor Green
           }
+          # === [GATE 1.5/2] 2-Second Standalone Linker, Dual-TU ODR & CRT Parity Pre-Flight Gate ===
+          Write-Host '=== [GATE 1.5/2] Linker, Dual-TU ODR & CRT Parity Pre-Flight Check ===' -ForegroundColor Cyan
+          $tsbLib = Get-ChildItem -Path $outDir -Recurse -Filter 'lib_telestream.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($tsbLib) {
+            $probeDir = Join-Path $env:TEMP "tsb_link_probe_$($env:GITHUB_RUN_ID)"
+            New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+            $tsbInc = Join-Path $env:TBUILD 'tdesktop\Telegram\SourceFiles\telestream'
+            $tsbThird = Join-Path $tsbInc 'third_party'
+            @(
+              '#include "tsb_runtime.hpp"',
+              'void tsb_odr_probe_a() { (void)::TeleStream::TeleStreamRuntime::instance(); }'
+            ) | Set-Content (Join-Path $probeDir 'probe_a.cpp') -Encoding UTF8
+            @(
+              '#include "tsb_runtime.hpp"',
+              'extern void tsb_odr_probe_a();',
+              'int main() { tsb_odr_probe_a(); (void)::TeleStream::TeleStreamRuntime::instance(); return 0; }'
+            ) | Set-Content (Join-Path $probeDir 'probe_b.cpp') -Encoding UTF8
+            $crtDirectives = & dumpbin /nologo /directives $tsbLib.FullName | Select-String 'DEFAULTLIB:' | Select-Object -First 6
+            Write-Host "[GATE 1.5/2] lib_telestream.lib CRT directives:" -ForegroundColor Cyan
+            $crtDirectives | ForEach-Object { Write-Host "  $_" }
+            $crtFlag = if (($crtDirectives -join ' ') -match 'LIBCMT') { '/MT' } else { '/MD' }
+            & cl /nologo /std:c++latest /EHsc $crtFlag /DWIN32_LEAN_AND_MEAN /DNOMINMAX `
+              /I "$tsbInc" /I "$tsbThird" `
+              (Join-Path $probeDir 'probe_a.cpp') (Join-Path $probeDir 'probe_b.cpp') `
+              $tsbLib.FullName `
+              /Fe:"$(Join-Path $probeDir 'tsb_link_probe.exe')" `
+              /link ws2_32.lib iphlpapi.lib bcrypt.lib mfplat.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib ole32.lib shlwapi.lib crypt32.lib shell32.lib
+            $probeRc = $LASTEXITCODE
+            Remove-Item -Recurse -Force $probeDir -ErrorAction SilentlyContinue
+            if ($probeRc -ne 0) {
+              Write-Host '=== [GATE 1.5/2 FAILED] Linker/ODR/Missing-.lib errors detected in lib_telestream before full link! ===' -ForegroundColor Red
+              exit $probeRc
+            }
+            Write-Host '=== [GATE 1.5/2 PASSED] 0 Linker/ODR/CRT errors in lib_telestream! Proceeding to [GATE 2/2] Full Project Build & Link ===' -ForegroundColor Green
+          } else {
+            Write-Host '[GATE 1.5/2] lib_telestream.lib not yet emitted; deferring to [GATE 2/2].' -ForegroundColor Yellow
+          }
           python scripts/sccache_checkpoint_daemon.py run `
             --cache-dir "C:\sccache_dir" `
             --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
@@ -251,7 +288,7 @@ jobs:
             --run-id "${{ github.run_id }}" `
             --step "Compile Telegram.exe (Ninja + sccache)" `
             --interval-minutes $interval `
-            --eta-interval-sec 60 `
+            --eta-interval-sec 30 `
             --est-sec 14400 `
             --soft-timeout-minutes 300 `
             -- cmake --build "$outDir" --config Release --target Telegram --parallel
