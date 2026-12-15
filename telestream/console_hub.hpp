@@ -37,12 +37,6 @@
 #ifdef max
 #undef max
 #endif
-#ifdef near
-#undef near
-#endif
-#ifdef far
-#undef far
-#endif
 #else
 #include <unistd.h>
 #endif

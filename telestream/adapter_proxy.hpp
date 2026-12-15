@@ -15,9 +15,6 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -30,12 +27,6 @@
 #endif
 #ifdef max
 #undef max
-#endif
-#ifdef near
-#undef near
-#endif
-#ifdef far
-#undef far
 #endif
 #include <ws2tcpip.h>
 #ifdef small
