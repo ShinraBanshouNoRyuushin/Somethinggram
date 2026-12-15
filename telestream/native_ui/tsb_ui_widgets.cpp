@@ -16,6 +16,7 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "ui/layers/generic_box.h"
 #include "ui/vertical_list.h"
 #include "ui/widgets/buttons.h"
+#include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/wrap/vertical_layout.h"
@@ -42,7 +43,6 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include <QtGui/QResizeEvent>
 #include <QtGui/QWheelEvent>
 #include <QtWidgets/QFileDialog>
-#include <QtWidgets/QLineEdit>
 
 #include <algorithm>
 #include <cmath>
@@ -761,7 +761,7 @@ void TsbSearchFilterStrip::mousePressEvent(QMouseEvent *e) {
 		}
 		if (rectTypeBtn().contains(pt)) {
 			auto *menu = new Ui::PopupMenu(this, st::popupMenuWithIcons);
-			menu->setDeleteOnHide(true);
+			menu->deleteOnHide(true);
 			static const char *kTypeLabels[] = { "All", "Media", "Text", "Other" };
 			for (int i = 0; i < 4; ++i) {
 				const QString lbl = (_typeIndex == i)
@@ -778,7 +778,7 @@ void TsbSearchFilterStrip::mousePressEvent(QMouseEvent *e) {
 		}
 		if (rectScopeBtn().contains(pt)) {
 			auto *menu = new Ui::PopupMenu(this, st::popupMenuWithIcons);
-			menu->setDeleteOnHide(true);
+			menu->deleteOnHide(true);
 			static const char *kScopeLabels[] = { "Current Chat", "All Chats" };
 			for (int i = 0; i < 2; ++i) {
 				const QString lbl = (_scopeIndex == i)
@@ -985,33 +985,25 @@ void TsbSpecialMessagesDock::mousePressEvent(QMouseEvent *e) {
 				box->setTitle(rpl::single(u"Pin Special Message"_q));
 				box->setWidth(st::boxWidth);
 
-				const QString inputCss = QString(
-					"QLineEdit { background-color: %1; color: %2; border: 1px solid %3; "
-					"border-radius: 6px; padding: 6px 10px; font-size: 13px; }"
-					"QLineEdit:focus { border: 1px solid %4; }"
-				).arg(st::filterInputInactiveBg->c.name(),
-					  st::windowFg->c.name(),
-					  st::shadowFg->c.name(),
-					  st::windowBgActive->c.name());
-
 				box->addRow(object_ptr<Ui::FlatLabel>(
 					box, rpl::single(u"Title / Label (e.g. Fall 2026 Anime List):"_q), st::boxLabel));
-				auto *titleEdit = new QLineEdit(box);
-				titleEdit->setStyleSheet(inputCss);
-				titleEdit->setPlaceholderText(u"Enter title..."_q);
-				box->addRow(object_ptr<QWidget>::fromRaw(titleEdit));
+				const auto titleEdit = box->addRow(object_ptr<Ui::InputField>(
+					box,
+					st::defaultInputField,
+					rpl::single(u"Enter title..."_q)));
 
 				Ui::AddSkip(box->verticalLayout());
 				box->addRow(object_ptr<Ui::FlatLabel>(
 					box, rpl::single(u"Tag / Search Token (e.g. #F2026AL_01):"_q), st::boxLabel));
-				auto *tagEdit = new QLineEdit(box);
-				tagEdit->setStyleSheet(inputCss);
-				tagEdit->setText(u"#"_q);
-				box->addRow(object_ptr<QWidget>::fromRaw(tagEdit));
+				const auto tagEdit = box->addRow(object_ptr<Ui::InputField>(
+					box,
+					st::defaultInputField,
+					rpl::single(u"#F2026AL_01"_q),
+					u"#"_q));
 
 				box->addButton(rpl::single(u"Pin"_q), [=] {
-					const auto title = titleEdit->text().trimmed();
-					const auto tag = tagEdit->text().trimmed();
+					const auto title = titleEdit->getLastText().trimmed();
+					const auto tag = tagEdit->getLastText().trimmed();
 					if (title.isEmpty() && tag.isEmpty()) {
 						_controller->showToast(u"Please enter a title or #TAG"_q);
 						return;

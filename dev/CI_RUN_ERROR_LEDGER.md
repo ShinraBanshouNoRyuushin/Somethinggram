@@ -16,3 +16,13 @@
 - **Failed TUs:** `storage/file_upload.cpp.obj`, `window/window_main_menu.cpp.obj` (`lib_telestream`, `tsb_ui_widgets.cpp`, `settings_telestream.cpp`, `dialogs_widget.cpp`, `history_view_context_menu.cpp`, `logs.cpp`, `mtp_instance.cpp` all compiled with 0 errors)
 - **Root Cause:** (1) `Storage::Uploader` uses `base::has_weak_ptr` (not `QObject`), so `QPointer<Uploader>` + `QMetaObject::invokeMethod` failed overload resolution (`C2665`); (2) `window_main_menu.cpp` & `about_box.cpp` referenced `TSB_VERSION_STR` instead of `TeleStream::kVersionString` defined in `telestream/tsb_version.hpp` (`C2065`).
 - **Fix:** Switched `file_upload.cpp` cancel callback to idiomatic `base::make_weak(this)` + `crl::on_main(tsbWeak, ...)` and replaced `TSB_VERSION_STR` with `TeleStream::kVersionString` in `patches/apply_patches.py`.
+
+## Run #67 (`49597285246`) — 2026-12-15 (Commit `d6a8807`, 32m 15s, 99.52% sccache hit rate)
+- **Stage:** `[GATE 2/2]` — `Compile hardened Release Telegram.exe` (1,048/1,366 objs compiled; 9,223 cached objects preserved in `master-cache-vault`)
+- **Errors (1 TU — `telestream/native_ui/tsb_ui_widgets.cpp`):**
+  1. `tsb_ui_widgets.cpp(764, 781)`: `error C2039: 'setDeleteOnHide': is not a member of 'Ui::PopupMenu'`. Upstream `desktop-app/lib_ui/ui/widgets/popup_menu.h:101` defines `void deleteOnHide(bool del);` (not `setDeleteOnHide`).
+  2. `tsb_ui_widgets.cpp(1002, 1010)`: `error C2672: 'Ui::GenericBox::addRow': no matching overloaded function found` (`std::enable_if_t<false,void>`). `Ui::GenericBox::addRow` requires a `Ui::RpWidget` subclass, rejecting `object_ptr<QWidget>::fromRaw(QLineEdit*)`.
+- **Remediation:**
+  1. Replaced both `menu->setDeleteOnHide(true);` calls with verified upstream `menu->deleteOnHide(true);`.
+  2. Replaced `QLineEdit` + `object_ptr<QWidget>::fromRaw(...)` with 100% natively Telegram-themed `Ui::InputField` (`#include "ui/widgets/fields/input_field.h"`, `st::defaultInputField`, `getLastText()`).
+- **Prevention Rule:** Cross-check every `Ui::*` method name and `GenericBox::addRow` `RpWidget` inheritance constraint directly against `desktop-app/lib_ui` headers before committing.
