@@ -509,7 +509,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         ver_new = (
             '\t_version->setMarkedText(\n'
             '\t\ttr::link(\n'
-            '\t\t\tu"v"_q + QString::fromLatin1(TSB_VERSION_STR) + u" · tdesktop "_q + currentVersionShortText(),\n'
+            '\t\t\tu"v"_q + QString::fromLatin1(TeleStream::kVersionString) + u" · tdesktop "_q + currentVersionShortText(),\n'
             '\t\t\t1) // Link 1.\n'
             '\t\t.append(QChar(\' \'))\n'
             '\t\t.append(QChar(8211))\n'
@@ -650,7 +650,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             raise RuntimeError('Could not locate expected anchors in storage/file_upload.cpp')
         futxt = futxt.replace(
             inc_anchor,
-            inc_anchor + '\n#include "telestream/tsb_runtime.hpp"\n#include <QtCore/QMetaObject>\n#include <QtCore/QPointer>',
+            inc_anchor + '\n#include "telestream/tsb_runtime.hpp"',
             1,
         )
         futxt = futxt.replace(
@@ -681,10 +681,9 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 + '\t\tconst auto tsbRawPath = file->filepath.isEmpty() ? QStringLiteral("telegram_media") : QFileInfo(file->filepath).fileName();\n'
                 + '\t\tconst auto tsbName = tsbRawPath.isEmpty() ? std::string("telegram_media") : tsbRawPath.toUtf8().toStdString();\n'
                 + '\t\tconst auto tsbSize = uint64_t(std::max<int64>(file->filesize, file->partssize));\n'
-                + '\t\tTeleStream::TeleStreamRuntime::instance().onNativeUploadStarted(tsbKey, tsbName, tsbSize, [weakSelf = QPointer<Uploader>(this), itemId] {\n'
-                + '\t\t\tif (weakSelf) {\n'
-                + '\t\t\t\tQMetaObject::invokeMethod(weakSelf.data(), [weakSelf, itemId] { if (weakSelf) weakSelf->cancel(itemId); }, Qt::QueuedConnection);\n'
-                + '\t\t\t}\n'
+                + '\t\tconst auto tsbWeak = base::make_weak(this);\n'
+                + '\t\tTeleStream::TeleStreamRuntime::instance().onNativeUploadStarted(tsbKey, tsbName, tsbSize, [tsbWeak, itemId] {\n'
+                + '\t\t\tcrl::on_main(tsbWeak, [tsbWeak, itemId] { if (const auto strong = tsbWeak.get()) { strong->cancel(itemId); } });\n'
                 + '\t\t});\n'
                 + '\t}',
                 1,
@@ -996,7 +995,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         abtxt = abtxt.replace(ab_title, '\tbox->setTitle(u"Somethinggram"_q);', 1)
         abtxt = abtxt.replace(
             ab_ver,
-            '\t\t\tu"Somethinggram v"_q + QString::fromLatin1(TSB_VERSION_STR) + u" · Telegram "_q + currentVersionText(),',
+            '\t\t\tu"Somethinggram v"_q + QString::fromLatin1(TeleStream::kVersionString) + u" · Telegram "_q + currentVersionText(),',
             1,
         )
         abtxt = abtxt.replace(
