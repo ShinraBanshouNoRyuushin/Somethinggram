@@ -388,7 +388,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         stxt = stxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/settings_telestream.h"', 1)
         stxt = stxt.replace(
             start_anchor,
-            start_anchor + '\n\t\tSettings::AttachTeleStreamShortcuts(this);',
+            start_anchor + '\n\t\t::Settings::AttachTeleStreamShortcuts(this);',
             1,
         )
         sb_cpp.write_text(stxt, encoding='utf-8')
@@ -508,6 +508,13 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             'if (alreadySent + willProbablyBeSent > TeleStream::TeleStreamRuntime::instance().fairSharePerSessionBytes()) {',
             1,
         )
+        part_anchor_2 = 'if (alreadySent + willBeSent >= kMaxUploadPerSession) {'
+        if part_anchor_2 in futxt:
+            futxt = futxt.replace(
+                part_anchor_2,
+                'if (alreadySent + willBeSent >= TeleStream::TeleStreamRuntime::instance().fairSharePerSessionBytes()) {',
+                1,
+            )
         fu_cpp.write_text(futxt, encoding='utf-8')
         print('[OK] Wired Batch-of-8 32 MiB Fair-Share Upload Pipeline into storage/file_upload.cpp')
 

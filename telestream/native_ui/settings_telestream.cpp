@@ -291,19 +291,21 @@ void FillTeleStreamContent(
 			TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads() - 1,
 			0,
 			7);
-		window->show(Box(SingleChoiceBox, SingleChoiceBoxArgs{
-			.title = rpl::single(u"Concurrent Upload Slots (Batch-of-N)"_q),
-			.options = options,
-			.initialSelection = currentIdx,
-			.callback = [=](int idx) {
-				auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-				next.max_concurrent_uploads = std::clamp(idx + 1, 1, 8);
-				*slotsLabel = u"%1 slots"_q.arg(next.max_concurrent_uploads);
-				SaveRuntimeWithToast(
-					window,
-					next,
-					u"MTProto Uploader set to %1 concurrent slots"_q.arg(next.max_concurrent_uploads));
-			},
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Concurrent Upload Slots (Batch-of-N)"_q),
+				.options = options,
+				.initialSelection = currentIdx,
+				.callback = [=](int idx) {
+					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.max_concurrent_uploads = std::clamp(idx + 1, 1, 8);
+					*slotsLabel = u"%1 slots"_q.arg(next.max_concurrent_uploads);
+					SaveRuntimeWithToast(
+						window,
+						next,
+						u"MTProto Uploader set to %1 concurrent slots"_q.arg(next.max_concurrent_uploads));
+				},
+			});
 		}));
 	});
 
@@ -371,19 +373,21 @@ void FillTeleStreamContent(
 		for (int i = 0; i < int(vals.size()); ++i) {
 			if (vals[i] == cur) initIdx = i;
 		}
-		window->show(Box(SingleChoiceBox, SingleChoiceBoxArgs{
-			.title = rpl::single(u"Upload Auto-Retry Interval"_q),
-			.options = opts,
-			.initialSelection = initIdx,
-			.callback = [=](int idx) {
-				auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-				next.upload_retry_interval_sec = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
-				*retryLabel = u"%1s"_q.arg(next.upload_retry_interval_sec);
-				SaveRuntimeWithToast(
-					window,
-					next,
-					u"Upload retry interval set to %1s"_q.arg(next.upload_retry_interval_sec));
-			},
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Upload Auto-Retry Interval"_q),
+				.options = opts,
+				.initialSelection = initIdx,
+				.callback = [=](int idx) {
+					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.upload_retry_interval_sec = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
+					*retryLabel = u"%1s"_q.arg(next.upload_retry_interval_sec);
+					SaveRuntimeWithToast(
+						window,
+						next,
+						u"Upload retry interval set to %1s"_q.arg(next.upload_retry_interval_sec));
+				},
+			});
 		}));
 	});
 
@@ -499,19 +503,21 @@ void FillTeleStreamContent(
 		for (int i = 0; i < int(vals.size()); ++i) {
 			if (vals[i] == cur) initIdx = i;
 		}
-		window->show(Box(SingleChoiceBox, SingleChoiceBoxArgs{
-			.title = rpl::single(u"Stream Cache Sliding-Window TTL"_q),
-			.options = opts,
-			.initialSelection = initIdx,
-			.callback = [=](int idx) {
-				auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-				next.stream_max_cache_seconds = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
-				*ttlLabel = u"%1s"_q.arg(next.stream_max_cache_seconds);
-				SaveRuntimeWithToast(
-					window,
-					next,
-					u"Stream cache TTL set to %1s"_q.arg(next.stream_max_cache_seconds));
-			},
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Stream Cache Sliding-Window TTL"_q),
+				.options = opts,
+				.initialSelection = initIdx,
+				.callback = [=](int idx) {
+					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.stream_max_cache_seconds = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
+					*ttlLabel = u"%1s"_q.arg(next.stream_max_cache_seconds);
+					SaveRuntimeWithToast(
+						window,
+						next,
+						u"Stream cache TTL set to %1s"_q.arg(next.stream_max_cache_seconds));
+				},
+			});
 		}));
 	});
 
@@ -563,28 +569,30 @@ void FillTeleStreamContent(
 			opts.push_back(label);
 			ids.push_back(nic.name);
 		}
-		window->show(Box(SingleChoiceBox, SingleChoiceBoxArgs{
-			.title = rpl::single(isUpload
-				? u"Upload Network Adapter (Split-NIC)"_q
-				: u"Download Network Adapter (Split-NIC)"_q),
-			.options = opts,
-			.initialSelection = initIdx,
-			.callback = [=](int idx) {
-				const auto chosen = ids[std::clamp(idx, 0, int(ids.size()) - 1)];
-				auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-				if (isUpload) {
-					next.net_iface_upload = chosen;
-					*upNicLabel = ToQ(chosen);
-				} else {
-					next.net_iface_download = chosen;
-					*dlNicLabel = ToQ(chosen);
-				}
-				SaveRuntimeWithToast(
-					window,
-					next,
-					(isUpload ? u"Upload NIC: "_q : u"Download NIC: "_q) + ToQ(chosen));
-				TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
-			},
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(isUpload
+					? u"Upload Network Adapter (Split-NIC)"_q
+					: u"Download Network Adapter (Split-NIC)"_q),
+				.options = opts,
+				.initialSelection = initIdx,
+				.callback = [=](int idx) {
+					const auto chosen = ids[std::clamp(idx, 0, int(ids.size()) - 1)];
+					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					if (isUpload) {
+						next.net_iface_upload = chosen;
+						*upNicLabel = ToQ(chosen);
+					} else {
+						next.net_iface_download = chosen;
+						*dlNicLabel = ToQ(chosen);
+					}
+					SaveRuntimeWithToast(
+						window,
+						next,
+						(isUpload ? u"Upload NIC: "_q : u"Download NIC: "_q) + ToQ(chosen));
+					TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
+				},
+			});
 		}));
 	};
 
@@ -643,19 +651,21 @@ void FillTeleStreamContent(
 		for (int i = 0; i < int(vals.size()); ++i) {
 			if (vals[i] == cur) initIdx = i;
 		}
-		window->show(Box(SingleChoiceBox, SingleChoiceBoxArgs{
-			.title = rpl::single(u"Target MTU Size"_q),
-			.options = opts,
-			.initialSelection = initIdx,
-			.callback = [=](int idx) {
-				auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-				next.mtu_target_value = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
-				*mtuLabel = u"%1 bytes"_q.arg(next.mtu_target_value);
-				SaveRuntimeWithToast(
-					window,
-					next,
-					u"Target MTU set to %1 bytes"_q.arg(next.mtu_target_value));
-			},
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Target MTU Size"_q),
+				.options = opts,
+				.initialSelection = initIdx,
+				.callback = [=](int idx) {
+					auto next = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.mtu_target_value = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
+					*mtuLabel = u"%1 bytes"_q.arg(next.mtu_target_value);
+					SaveRuntimeWithToast(
+						window,
+						next,
+						u"Target MTU set to %1 bytes"_q.arg(next.mtu_target_value));
+				},
+			});
 		}));
 	});
 
