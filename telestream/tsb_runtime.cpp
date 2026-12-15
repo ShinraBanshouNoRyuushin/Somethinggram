@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <bcrypt.h>
 #ifdef small
 #undef small
 #endif
@@ -18,13 +19,6 @@
 #ifdef max
 #undef max
 #endif
-#ifdef near
-#undef near
-#endif
-#ifdef far
-#undef far
-#endif
-#include <bcrypt.h>
 #endif
 
 #include "tsb_runtime.hpp"

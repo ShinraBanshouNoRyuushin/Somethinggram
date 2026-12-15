@@ -15,6 +15,8 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <shellapi.h>
 #ifdef small
 #undef small
 #endif
@@ -24,14 +26,6 @@
 #ifdef max
 #undef max
 #endif
-#ifdef near
-#undef near
-#endif
-#ifdef far
-#undef far
-#endif
-#include <iphlpapi.h>
-#include <shellapi.h>
 #else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
