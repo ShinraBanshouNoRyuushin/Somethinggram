@@ -5,6 +5,7 @@ Ui::VerticalLayout, Ui::GenericBox, SingleChoiceBox, native st::* themes/icons).
 Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 */
 #include "settings/sections/settings_telestream.h"
+#include "settings/sections/tsb_ui_widgets.h"
 
 #include "core/application.h"
 #include "settings/sections/settings_main.h"
@@ -568,7 +569,7 @@ void FillTeleStreamContent(
 		st::settingsButton,
 		{ &st::menuIconStorage }
 	)->setClickedCallback([=] {
-		window->show(Box(ShowUploadQueueBox, window));
+		if (const auto s = window->sessionController()) { ShowTeleStreamUploadQueueBox(s); } else { window->show(Box(ShowUploadQueueBox, window)); }
 	});
 
 	AddButtonWithIcon(

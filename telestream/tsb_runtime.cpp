@@ -19,12 +19,19 @@
 #ifdef max
 #undef max
 #endif
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #endif
 
 #include "tsb_runtime.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -118,7 +125,8 @@ void TeleStreamRuntime::start(int argc, char** argv) {
         {"tsb_version", std::string(kVersionString)},
         {"upstream_tag", std::string(kUpstreamTag)},
         {"loopback_only", !Security::kAllowNonLoopbackBind},
-        {"csprng_token_bytes", Security::kSessionTokenBytes}
+        {"csprng_token_bytes", Security::kSessionTokenBytes},
+        {"log_level", hub_.get_log_level()}
     });
 
     sweepStagingCache();
@@ -212,7 +220,6 @@ uint64_t TeleStreamRuntime::enqueueUploadFile(const std::string& abs_path) {
     item.size_bytes = sz;
     item.status = "queued";
 
-    // Attempt fast Media Foundation video thumbnail extraction if video extension
     std::string ext = toLowerAscii(p.extension().string());
     if (ext == ".mp4" || ext == ".mkv" || ext == ".mov" || ext == ".webm" || ext == ".avi") {
         tsb::ExtractedVideoThumb thumb{};
@@ -225,22 +232,36 @@ uint64_t TeleStreamRuntime::enqueueUploadFile(const std::string& abs_path) {
     item.id = next_upload_id_++;
     upload_queue_.push_back(item);
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
-    hub_.log("INFO", "Enqueued Batch-of-8 upload #" + std::to_string(item.id) + ": " + item.file_name + " (" + tsb::ConsoleHub::format_bytes(sz) + ")");
+    hub_.log_module("INFO", "UPLOAD", "Enqueued Batch-of-8 upload #" + std::to_string(item.id) + ": " + item.file_name + " (" + tsb::ConsoleHub::format_bytes(sz) + ")");
+    hub_.io_trace("enqueue", "upload_queue", item.file_name, static_cast<int64_t>(sz), {{"id", item.id}});
     return item.id;
 }
 
-void TeleStreamRuntime::onNativeUploadStarted(uint64_t key, const std::string& file_name, uint64_t total_bytes) {
+void TeleStreamRuntime::onNativeUploadStarted(
+        uint64_t key,
+        const std::string& file_name,
+        uint64_t total_bytes,
+        std::function<void()> cancel_cb) {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+    const size_t max_slots = static_cast<size_t>(std::max(1, maxConcurrentUploads()));
     uint64_t id = 0;
+    std::string assigned_status = "queued";
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
+        size_t active_now = 0;
+        for (const auto& u : upload_queue_) {
+            if (u.status == "active") ++active_now;
+        }
+        assigned_status = (active_now < max_slots) ? "active" : "queued";
+
         auto it = native_upload_key_to_id_.find(key);
         if (it != native_upload_key_to_id_.end()) {
             id = it->second;
             for (auto& u : upload_queue_) {
                 if (u.id == id) {
-                    u.status = "active";
+                    u.status = assigned_status;
+                    u.error_reason.clear();
                     if (total_bytes > 0) u.size_bytes = total_bytes;
                     if (!file_name.empty()) u.file_name = file_name;
                     break;
@@ -249,10 +270,11 @@ void TeleStreamRuntime::onNativeUploadStarted(uint64_t key, const std::string& f
         } else {
             UploadQueueItem item;
             item.id = next_upload_id_++;
+            item.native_key = key;
             item.file_name = file_name.empty() ? ("upload_" + std::to_string(key)) : file_name;
             item.size_bytes = total_bytes;
             item.uploaded_bytes = 0;
-            item.status = "active";
+            item.status = assigned_status;
             item.speed_mbps = 0.0;
             id = item.id;
             native_upload_key_to_id_[key] = id;
@@ -262,10 +284,13 @@ void TeleStreamRuntime::onNativeUploadStarted(uint64_t key, const std::string& f
                 upload_queue_.erase(upload_queue_.begin());
             }
         }
+        if (cancel_cb) {
+            native_upload_cancel_cb_[id] = std::move(cancel_cb);
+        }
     }
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
-    hub_.log_module("INFO", "UPLOAD", "Started native MTProto upload #" + std::to_string(id) + ": " + file_name + " (" + tsb::ConsoleHub::format_bytes(total_bytes) + ")");
-    hub_.trace("upload", "started", {{"id", id}, {"key", key}, {"file", file_name}, {"size_bytes", total_bytes}});
+    hub_.log_module("INFO", "UPLOAD", "Registered native MTProto upload #" + std::to_string(id) + " [" + assigned_status + "]: " + file_name + " (" + tsb::ConsoleHub::format_bytes(total_bytes) + ")");
+    hub_.trace("upload", "started", {{"id", id}, {"key", key}, {"status", assigned_status}, {"file", file_name}, {"size_bytes", total_bytes}});
 }
 
 void TeleStreamRuntime::onNativeUploadProgress(uint64_t key, uint64_t uploaded_bytes, uint64_t total_bytes) {
@@ -286,12 +311,12 @@ void TeleStreamRuntime::onNativeUploadProgress(uint64_t key, uint64_t uploaded_b
                 if (total_bytes > 0) u.size_bytes = total_bytes;
                 auto& tr = native_upload_speed_track_[id];
                 int64_t dt_ms = now_ms - tr.second;
-                if (dt_ms >= 500) {
+                if (dt_ms >= 350) {
                     uint64_t dbytes = (uploaded_bytes >= tr.first) ? (uploaded_bytes - tr.first) : 0;
                     speed_mbps = (static_cast<double>(dbytes) / (1024.0 * 1024.0)) / (static_cast<double>(dt_ms) / 1000.0);
                     u.speed_mbps = (u.speed_mbps > 0.01) ? (u.speed_mbps * 0.65 + speed_mbps * 0.35) : speed_mbps;
                     tr = {uploaded_bytes, now_ms};
-                    should_trace = (dt_ms >= 1500);
+                    should_trace = (dt_ms >= 1000);
                 }
                 break;
             }
@@ -299,7 +324,8 @@ void TeleStreamRuntime::onNativeUploadProgress(uint64_t key, uint64_t uploaded_b
     }
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
     if (should_trace) {
-        hub_.trace("upload", "progress", {{"id", id}, {"uploaded_bytes", uploaded_bytes}, {"total_bytes", total_bytes}, {"speed_mbps", std::round(speed_mbps * 100.0) / 100.0}});
+        hub_.io_trace("write", "mtproto_upload", "upload#" + std::to_string(id), static_cast<int64_t>(uploaded_bytes),
+            {{"id", id}, {"total_bytes", total_bytes}, {"speed_mbps", std::round(speed_mbps * 100.0) / 100.0}});
     }
 }
 
@@ -317,6 +343,7 @@ void TeleStreamRuntime::onNativeUploadCompleted(uint64_t key) {
                 u.status = "completed";
                 u.uploaded_bytes = u.size_bytes;
                 u.speed_mbps = 0.0;
+                u.error_reason.clear();
                 fname = u.file_name;
                 sz = u.size_bytes;
                 break;
@@ -324,6 +351,7 @@ void TeleStreamRuntime::onNativeUploadCompleted(uint64_t key) {
         }
         native_upload_key_to_id_.erase(it);
         native_upload_speed_track_.erase(id);
+        native_upload_cancel_cb_.erase(id);
     }
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("INFO", "UPLOAD", "Completed native MTProto upload #" + std::to_string(id) + ": " + fname + " (" + tsb::ConsoleHub::format_bytes(sz) + ")");
@@ -342,12 +370,14 @@ void TeleStreamRuntime::onNativeUploadFailed(uint64_t key, const std::string& re
             if (u.id == id) {
                 u.status = "failed";
                 u.speed_mbps = 0.0;
+                u.error_reason = reason;
                 fname = u.file_name;
                 break;
             }
         }
         native_upload_key_to_id_.erase(it);
         native_upload_speed_track_.erase(id);
+        native_upload_cancel_cb_.erase(id);
     }
     upload_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("WARN", "UPLOAD", "Failed native MTProto upload #" + std::to_string(id) + " (" + fname + "): " + reason);
@@ -366,8 +396,12 @@ UploadSummary TeleStreamRuntime::uploadSummary() const {
         if (u.status == "active") {
             ++s.active_count;
             s.total_speed_mbps += u.speed_mbps;
+            if (u.size_bytes > u.uploaded_bytes) {
+                s.total_remaining_bytes += (u.size_bytes - u.uploaded_bytes);
+            }
         } else if (u.status == "queued") {
             ++s.queued_count;
+            s.total_remaining_bytes += u.size_bytes;
         } else if (u.status == "completed") {
             ++s.completed_count;
         } else if (u.status == "failed") {
@@ -375,6 +409,96 @@ UploadSummary TeleStreamRuntime::uploadSummary() const {
         }
     }
     return s;
+}
+
+bool TeleStreamRuntime::cancelUploadItem(uint64_t id) {
+    std::function<void()> cb;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        auto cbit = native_upload_cancel_cb_.find(id);
+        if (cbit != native_upload_cancel_cb_.end()) {
+            cb = std::move(cbit->second);
+            native_upload_cancel_cb_.erase(cbit);
+        }
+        for (auto& u : upload_queue_) {
+            if (u.id == id) {
+                found = true;
+                if (!cb && (u.status == "active" || u.status == "queued")) {
+                    u.status = "failed";
+                    u.speed_mbps = 0.0;
+                    u.error_reason = "cancelled by user";
+                }
+                break;
+            }
+        }
+    }
+    if (cb) {
+        cb();
+    }
+    if (found) {
+        upload_revision_.fetch_add(1, std::memory_order_relaxed);
+        hub_.log_module("INFO", "UPLOAD", "User cancelled upload #" + std::to_string(id));
+    }
+    return found;
+}
+
+bool TeleStreamRuntime::dismissUploadItem(uint64_t id) {
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        auto it = std::remove_if(upload_queue_.begin(), upload_queue_.end(),
+            [id](const UploadQueueItem& u) { return u.id == id; });
+        if (it != upload_queue_.end()) {
+            upload_queue_.erase(it, upload_queue_.end());
+            native_upload_cancel_cb_.erase(id);
+            native_upload_speed_track_.erase(id);
+            removed = true;
+        }
+    }
+    if (removed) {
+        upload_revision_.fetch_add(1, std::memory_order_relaxed);
+        hub_.log_module("INFO", "UPLOAD", "Dismissed upload item #" + std::to_string(id));
+    }
+    return removed;
+}
+
+bool TeleStreamRuntime::retryUploadItem(uint64_t id) {
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        for (auto& u : upload_queue_) {
+            if (u.id == id && u.status == "failed") {
+                u.status = "queued";
+                u.error_reason.clear();
+                ok = true;
+                break;
+            }
+        }
+    }
+    if (ok) {
+        upload_revision_.fetch_add(1, std::memory_order_relaxed);
+        hub_.log_module("INFO", "UPLOAD", "Re-queued failed upload #" + std::to_string(id));
+    }
+    return ok;
+}
+
+size_t TeleStreamRuntime::clearCompletedUploads() {
+    size_t removed = 0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        const size_t before = upload_queue_.size();
+        upload_queue_.erase(
+            std::remove_if(upload_queue_.begin(), upload_queue_.end(),
+                [](const UploadQueueItem& u) { return u.status == "completed" || u.status == "failed"; }),
+            upload_queue_.end());
+        removed = before - upload_queue_.size();
+    }
+    if (removed > 0) {
+        upload_revision_.fetch_add(1, std::memory_order_relaxed);
+        hub_.log_module("INFO", "UPLOAD", "Cleared " + std::to_string(removed) + " completed/failed upload item(s).");
+    }
+    return removed;
 }
 
 std::vector<SpecialMessageEntry> TeleStreamRuntime::snapshotSpecialMessages() const {
@@ -389,28 +513,61 @@ std::vector<SpecialMessageEntry> TeleStreamRuntime::snapshotSpecialMessages() co
         if (el.contains("tag") && el["tag"].is_string()) e.tag = el["tag"].get<std::string>();
         else if (el.contains("hashtag") && el["hashtag"].is_string()) e.tag = el["hashtag"].get<std::string>();
         if (el.contains("chat_id") && el["chat_id"].is_string()) e.chat_id = el["chat_id"].get<std::string>();
+        else if (el.contains("chat_id") && el["chat_id"].is_number_integer()) e.chat_id = std::to_string(el["chat_id"].get<int64_t>());
+        if (el.contains("chat_title") && el["chat_title"].is_string()) e.chat_title = el["chat_title"].get<std::string>();
+        if (el.contains("text") && el["text"].is_string()) e.text = el["text"].get<std::string>();
         if (el.contains("message_id") && el["message_id"].is_number_integer()) e.message_id = el["message_id"].get<int64_t>();
-        if (!e.title.empty() || !e.tag.empty()) {
+        if (e.title.empty() && !e.text.empty()) {
+            auto nl = e.text.find('\n');
+            e.title = (nl == std::string::npos) ? e.text.substr(0, 64) : e.text.substr(0, std::min<size_t>(nl, 64));
+        }
+        if (!e.title.empty() || !e.tag.empty() || !e.text.empty()) {
             out.push_back(std::move(e));
         }
     }
     return out;
 }
 
-bool TeleStreamRuntime::addSpecialMessage(const std::string& title, const std::string& tag, const std::string& chat_id, int64_t message_id) {
+bool TeleStreamRuntime::addSpecialMessage(
+        const std::string& title,
+        const std::string& tag,
+        const std::string& chat_id,
+        int64_t message_id,
+        const std::string& chat_title,
+        const std::string& full_text) {
     auto rs = cfg_.get_runtime();
     if (!rs.special_messages.is_array()) rs.special_messages = nlohmann::json::array();
-    rs.special_messages.push_back({
-        {"title", title},
-        {"tag", tag},
-        {"chat_id", chat_id},
-        {"message_id", message_id}
-    });
+    // Deduplicate by (chat_id, message_id) if message_id > 0
+    bool updated = false;
+    if (message_id > 0 && !chat_id.empty()) {
+        for (auto& el : rs.special_messages) {
+            if (!el.is_object()) continue;
+            if (el.value("chat_id", std::string()) == chat_id && el.value("message_id", int64_t(0)) == message_id) {
+                el["title"] = title;
+                el["tag"] = tag;
+                el["chat_title"] = chat_title;
+                el["text"] = full_text;
+                updated = true;
+                break;
+            }
+        }
+    }
+    if (!updated) {
+        rs.special_messages.push_back({
+            {"title", title},
+            {"tag", tag},
+            {"chat_id", chat_id},
+            {"chat_title", chat_title},
+            {"text", full_text},
+            {"message_id", message_id}
+        });
+    }
     tsb::RuntimeSettings saved{};
     std::string err;
     bool ok = cfg_.save_runtime(rs, saved, err);
-    hub_.log_module("INFO", "UI", "Special Message added: '" + title + "' [" + tag + "] ok=" + (ok ? "true" : "false"));
-    hub_.trace("ui", "special_message_added", {{"title", title}, {"tag", tag}, {"ok", ok}});
+    special_revision_.fetch_add(1, std::memory_order_relaxed);
+    hub_.log_module("INFO", "UI", "Special Message pinned: '" + title + "' [" + tag + "] chat=" + chat_id + " msg=" + std::to_string(message_id) + " ok=" + (ok ? "true" : "false"));
+    hub_.trace("ui", "special_message_added", {{"title", title}, {"tag", tag}, {"chat_id", chat_id}, {"message_id", message_id}, {"ok", ok}});
     return ok;
 }
 
@@ -421,6 +578,7 @@ bool TeleStreamRuntime::removeSpecialMessage(size_t index) {
     tsb::RuntimeSettings saved{};
     std::string err;
     bool ok = cfg_.save_runtime(rs, saved, err);
+    special_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("INFO", "UI", "Special Message removed at index=" + std::to_string(index));
     hub_.trace("ui", "special_message_removed", {{"index", index}, {"ok", ok}});
     return ok;
@@ -446,8 +604,21 @@ std::vector<UploadQueueItem> TeleStreamRuntime::snapshotUploadQueue() const {
 }
 
 void TeleStreamRuntime::clearUploadQueue() {
-    std::lock_guard<std::mutex> lk(queue_mu_);
-    upload_queue_.clear();
+    std::vector<std::function<void()>> cancels;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        for (auto& [id, cb] : native_upload_cancel_cb_) {
+            if (cb) cancels.push_back(std::move(cb));
+        }
+        native_upload_cancel_cb_.clear();
+        native_upload_key_to_id_.clear();
+        native_upload_speed_track_.clear();
+        upload_queue_.clear();
+    }
+    for (auto& cb : cancels) {
+        cb();
+    }
+    upload_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("INFO", "UPLOAD", "Cleared Batch-of-8 upload queue.");
 }
 
@@ -457,10 +628,12 @@ size_t TeleStreamRuntime::retryFailedUploads() {
     for (auto& it : upload_queue_) {
         if (it.status == "failed") {
             it.status = "queued";
+            it.error_reason.clear();
             ++count;
         }
     }
     if (count > 0) {
+        upload_revision_.fetch_add(1, std::memory_order_relaxed);
         hub_.log_module("INFO", "UPLOAD", "Re-queued " + std::to_string(count) + " failed upload(s).");
     }
     return count;
@@ -577,11 +750,9 @@ bool TeleStreamRuntime::startLoopbackServer() {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<u_short>(cfg_.port > 0 ? cfg_.port : 8080));
-    // ZERO-TRUST INVARIANT: strictly 127.0.0.1 loopback bind only!
     ::inet_pton(AF_INET, std::string(Security::kLoopbackBindAddress).c_str(), &addr.sin_addr);
 
     if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        // Fallback to ephemeral loopback port if preferred port is occupied
         addr.sin_port = 0;
         if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
             ::closesocket(s);
@@ -645,7 +816,6 @@ void TeleStreamRuntime::httpAcceptLoop() {
 #endif
 }
 
-
 bool TeleStreamRuntime::constantTimeEquals(const std::string& a, const std::string& b) noexcept {
     if (a.size() != b.size()) return false;
     unsigned char diff = 0;
@@ -667,8 +837,32 @@ std::string TeleStreamRuntime::registerStreamFile(const std::string& abs_path, c
     }
     int port = loopbackPort();
     std::string tok = sessionToken();
-    hub_.log("INFO", "Registered loopback stream #" + std::to_string(id) + ": " + display_name);
+    hub_.log_module("INFO", "STREAM", "Registered loopback stream #" + std::to_string(id) + ": " + display_name);
+    hub_.io_trace("register", "loopback_stream", display_name, 0, {{"id", id}, {"port", port}});
     return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "?token=" + tok;
+}
+
+std::string TeleStreamRuntime::createLivestreamPlaylist(
+        const std::vector<std::pair<std::string, std::string>>& items) {
+    namespace fs = std::filesystem;
+    if (items.empty()) return {};
+    std::error_code ec;
+    fs::create_directories("tsb_stream_cache", ec);
+    const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    fs::path pl_path = fs::absolute(fs::path("tsb_stream_cache") / ("somethinggram_playlist_" + std::to_string(ts) + ".m3u8"), ec);
+    std::ofstream ofs(pl_path, std::ios::out | std::ios::trunc);
+    if (!ofs) return {};
+    ofs << "#EXTM3U\n";
+    for (const auto& [path, name] : items) {
+        const auto url = registerStreamFile(path, name);
+        ofs << "#EXTINF:-1," << name << "\n" << url << "\n";
+    }
+    ofs.flush();
+    ofs.close();
+    const auto pl_url = registerStreamFile(tsb::fs_path_to_utf8(pl_path), pl_path.filename().string());
+    hub_.log_module("INFO", "PLAYLIST", "Created Livestream M3U8 playlist (" + std::to_string(items.size()) + " items): " + pl_url);
+    return pl_url;
 }
 
 size_t TeleStreamRuntime::streamTargetCount() const {
@@ -682,8 +876,6 @@ int TeleStreamRuntime::maxConcurrentUploads() const {
 }
 
 int TeleStreamRuntime::fairSharePerSessionBytes() const {
-    // 4 MiB per session x 8 sessions = 32 MiB Fair-Share Upload Pipeline (TSB Option A)
-    // vs upstream stock 1 MiB per session when disabled.
     return fair_share_32mb_.load(std::memory_order_relaxed) ? (4 * 1024 * 1024) : (1024 * 1024);
 }
 
@@ -694,6 +886,7 @@ static std::string guessMimeType(const std::string& path) {
     if (low == ".webm") return "video/webm";
     if (low == ".mov") return "video/quicktime";
     if (low == ".avi") return "video/x-msvideo";
+    if (low == ".m3u8") return "application/vnd.apple.mpegurl";
     if (low == ".mp3") return "audio/mpeg";
     if (low == ".flac") return "audio/flac";
     if (low == ".ogg" || low == ".opus") return "audio/ogg";
@@ -723,8 +916,8 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
     std::istringstream iss(req);
     std::string method, target, proto;
     iss >> method >> target >> proto;
+    hub_.io_trace("recv", "http_loopback", method + " " + target, n);
 
-    // Extract Host and Range headers for strict DNS-rebinding check & RFC 7233 seeking
     std::string host_hdr;
     std::string range_hdr;
     std::string line;
@@ -755,16 +948,15 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             << payload;
         std::string out = oss.str();
         ::send(cs, out.data(), static_cast<int>(out.size()), 0);
+        hub_.io_trace("send", "http_loopback", target, static_cast<int64_t>(out.size()), {{"status", status}});
     };
 
-    // Enforce Zero-Trust DNS-rebinding protection
     if (!host_hdr.empty() && !Security::isAllowedLoopbackHost(host_hdr)) {
         sendJson(403, "Forbidden", {{"error", "DNS rebinding blocked: non-loopback Host header"}});
         ::closesocket(cs);
         return;
     }
 
-    // Zero-Trust: Read-only GET/HEAD only (never expose mutation endpoints)
     if (method != "GET" && method != "HEAD") {
         sendJson(405, "Method Not Allowed", {{"error", "Read-only loopback streaming server"}});
         ::closesocket(cs);
@@ -798,203 +990,129 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"mtu_auto_fix_enabled", rs.mtu_auto_fix_enabled},
             {"mtu_target_value", rs.mtu_target_value},
             {"stream_max_cache_seconds", rs.stream_max_cache_seconds},
-            {"uptime", hub_.uptime_str()}
+            {"log_level", hub_.get_log_level()},
+            {"logging_health", hub_.logging_health_json()}
         });
     } else if (target == "/api/feature-parity") {
-        auto rs = cfg_.get_runtime();
         sendJson(200, "OK", {
             {"ok", true},
             {"service", "Somethinggram"},
             {"version", std::string(kVersionString)},
             {"upstream_tag", std::string(kUpstreamTag)},
-            {"legacy_tsb_config_keys_transplanted", 38},
+            {"legacy_tsb_config_keys_transplanted", 39},
             {"native_qt_ui_sections", 7},
             {"zero_webview2_zero_html", true},
-            {"tsb_full_ui_transplanted", true},
-            {"tsb_upload_pill_top_bar", true},
-            {"tsb_upload_queue_dialog", true},
-            {"tsb_special_messages_dock", true},
-            {"tsb_search_filter_strip", true},
-            {"tsb_detailed_trace_logging", true},
-            {"custom_non_boxed_icon", true},
-            {"subsystems", {
-                {"zero_trust_security", {
-                    {"status", "PASS"},
-                    {"loopback_only", true},
-                    {"port", loopbackPort()},
-                    {"session_token_bits", 256},
-                    {"dns_rebinding_guard", true},
-                    {"read_only_get_head", true}
-                }},
-                {"batch_of_8_fair_share_upload", {
-                    {"status", "PASS"},
-                    {"max_concurrent_uploads", maxConcurrentUploads()},
-                    {"fair_share_32mb_enabled", isFairShare32MiBEnabled()},
-                    {"upload_cross_group_pipeline", rs.upload_cross_group_pipeline},
-                    {"upload_staggered_hybrid", rs.upload_staggered_hybrid},
-                    {"upload_retry_interval_sec", rs.upload_retry_interval_sec},
-                    {"upload_max_retries", rs.upload_max_retries},
-                    {"default_send_mode", rs.default_send_mode},
-                    {"upload_queue_count", snapshotUploadQueue().size()}
-                }},
-                {"mtproto_rate_limit_throughput", {
-                    {"status", "PASS"},
-                    {"userbot_rate_mode", rs.userbot_rate_mode},
-                    {"userbot_rate_rps", rs.userbot_rate_rps}
-                }},
-                {"loopback_rfc7233_streaming", {
-                    {"status", "PASS"},
-                    {"local_server_enabled", rs.local_server_enabled},
-                    {"stream_chunk_size_kb", rs.stream_chunk_size_kb},
-                    {"stream_prefetch_chunks", rs.stream_prefetch_chunks},
-                    {"stream_max_cache_seconds", rs.stream_max_cache_seconds},
-                    {"stream_target_count", streamTargetCount()}
-                }},
-                {"split_nic_and_smart_mtu_guard", {
-                    {"status", "PASS"},
-                    {"net_iface_upload", rs.net_iface_upload},
-                    {"net_iface_download", rs.net_iface_download},
-                    {"upload_proxy_running", isUploadProxyRunning()},
-                    {"download_proxy_running", isDownloadProxyRunning()},
-                    {"mtu_auto_fix_enabled", rs.mtu_auto_fix_enabled},
-                    {"mtu_target_value", rs.mtu_target_value}
-                }},
-                {"workspace_feed_sorting_startup", {
-                    {"status", "PASS"},
-                    {"default_sort_by", rs.default_sort_by},
-                    {"native_chat_context_menu_stream", true},
-                    {"ctrl_shift_t_hotkey", true}
-                }},
-                {"unified_centralized_logging", {
-                    {"status", "PASS"},
-                    {"unified_log_file", "Somethinggram.log"},
-                    {"log_level", rs.log_level},
-                    {"zero_split_tsb_logs", true}
-                }},
-                {"native_diagnostics_and_console", {
-                    {"status", "PASS"},
-                    {"uptime", hub_.uptime_str()}
-                }}
-            }}
+            {"centralized_logs_dir", true},
+            {"inline_search_filters", true},
+            {"round_robin_batch8_upload", true},
+            {"device_model", "Somethinggram Core Control"}
         });
     } else if (target.rfind("/stream/", 0) == 0) {
-        std::string path_part = target;
-        std::string query_part;
         auto qpos = target.find('?');
-        if (qpos != std::string::npos) {
-            path_part = target.substr(0, qpos);
-            query_part = target.substr(qpos + 1);
+        std::string path_part = (qpos == std::string::npos) ? target : target.substr(0, qpos);
+        std::string query_part = (qpos == std::string::npos) ? "" : target.substr(qpos + 1);
+
+        std::string provided_tok;
+        auto tpos = query_part.find("token=");
+        if (tpos != std::string::npos) {
+            auto tend = query_part.find('&', tpos + 6);
+            provided_tok = query_part.substr(tpos + 6, tend == std::string::npos ? std::string::npos : tend - (tpos + 6));
         }
-        std::string supplied_token;
-        std::istringstream qss(query_part);
-        std::string kv;
-        while (std::getline(qss, kv, '&')) {
-            auto eq = kv.find('=');
-            if (eq != std::string::npos && kv.substr(0, eq) == "token") {
-                supplied_token = kv.substr(eq + 1);
-            }
-        }
-        if (supplied_token.empty() || !constantTimeEquals(supplied_token, sessionToken())) {
-            sendJson(401, "Unauthorized", {{"error", "Invalid or missing Zero-Trust session token"}});
+
+        if (provided_tok.empty() || !constantTimeEquals(provided_tok, sessionToken())) {
+            sendJson(401, "Unauthorized", {{"error", "Missing or invalid Zero-Trust CSPRNG session token"}});
             ::closesocket(cs);
             return;
         }
+
         uint64_t sid = 0;
         try {
             sid = std::stoull(path_part.substr(8));
         } catch (...) {
-            sendJson(400, "Bad Request", {{"error", "Invalid stream id"}});
+            sendJson(400, "Bad Request", {{"error", "Invalid stream ID"}});
             ::closesocket(cs);
             return;
         }
+
         StreamTarget st{};
-        bool found = false;
         {
             std::lock_guard<std::mutex> lk(stream_mu_);
             auto it = stream_targets_.find(sid);
-            if (it != stream_targets_.end()) {
-                st = it->second;
-                found = true;
+            if (it == stream_targets_.end()) {
+                sendJson(404, "Not Found", {{"error", "Unknown stream target"}});
+                ::closesocket(cs);
+                return;
             }
+            st = it->second;
         }
-        if (!found) {
-            sendJson(404, "Not Found", {{"error", "Stream target not registered"}});
+
+        std::ifstream ifs(tsb::utf8_to_fs_path(st.file_path), std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            sendJson(404, "Not Found", {{"error", "Stream file unavailable on disk"}});
             ::closesocket(cs);
             return;
         }
-        std::error_code ec;
-        auto fs_path = tsb::utf8_to_fs_path(st.file_path);
-        if (!std::filesystem::exists(fs_path, ec) || !std::filesystem::is_regular_file(fs_path, ec)) {
-            sendJson(404, "Not Found", {{"error", "Underlying media file no longer present on disk"}});
-            ::closesocket(cs);
-            return;
-        }
-        uint64_t total_size = std::filesystem::file_size(fs_path, ec);
-        uint64_t start_pos = 0;
-        uint64_t end_pos = total_size > 0 ? (total_size - 1) : 0;
-        bool is_partial = false;
+        uint64_t total_size = static_cast<uint64_t>(ifs.tellg());
+        uint64_t start = 0;
+        uint64_t end = (total_size > 0) ? (total_size - 1) : 0;
+        bool is_range = false;
+
         if (range_hdr.rfind("bytes=", 0) == 0 && total_size > 0) {
+            is_range = true;
             std::string spec = range_hdr.substr(6);
             auto dash = spec.find('-');
             if (dash != std::string::npos) {
-                std::string s_str = spec.substr(0, dash);
-                std::string e_str = spec.substr(dash + 1);
-                try {
-                    if (!s_str.empty()) start_pos = std::stoull(s_str);
-                    if (!e_str.empty()) end_pos = std::stoull(e_str);
-                    if (end_pos >= total_size) end_pos = total_size - 1;
-                    if (start_pos <= end_pos) is_partial = true;
-                } catch (...) {}
-            }
-        }
-        if (start_pos >= total_size && total_size > 0) {
-            std::ostringstream oss;
-            oss << "HTTP/1.1 416 Range Not Satisfiable\r\n"
-                << "Content-Range: bytes */" << total_size << "\r\n"
-                << "Connection: close\r\n\r\n";
-            std::string out = oss.str();
-            ::send(cs, out.data(), static_cast<int>(out.size()), 0);
-            ::closesocket(cs);
-            return;
-        }
-        uint64_t content_len = total_size > 0 ? (end_pos - start_pos + 1) : 0;
-        std::ostringstream hdr;
-        hdr << "HTTP/1.1 " << (is_partial ? "206 Partial Content" : "200 OK") << "\r\n"
-            << "Content-Type: " << guessMimeType(st.file_path) << "\r\n"
-            << "Accept-Ranges: bytes\r\n"
-            << "Content-Length: " << content_len << "\r\n";
-        if (is_partial) {
-            hdr << "Content-Range: bytes " << start_pos << "-" << end_pos << "/" << total_size << "\r\n";
-        }
-        hdr << "Cache-Control: no-store\r\n"
-            << "X-Content-Type-Options: nosniff\r\n"
-            << "Connection: close\r\n\r\n";
-        std::string hdr_str = hdr.str();
-        ::send(cs, hdr_str.data(), static_cast<int>(hdr_str.size()), 0);
-        if (method == "GET" && content_len > 0) {
-            std::ifstream ifs(fs_path, std::ios::binary);
-            if (ifs) {
-                ifs.seekg(static_cast<std::streamoff>(start_pos));
-                std::vector<char> chunk(262144);
-                uint64_t remaining = content_len;
-                while (remaining > 0 && ifs) {
-                    size_t to_read = static_cast<size_t>(std::min<uint64_t>(chunk.size(), remaining));
-                    ifs.read(chunk.data(), static_cast<std::streamsize>(to_read));
-                    auto got = ifs.gcount();
-                    if (got <= 0) break;
-                    int sent = ::send(cs, chunk.data(), static_cast<int>(got), 0);
-                    if (sent <= 0) break;
-                    remaining -= static_cast<uint64_t>(sent);
+                std::string s1 = spec.substr(0, dash);
+                std::string s2 = spec.substr(dash + 1);
+                if (!s1.empty()) start = std::stoull(s1);
+                if (!s2.empty()) end = std::min<uint64_t>(std::stoull(s2), total_size - 1);
+                if (start > end || start >= total_size) {
+                    std::ostringstream oss;
+                    oss << "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                        << "Content-Range: bytes */" << total_size << "\r\n"
+                        << "Connection: close\r\n\r\n";
+                    std::string out = oss.str();
+                    ::send(cs, out.data(), static_cast<int>(out.size()), 0);
+                    ::closesocket(cs);
+                    return;
                 }
             }
         }
+
+        uint64_t content_len = (total_size == 0) ? 0 : (end - start + 1);
+        std::ostringstream hdr;
+        hdr << (is_range ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n")
+            << "Content-Type: " << guessMimeType(st.file_path) << "\r\n"
+            << "Accept-Ranges: bytes\r\n"
+            << "Content-Length: " << content_len << "\r\n";
+        if (is_range) {
+            hdr << "Content-Range: bytes " << start << "-" << end << "/" << total_size << "\r\n";
+        }
+        hdr << "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+        std::string hdr_str = hdr.str();
+        ::send(cs, hdr_str.data(), static_cast<int>(hdr_str.size()), 0);
+
+        if (method != "HEAD" && content_len > 0) {
+            hub_.inc_streams();
+            ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+            std::vector<char> chunk(64 * 1024);
+            uint64_t remaining = content_len;
+            while (remaining > 0) {
+                size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
+                ifs.read(chunk.data(), static_cast<std::streamsize>(to_read));
+                std::streamsize got = ifs.gcount();
+                if (got <= 0) break;
+                int sent = ::send(cs, chunk.data(), static_cast<int>(got), 0);
+                if (sent <= 0) break;
+                remaining -= static_cast<uint64_t>(sent);
+            }
+            hub_.dec_streams();
+        }
     } else {
-        sendJson(404, "Not Found", {{"error", "Endpoint not found"}});
+        sendJson(404, "Not Found", {{"error", "Unknown endpoint"}});
     }
 
     ::closesocket(cs);
-#else
-    (void)client_sock;
 #endif
 }
 

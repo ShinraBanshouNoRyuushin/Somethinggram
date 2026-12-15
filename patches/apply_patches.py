@@ -459,20 +459,71 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 	});"""
         if inc_anchor not in mmtxt or menu_anchor not in mmtxt:
             raise RuntimeError('Could not locate expected anchors in window/window_main_menu.cpp')
-        mmtxt = mmtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/settings_telestream.h"', 1)
+        mmtxt = mmtxt.replace(
+            inc_anchor,
+            inc_anchor + '\n#include "settings/sections/settings_telestream.h"\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_version.hpp"',
+            1,
+        )
         mmtxt = mmtxt.replace(
             menu_anchor,
             menu_anchor
-            + """
-
-	addAction(
-		rpl::single(u"Somethinggram Engine"_q),
-		{ &st::menuIconPowerUsage }
-	)->setClickedCallback([=] {
-		controller->showSettings(Settings::TeleStreamId());
-	});""",
+            + '\n\n\taddAction(\n'
+            + '\t\trpl::single(u"Somethinggram Engine"_q),\n'
+            + '\t\t{ &st::menuIconPowerUsage }\n'
+            + '\t)->setClickedCallback([=] {\n'
+            + '\t\tcontroller->showSettings(Settings::TeleStreamId());\n'
+            + '\t});',
             1,
         )
+        brand_old = (
+            '\t_telegram->setMarkedText(tr::link(\n'
+            '\t\tu"Telegram Desktop"_q,\n'
+            '\t\tu"https://desktop.telegram.org"_q));'
+        )
+        brand_new = (
+            '\t_telegram->setMarkedText(tr::link(\n'
+            '\t\tu"Somethinggram"_q,\n'
+            '\t\tu"https://github.com/ShinraBanshouNoRyuushin/Somethinggram"_q));'
+        )
+        if brand_old not in mmtxt:
+            raise RuntimeError('Missing _telegram footer brand anchor in window_main_menu.cpp')
+        mmtxt = mmtxt.replace(brand_old, brand_new, 1)
+        ver_old = (
+            '\t_version->setMarkedText(\n'
+            '\t\ttr::link(\n'
+            '\t\t\tCore::BuildIsCanary\n'
+            '\t\t\t\t? currentVersionShortText()\n'
+            '\t\t\t\t: tr::lng_settings_current_version(\n'
+            '\t\t\t\t\ttr::now,\n'
+            '\t\t\t\t\tlt_version,\n'
+            '\t\t\t\t\tcurrentVersionShortText()),\n'
+            '\t\t\t1) // Link 1.\n'
+            '\t\t.append(QChar(\' \'))\n'
+            '\t\t.append(QChar(8211))\n'
+            '\t\t.append(QChar(\' \'))\n'
+            '\t\t.append(tr::link(tr::lng_menu_about(tr::now), 2))); // Link 2.\n'
+            '\t_version->setLink(\n'
+            '\t\t1,\n'
+            '\t\tstd::make_shared<UrlClickHandler>(Core::App().changelogLink()));'
+        )
+        ver_new = (
+            '\t_version->setMarkedText(\n'
+            '\t\ttr::link(\n'
+            '\t\t\tu"v"_q + QString::fromLatin1(TSB_VERSION_STR) + u" · tdesktop "_q + currentVersionShortText(),\n'
+            '\t\t\t1) // Link 1.\n'
+            '\t\t.append(QChar(\' \'))\n'
+            '\t\t.append(QChar(8211))\n'
+            '\t\t.append(QChar(\' \'))\n'
+            '\t\t.append(tr::link(tr::lng_menu_about(tr::now), 2))); // Link 2.\n'
+        '\t_version->setLink(\n'
+            '\t\t1,\n'
+            '\t\tstd::make_shared<LambdaClickHandler>([=] {\n'
+            '\t\t\tSettings::ShowSomethinggramVersionBox(controller);\n'
+            '\t\t}));'
+        )
+        if ver_old not in mmtxt:
+            raise RuntimeError('Missing _version footer anchor in window_main_menu.cpp')
+        mmtxt = mmtxt.replace(ver_old, ver_new, 1)
         mm_cpp.write_text(mmtxt, encoding='utf-8')
         print('[OK] Added native TeleStream Engine action to window/window_main_menu.cpp')
 
@@ -507,8 +558,86 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 	}, &st::menuIconLink);""",
             1,
         )
+        msg_act_anchor = '\tAddMessageActions(result, request, list);'
+        if msg_act_anchor not in cmtxt:
+            raise RuntimeError('Missing AddMessageActions anchor in history_view_context_menu.cpp')
+        tsb_ctx_extra = (
+            msg_act_anchor + '\n'
+            '\tif (!request.selectedItems.empty()) {\n'
+            '\t\tconst auto selCount = int(request.selectedItems.size());\n'
+            '\t\tconst auto selItems = request.selectedItems;\n'
+            '\t\tresult->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {\n'
+            '\t\t\tstd::vector<std::pair<std::string, std::string>> files;\n'
+            '\t\t\tfor (const auto &si : selItems) {\n'
+            '\t\t\t\tif (const auto m = list->controller()->session().data().message(si.msgId)) {\n'
+            '\t\t\t\t\tif (const auto media = m->media()) {\n'
+            '\t\t\t\t\t\tif (const auto doc = media->document()) {\n'
+            '\t\t\t\t\t\t\tconst auto fp = doc->filepath(true);\n'
+            '\t\t\t\t\t\t\tif (!fp.isEmpty()) {\n'
+            '\t\t\t\t\t\t\t\tconst auto nm = doc->filename().isEmpty() ? u"media"_q : doc->filename();\n'
+            '\t\t\t\t\t\t\t\tfiles.emplace_back(fp.toUtf8().toStdString(), nm.toUtf8().toStdString());\n'
+            '\t\t\t\t\t\t\t}\n'
+            '\t\t\t\t\t\t}\n'
+            '\t\t\t\t\t}\n'
+            '\t\t\t\t}\n'
+            '\t\t\t}\n'
+            '\t\t\tif (files.empty()) {\n'
+            '\t\t\t\tlist->controller()->showToast(u"Download selected media files first to create a playlist"_q);\n'
+            '\t\t\t\treturn;\n'
+            '\t\t\t}\n'
+            '\t\t\tconst auto m3u = TeleStream::TeleStreamRuntime::instance().createLivestreamPlaylist(files);\n'
+            '\t\t\tconst auto qm3u = QString::fromUtf8(m3u.data(), int(m3u.size()));\n'
+            '\t\t\tQGuiApplication::clipboard()->setText(qm3u);\n'
+            '\t\t\tlist->controller()->showToast(u"Created M3U8 playlist (%1 items) & copied path"_q.arg(int(files.size())));\n'
+            '\t\t}, &st::menuIconVideoChat);\n'
+            '\t\tresult->addAction(u"Copy Stream Links (%1)"_q.arg(selCount), [=] {\n'
+            '\t\t\tQStringList urls;\n'
+            '\t\t\tfor (const auto &si : selItems) {\n'
+            '\t\t\t\tif (const auto m = list->controller()->session().data().message(si.msgId)) {\n'
+            '\t\t\t\t\tif (const auto media = m->media()) {\n'
+            '\t\t\t\t\t\tif (const auto doc = media->document()) {\n'
+            '\t\t\t\t\t\t\tconst auto fp = doc->filepath(true);\n'
+            '\t\t\t\t\t\t\tif (!fp.isEmpty()) {\n'
+            '\t\t\t\t\t\t\t\tconst auto nm = doc->filename().isEmpty() ? u"media"_q : doc->filename();\n'
+            '\t\t\t\t\t\t\t\tconst auto u = TeleStream::TeleStreamRuntime::instance().registerStreamFile(fp.toUtf8().toStdString(), nm.toUtf8().toStdString());\n'
+            '\t\t\t\t\t\t\t\turls.push_back(QString::fromUtf8(u.data(), int(u.size())));\n'
+            '\t\t\t\t\t\t\t}\n'
+            '\t\t\t\t\t\t}\n'
+            '\t\t\t\t\t}\n'
+            '\t\t\t\t}\n'
+            '\t\t\t}\n'
+            '\t\t\tif (urls.isEmpty()) {\n'
+            '\t\t\t\tlist->controller()->showToast(u"Download selected media files first to copy stream links"_q);\n'
+            '\t\t\t\treturn;\n'
+            '\t\t\t}\n'
+            '\t\t\tQGuiApplication::clipboard()->setText(urls.join(QChar(\'\\n\')));\n'
+            '\t\t\tlist->controller()->showToast(u"Copied %1 Somethinggram stream link(s)"_q.arg(urls.size()));\n'
+            '\t\t}, &st::menuIconLink);\n'
+            '\t} else if (item) {\n'
+            '\t\tresult->addAction(u"Pin to Sidebar (Special Message)"_q, [=] {\n'
+            '\t\t\tif (const auto m = list->controller()->session().data().message(itemId)) {\n'
+            '\t\t\t\tconst auto txt = m->originalText().text;\n'
+            '\t\t\t\tQString tag = u"#MSG_%1"_q.arg(itemId.msg.bare);\n'
+            '\t\t\t\tconst auto hashPos = txt.indexOf(QChar(\'#\'));\n'
+            '\t\t\t\tif (hashPos >= 0) {\n'
+            '\t\t\t\t\tint endPos = hashPos + 1;\n'
+            '\t\t\t\t\twhile (endPos < txt.size() && (txt[endPos].isLetterOrNumber() || txt[endPos] == QChar(\'_\'))) ++endPos;\n'
+            '\t\t\t\t\tif (endPos > hashPos + 1) tag = txt.mid(hashPos, endPos - hashPos);\n'
+            '\t\t\t\t}\n'
+            '\t\t\t\tQString lbl = txt.simplified().left(48);\n'
+            '\t\t\t\tif (lbl.isEmpty()) lbl = m->history()->peer->name();\n'
+            '\t\t\t\tTeleStream::TeleStreamRuntime::instance().addSpecialMessage(\n'
+            '\t\t\t\t\tlbl.toUtf8().toStdString(), tag.toUtf8().toStdString(),\n'
+            '\t\t\t\t\tstd::to_string(itemId.peer.value), int64_t(itemId.msg.bare),\n'
+            '\t\t\t\t\tm->history()->peer->name().toUtf8().toStdString(), txt.toUtf8().toStdString());\n'
+            '\t\t\t\tlist->controller()->showToast(u"Pinned %1 to Special Messages sidebar"_q.arg(tag));\n'
+            '\t\t\t}\n'
+            '\t\t}, &st::menuIconPin);\n'
+            '\t}'
+        )
+        cmtxt = cmtxt.replace(msg_act_anchor, tsb_ctx_extra, 1)
         cm_cpp.write_text(cmtxt, encoding='utf-8')
-        print('[OK] Added native Stream via TeleStream Loopback to history_view_context_menu.cpp')
+        print('[OK] Added full TSB right-click context menu parity to history_view_context_menu.cpp')
 
     # 6. Telegram/SourceFiles/storage/file_upload.cpp — native Batch-of-8 32 MiB Fair-Share MTProto Upload Pipeline
     fu_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'storage' / 'file_upload.cpp'
@@ -519,7 +648,11 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         part_anchor = 'if (alreadySent + willProbablyBeSent > kMaxUploadPerSession) {'
         if inc_anchor not in futxt or sess_anchor not in futxt or part_anchor not in futxt:
             raise RuntimeError('Could not locate expected anchors in storage/file_upload.cpp')
-        futxt = futxt.replace(inc_anchor, inc_anchor + '\n#include "telestream/tsb_runtime.hpp"', 1)
+        futxt = futxt.replace(
+            inc_anchor,
+            inc_anchor + '\n#include "telestream/tsb_runtime.hpp"\n#include <QtCore/QMetaObject>\n#include <QtCore/QPointer>',
+            1,
+        )
         futxt = futxt.replace(
             sess_anchor,
             'return (count < TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads())',
@@ -548,7 +681,11 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 + '\t\tconst auto tsbRawPath = file->filepath.isEmpty() ? QStringLiteral("telegram_media") : QFileInfo(file->filepath).fileName();\n'
                 + '\t\tconst auto tsbName = tsbRawPath.isEmpty() ? std::string("telegram_media") : tsbRawPath.toUtf8().toStdString();\n'
                 + '\t\tconst auto tsbSize = uint64_t(std::max<int64>(file->filesize, file->partssize));\n'
-                + '\t\tTeleStream::TeleStreamRuntime::instance().onNativeUploadStarted(tsbKey, tsbName, tsbSize);\n'
+                + '\t\tTeleStream::TeleStreamRuntime::instance().onNativeUploadStarted(tsbKey, tsbName, tsbSize, [weakSelf = QPointer<Uploader>(this), itemId] {\n'
+                + '\t\t\tif (weakSelf) {\n'
+                + '\t\t\t\tQMetaObject::invokeMethod(weakSelf.data(), [weakSelf, itemId] { if (weakSelf) weakSelf->cancel(itemId); }, Qt::QueuedConnection);\n'
+                + '\t\t\t}\n'
+                + '\t\t});\n'
                 + '\t}',
                 1,
             )
@@ -599,6 +736,48 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 1,
             )
 
+        rr_old = (
+            'Uploader::Entry *Uploader::chooseEntryForNextRequest() {\n'
+            '\tfor (auto i = begin(_queue); i != end(_queue); ++i) {\n'
+            '\t\tif (i->preparing) {\n'
+            '\t\t\tcontinue;\n'
+            '\t\t}\n'
+            '\t\tif (i->partsSent < i->parts->size()\n'
+            '\t\t\t|| i->docPartsSent < i->docPartsCount) {\n'
+            '\t\t\treturn &*i;\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\treturn nullptr;\n'
+            '}'
+        )
+        rr_new = (
+            'Uploader::Entry *Uploader::chooseEntryForNextRequest() {\n'
+            '\tstatic size_t tsbRrCursor = 0;\n'
+            '\tconst auto maxSlots = std::max(1, TeleStream::TeleStreamRuntime::instance().maxConcurrentUploads());\n'
+            '\tstd::vector<Entry*> activeBatch;\n'
+            '\tactiveBatch.reserve(maxSlots);\n'
+            '\tfor (auto i = begin(_queue); i != end(_queue); ++i) {\n'
+            '\t\tif (i->preparing) {\n'
+            '\t\t\tcontinue;\n'
+            '\t\t}\n'
+            '\t\tif (i->partsSent < i->parts->size()\n'
+            '\t\t\t|| i->docPartsSent < i->docPartsCount) {\n'
+            '\t\t\tactiveBatch.push_back(&*i);\n'
+            '\t\t\tif (int(activeBatch.size()) >= maxSlots) {\n'
+            '\t\t\t\tbreak;\n'
+            '\t\t\t}\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\tif (activeBatch.empty()) {\n'
+            '\t\treturn nullptr;\n'
+            '\t}\n'
+            '\tconst auto idx = (tsbRrCursor++) % activeBatch.size();\n'
+            '\treturn activeBatch[idx];\n'
+            '}'
+        )
+        if rr_old not in futxt:
+            raise RuntimeError('Missing chooseEntryForNextRequest anchor in storage/file_upload.cpp')
+        futxt = futxt.replace(rr_old, rr_new, 1)
         fu_cpp.write_text(futxt, encoding='utf-8')
         print('[OK] Wired Batch-of-8 32 MiB Fair-Share + Live Uploader Telemetry into storage/file_upload.cpp')
 
@@ -677,29 +856,42 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
     dwctxt = dw_cpp.read_text(encoding='utf-8')
     if 'tsb_ui_widgets.h' not in dwctxt:
         inc_anchor = '#include "dialogs/dialogs_widget.h"'
-        top_anchor = '\tconst auto expandedStoriesTop = filterAreaTop + filterAreaHeight;'
+        search_geom_anchor = (
+            '\t_search->setGeometryToLeft(\n'
+            '\t\tfilterLeft,\n'
+            '\t\tfilterTop,\n'
+            '\t\tfilterWidth,\n'
+            '\t\t_search->height());'
+        )
         bot_anchor = '\tputBottomButton(_loadMoreChats);'
-        assert inc_anchor in dwctxt and top_anchor in dwctxt and bot_anchor in dwctxt, 'Missing anchors in dialogs_widget.cpp'
+        assert inc_anchor in dwctxt and search_geom_anchor in dwctxt and bot_anchor in dwctxt, 'Missing anchors in dialogs_widget.cpp'
         dwctxt = dwctxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"', 1)
 
-        # Lazily create + lay out both TSB widgets right inside updateControlsGeometry() so zero constructor risk!
-        top_inject = (
-            '\tif (!_tsbSearchFilterStrip && _layout != Layout::Child) {\n'
-            '\t\t_tsbSearchFilterStrip.create(this);\n'
+        # Inline Aa / All / Filter controls inside the top search bar (same background color as search bar)
+        search_geom_inject = (
+            '\tif (!_tsbSearchFilterStrip && _layout != Layout::Child && _searchControls) {\n'
+            '\t\t_tsbSearchFilterStrip.create(_searchControls.data());\n'
             '\t\t_tsbSearchFilterStrip->show();\n'
             '\t}\n'
-            '\tauto tsbFilterStripH = 0;\n'
+            '\tauto tsbSearchWidth = filterWidth;\n'
             '\tif (_tsbSearchFilterStrip) {\n'
-            '\t\tconst auto showStrip = (narrowRatio < 0.25) && (barw >= 210);\n'
+            '\t\tconst auto showStrip = (narrowRatio < 0.25) && (filterWidth >= 230) && !_subsectionTopBar;\n'
             '\t\t_tsbSearchFilterStrip->setVisible(showStrip);\n'
             '\t\tif (showStrip) {\n'
-            '\t\t\ttsbFilterStripH = _tsbSearchFilterStrip->height();\n'
-            '\t\t\t_tsbSearchFilterStrip->setGeometry(0, filterAreaTop + filterAreaHeight, ratiow, tsbFilterStripH);\n'
+            '\t\t\tconst auto stripW = _tsbSearchFilterStrip->width();\n'
+            '\t\t\ttsbSearchWidth = std::max(90, filterWidth - stripW - 4);\n'
+            '\t\t\tconst auto stripY = filterTop + std::max(0, (_search->height() - _tsbSearchFilterStrip->height()) / 2);\n'
+            '\t\t\t_tsbSearchFilterStrip->moveToLeft(filterLeft + tsbSearchWidth + 4, stripY);\n'
+            '\t\t\t_tsbSearchFilterStrip->raise();\n'
             '\t\t}\n'
             '\t}\n'
-            '\tconst auto expandedStoriesTop = filterAreaTop + filterAreaHeight + tsbFilterStripH;'
+            '\t_search->setGeometryToLeft(\n'
+            '\t\tfilterLeft,\n'
+            '\t\tfilterTop,\n'
+            '\t\ttsbSearchWidth,\n'
+            '\t\t_search->height());'
         )
-        dwctxt = dwctxt.replace(top_anchor, top_inject, 1)
+        dwctxt = dwctxt.replace(search_geom_anchor, search_geom_inject, 1)
 
         bot_inject = (
             bot_anchor
@@ -724,6 +916,107 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         dwctxt = dwctxt.replace(bot_anchor, bot_inject, 1)
         dw_cpp.write_text(dwctxt, encoding='utf-8')
         print('[OK] Wired native TSB Search Filter Strip + Special Messages Dock into dialogs_widget.cpp')
+
+    # 9. Telegram/SourceFiles/boxes/about_box.cpp — Somethinggram About Window + Dual Version + GitHub/Releases links
+    ab_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'boxes' / 'about_box.cpp'
+    abtxt = ab_cpp.read_text(encoding='utf-8')
+    if 'TSB_SOMETHINGGRAM_ABOUT_BOX' not in abtxt:
+        ab_inc = '#include "boxes/about_box.h"'
+        ab_t1 = (
+            'rpl::producer<TextWithEntities> Text1() {\n'
+            '\treturn tr::lng_about_text1(\n'
+            '\t\tlt_api_link,\n'
+            '\t\ttr::lng_about_text1_api(tr::url(u"https://core.telegram.org/api"_q)),\n'
+            '\t\ttr::marked);\n'
+            '}'
+        )
+        ab_t2 = (
+            'rpl::producer<TextWithEntities> Text2() {\n'
+            '\treturn tr::lng_about_text2(\n'
+            '\t\tlt_gpl_link,\n'
+            '\t\trpl::single(tr::link(\n'
+            '\t\t\t"GNU GPL",\n'
+            '\t\t\t"https://github.com/telegramdesktop/tdesktop/blob/master/LICENSE")),\n'
+            '\t\tlt_github_link,\n'
+            '\t\trpl::single(tr::link(\n'
+            '\t\t\t"GitHub",\n'
+            '\t\t\t"https://github.com/telegramdesktop/tdesktop")),\n'
+            '\t\ttr::marked);\n'
+            '}'
+        )
+        ab_t3 = (
+            'rpl::producer<TextWithEntities> Text3() {\n'
+            '\treturn tr::lng_about_text3(\n'
+            '\t\tlt_faq_link,\n'
+            '\t\ttr::lng_about_text3_faq(tr::url(telegramFaqLink())),\n'
+            '\t\ttr::marked);\n'
+            '}'
+        )
+        ab_title = '\tbox->setTitle(u"Telegram Desktop"_q);'
+        ab_ver = (
+            '\t\t\ttr::lng_about_version(\n'
+            '\t\t\t\ttr::now,\n'
+            '\t\t\t\tlt_version,\n'
+            '\t\t\t\tcurrentVersionText()),'
+        )
+        ab_chg = '\t\t\tFile::OpenUrl(Core::App().changelogLink());'
+        for nm, anc in [('inc', ab_inc), ('t1', ab_t1), ('t2', ab_t2), ('t3', ab_t3), ('title', ab_title), ('ver', ab_ver), ('chg', ab_chg)]:
+            if anc not in abtxt:
+                raise RuntimeError(f'Missing {nm} anchor in boxes/about_box.cpp')
+        abtxt = abtxt.replace(ab_inc, ab_inc + '\n// [TSB_SOMETHINGGRAM_ABOUT_BOX]\n#include "telestream/tsb_version.hpp"', 1)
+        abtxt = abtxt.replace(
+            ab_t1,
+            'rpl::producer<TextWithEntities> Text1() {\n'
+            '\treturn rpl::single(TextWithEntities{ u"Hardened native C++23 client built on "_q }\n'
+            '\t\t.append(tr::link(u"Telegram API"_q, u"https://core.telegram.org/api"_q))\n'
+            '\t\t.append(u" with Batch-of-8 Fair-Share uploads, zero-trust loopback streaming, and centralized TRACE logging."_q));\n'
+            '}',
+            1,
+        )
+        abtxt = abtxt.replace(
+            ab_t2,
+            'rpl::producer<TextWithEntities> Text2() {\n'
+            '\treturn rpl::single(TextWithEntities{ u"Licensed under "_q }\n'
+            '\t\t.append(tr::link(u"GNU GPL v3"_q, u"https://github.com/ShinraBanshouNoRyuushin/Somethinggram/blob/Master/LICENSE"_q))\n'
+            '\t\t.append(u". Source code and issue tracker are available on "_q)\n'
+            '\t\t.append(tr::link(u"GitHub"_q, u"https://github.com/ShinraBanshouNoRyuushin/Somethinggram"_q))\n'
+            '\t\t.append(u"."_q));\n'
+            '}',
+            1,
+        )
+        abtxt = abtxt.replace(
+            ab_t3,
+            'rpl::producer<TextWithEntities> Text3() {\n'
+            '\treturn rpl::single(TextWithEntities{ u"Download verified builds and changelogs from "_q }\n'
+            '\t\t.append(tr::link(u"Latest Releases"_q, u"https://github.com/ShinraBanshouNoRyuushin/Somethinggram/releases/latest"_q))\n'
+            '\t\t.append(u"."_q));\n'
+            '}',
+            1,
+        )
+        abtxt = abtxt.replace(ab_title, '\tbox->setTitle(u"Somethinggram"_q);', 1)
+        abtxt = abtxt.replace(
+            ab_ver,
+            '\t\t\tu"Somethinggram v"_q + QString::fromLatin1(TSB_VERSION_STR) + u" · Telegram "_q + currentVersionText(),',
+            1,
+        )
+        abtxt = abtxt.replace(
+            ab_chg,
+            '\t\t\tFile::OpenUrl(u"https://github.com/ShinraBanshouNoRyuushin/Somethinggram/releases/latest"_q);',
+            1,
+        )
+        ab_cpp.write_text(abtxt, encoding='utf-8')
+        print('[OK] Patched Somethinggram About window & release links in boxes/about_box.cpp')
+
+    # 10. Telegram/SourceFiles/mtproto/mtp_instance.cpp — Device Model = Somethinggram Core Control
+    mtp_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'mtproto' / 'mtp_instance.cpp'
+    mtptxt = mtp_cpp.read_text(encoding='utf-8')
+    if 'Somethinggram Core Control' not in mtptxt:
+        dm_old = '\t_deviceModelDefault = std::move(fields.deviceModel);'
+        if dm_old not in mtptxt:
+            raise RuntimeError('Missing _deviceModelDefault anchor in mtproto/mtp_instance.cpp')
+        mtptxt = mtptxt.replace(dm_old, '\t_deviceModelDefault = u"Somethinggram Core Control"_q;', 1)
+        mtp_cpp.write_text(mtptxt, encoding='utf-8')
+        print('[OK] Set MTProto default device model -> Somethinggram Core Control in mtproto/mtp_instance.cpp')
 
 
 

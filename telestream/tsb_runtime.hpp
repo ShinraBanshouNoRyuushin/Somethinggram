@@ -11,10 +11,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -27,17 +29,25 @@
 #ifdef max
 #undef max
 #endif
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #endif
 
 namespace TeleStream {
 
 struct UploadQueueItem {
     uint64_t id = 0;
+    uint64_t native_key = 0;
     std::string file_path;
     std::string file_name;
     uint64_t size_bytes = 0;
     uint64_t uploaded_bytes = 0;
     std::string status = "queued"; // queued | active | completed | failed
+    std::string error_reason;
     bool has_video_thumb = false;
     double speed_mbps = 0.0;
 };
@@ -48,6 +58,7 @@ struct UploadSummary {
     size_t completed_count = 0;
     size_t failed_count = 0;
     double total_speed_mbps = 0.0;
+    uint64_t total_remaining_bytes = 0;
     uint64_t revision = 0;
 };
 
@@ -55,6 +66,8 @@ struct SpecialMessageEntry {
     std::string title;
     std::string tag;
     std::string chat_id;
+    std::string chat_title;
+    std::string text;
     int64_t message_id = 0;
 };
 
@@ -92,6 +105,7 @@ public:
 
     // Register a local/downloaded Telegram media file for Zero-Trust 127.0.0.1 Range streaming (VLC/mpv)
     std::string registerStreamFile(const std::string& abs_path, const std::string& display_name);
+    std::string createLivestreamPlaylist(const std::vector<std::pair<std::string, std::string>>& items);
     size_t streamTargetCount() const;
 
     // Native MTProto Storage::Uploader tuning (Batch-of-8 32 MiB Fair-Share Upload Pipeline)
@@ -114,6 +128,10 @@ public:
     uint64_t enqueueUploadFile(const std::string& abs_path);
     std::vector<UploadQueueItem> snapshotUploadQueue() const;
     void clearUploadQueue();
+    size_t clearCompletedUploads();
+    bool cancelUploadItem(uint64_t id);
+    bool dismissUploadItem(uint64_t id);
+    bool retryUploadItem(uint64_t id);
     size_t retryFailedUploads();
     std::vector<StreamTarget> snapshotStreamTargets() const;
     size_t sweepStagingCache();
@@ -122,7 +140,11 @@ public:
     size_t evictExpiredStreamCaches();
 
     // Live native MTProto Storage::Uploader bridge (drives Top-Bar Uploads Pill & Upload Queue Dialog)
-    void onNativeUploadStarted(uint64_t key, const std::string& file_name, uint64_t total_bytes);
+    void onNativeUploadStarted(
+        uint64_t key,
+        const std::string& file_name,
+        uint64_t total_bytes,
+        std::function<void()> cancel_cb = nullptr);
     void onNativeUploadProgress(uint64_t key, uint64_t uploaded_bytes, uint64_t total_bytes);
     void onNativeUploadCompleted(uint64_t key);
     void onNativeUploadFailed(uint64_t key, const std::string& reason);
@@ -132,8 +154,15 @@ public:
 
     // Docked Special Messages persistence (telestreambot.settings.json special_messages)
     std::vector<SpecialMessageEntry> snapshotSpecialMessages() const;
-    bool addSpecialMessage(const std::string& title, const std::string& tag, const std::string& chat_id = "", int64_t message_id = 0);
+    bool addSpecialMessage(
+        const std::string& title,
+        const std::string& tag,
+        const std::string& chat_id = "",
+        int64_t message_id = 0,
+        const std::string& chat_title = "",
+        const std::string& full_text = "");
     bool removeSpecialMessage(size_t index);
+    uint64_t specialMessagesRevision() const noexcept { return special_revision_.load(std::memory_order_relaxed); }
 
     // Top-left Search & Filter bar state (Aa, All/Media/Text/Other, Current Chat/All Chats)
     SearchFilterState searchFilterState() const;
@@ -187,8 +216,10 @@ private:
     uint64_t next_upload_id_{1};
     std::vector<UploadQueueItem> upload_queue_;
     std::unordered_map<uint64_t, uint64_t> native_upload_key_to_id_;
+    std::unordered_map<uint64_t, std::function<void()>> native_upload_cancel_cb_; // id -> cancel callback
     std::unordered_map<uint64_t, std::pair<uint64_t, int64_t>> native_upload_speed_track_; // id -> (last_bytes, last_ms)
     std::atomic<uint64_t> upload_revision_{1};
+    std::atomic<uint64_t> special_revision_{1};
     mutable std::mutex filter_mu_;
     SearchFilterState search_filter_;
 

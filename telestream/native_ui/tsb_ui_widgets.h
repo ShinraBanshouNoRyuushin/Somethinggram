@@ -1,7 +1,8 @@
 /*
-Somethinggram — 100% Native Qt TSB Main-UI Widgets (Upload Pill, Upload Queue Box,
-Docked Special Messages Panel, Top-Left Search & Filter Strip).
-Zero HTML/JS/CSS/WebView — pure native Ui::RpWidget & Ui::GenericBox.
+Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets (Upload Pill, Interactive
+Animated Upload Queue Box, Docked Special Messages Panel, Inline Search & Filter
+Controls, Somethinggram Version/Release Info Box).
+100% Telegram Theme (st::*) compliant — zero hardcoded blue-grey colors.
 */
 #pragma once
 
@@ -18,6 +19,9 @@ class SessionController;
 namespace Settings {
 
 void ShowTeleStreamUploadQueueBox(
+	not_null<Window::SessionController*> controller);
+
+void ShowSomethinggramVersionBox(
 	not_null<Window::SessionController*> controller);
 
 class TsbUploadPillWidget final : public Ui::RpWidget {
@@ -51,6 +55,7 @@ public:
 	explicit TsbSearchFilterStrip(QWidget *parent);
 
 	void setFilterChangedCallback(std::function<void()> cb);
+	[[nodiscard]] int preferredWidth() const { return 148; }
 
 protected:
 	void paintEvent(QPaintEvent *e) override;
@@ -62,6 +67,7 @@ private:
 	QRect rectCaseBtn() const;
 	QRect rectTypeBtn() const;
 	QRect rectScopeBtn() const;
+	void notifyChanged();
 
 	bool _caseSensitive = false;
 	int _typeIndex = 0;  // 0=All, 1=Media, 2=Text, 3=Other
@@ -91,19 +97,28 @@ private:
 	struct RowItem {
 		QString title;
 		QString tag;
+		QString chatTitle;
+		uint64 chatId = 0;
+		int64 messageId = 0;
 	};
 
 	QRect rectAddBtn() const;
 	QRect rectCollapseBtn() const;
+	QRect rectRowGotoBtn(int rowY) const;
+	QRect rectRowDelBtn(int rowY) const;
 	int rowAtY(int y) const;
 	void updateDockHeight();
+	void pollSpecialMessages();
 
 	not_null<Window::SessionController*> _controller;
 	std::function<void(const QString &tag)> _onJumpToTag;
+	QTimer _pollTimer;
+	uint64 _lastRevision = 0;
 	std::vector<RowItem> _rows;
 	bool _collapsed = false;
 	int _scrollOffset = 0;
 	int _hoverRow = -1;
+	int _hoverRowBtn = 0; // 0=none, 1=goto, 2=del
 	bool _hoverAdd = false;
 	bool _hoverCollapse = false;
 };

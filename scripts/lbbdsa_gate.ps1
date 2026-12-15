@@ -143,29 +143,31 @@ Start-Sleep -Seconds 2
 $lingering = Get-Process -Name 'Somethinggram' -ErrorAction SilentlyContinue
 if ($lingering) { throw 'Lingering Somethinggram process detected after teardown!' }
 
-# === UNIFIED CENTRALIZED LOGGING ASSERTION ===
-$unifiedLog = Join-Path $cleanDir 'Somethinggram.log'
-if (-not (Test-Path $unifiedLog)) { throw "Unified log Somethinggram.log was NOT created at $unifiedLog!" }
+# === UNIFIED CENTRALIZED TSB-STYLE logs/ TRACE LOGGING ASSERTION ===
+$logsDir = Join-Path $cleanDir 'logs'
+if (-not (Test-Path $logsDir)) { throw "Centralized logs/ directory was NOT created at $logsDir!" }
+$mainLogs = Get-ChildItem -Path $logsDir -Filter 'somethinggram_log_*.log' -File -ErrorAction SilentlyContinue
+$traceLogs = Get-ChildItem -Path $logsDir -Filter 'somethinggram_trace_*.log' -File -ErrorAction SilentlyContinue
+if (-not $mainLogs -or $mainLogs.Count -eq 0) { throw "Missing logs/somethinggram_log_*.log in $logsDir!" }
+if (-not $traceLogs -or $traceLogs.Count -eq 0) { throw "Missing logs/somethinggram_trace_*.log JSONL trace in $logsDir!" }
+$unifiedLog = ($mainLogs | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 $logContent = Get-Content $unifiedLog -Raw
-if ($logContent -notmatch '\[CORE\]') { throw 'Unified Somethinggram.log missing [CORE] entries from Somethinggram modules!' }
-if ($logContent -notmatch '\[TSB\]')  { throw 'Unified Somethinggram.log missing [TSB] entries from TeleStream engine!' }
-if ($logContent -notmatch '\[TID:')   { throw 'Unified Somethinggram.log missing [TID:xxxx] Legacy TSB thread-ID telemetry!' }
-if ($logContent -notmatch '\[TRACE\]') { throw 'Unified Somethinggram.log missing [TRACE] structured JSON telemetry!' }
-if ($logContent -notmatch 'system\.telemetry') { throw 'Unified Somethinggram.log missing system.telemetry heartbeat!' }
+if ($logContent -notmatch '\[CORE\]') { throw 'Centralized somethinggram_log missing [CORE] entries!' }
+if ($logContent -notmatch '\[TSB\]')  { throw 'Centralized somethinggram_log missing [TSB] entries!' }
+if ($logContent -notmatch '\[TID:')   { throw 'Centralized somethinggram_log missing [TID:xxxx] thread-ID telemetry!' }
+if ($logContent -notmatch '\[TRACE\]') { throw 'Centralized somethinggram_log missing [TRACE] entries!' }
+if ($logContent -notmatch 'system\.telemetry') { throw 'Centralized somethinggram_log missing system.telemetry heartbeat!' }
 $forbidden = @(
     (Join-Path $cleanDir 'log.txt'),
-    (Join-Path $cleanDir 'logs')
+    (Join-Path $cleanDir 'Somethinggram.log')
 )
 foreach ($fp in $forbidden) {
     if (Test-Path $fp) {
-        $items = Get-ChildItem -Path $fp -Recurse -ErrorAction SilentlyContinue
-        if ($fp.EndsWith('log.txt') -or ($items.Count -gt 0)) {
-            throw "Separate legacy log artifact detected (forbidden under Unified Logging Law): $fp"
-        }
+        throw "Forbidden root legacy log file detected: $fp"
     }
 }
 $logBytes = (Get-Item $unifiedLog).Length
-Write-Host "[LOGGING PASS] Single unified Somethinggram.log verified ($logBytes B, contains BOTH [CORE] and [TSB], 0 separate log.txt or logs/tsb_* files)!"
+Write-Host "[LOGGING PASS] Centralized TSB-style logs/somethinggram_log_*.log ($logBytes B) + JSONL trace verified (0 root Somethinggram.log/log.txt)!"
 
 # === SIDE-BY-SIDE PIXEL-TO-PIXEL COMPARISON CANVAS (Legacy TSB v4.48.6 vs Live Somethinggram v5.1.0) ===
 try {
@@ -198,7 +200,7 @@ $receipt = [ordered]@{
     zero_trust_stream_401 = $r401
     dns_rebinding_403 = $respLine
     unified_log = [ordered]@{
-        file = 'Somethinggram.log'
+        file = 'logs/somethinggram_log_*.log'
         bytes = $logBytes
         contains_core = $true
         contains_tsb = $true
