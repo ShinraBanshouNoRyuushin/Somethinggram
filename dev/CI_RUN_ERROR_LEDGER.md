@@ -49,3 +49,9 @@
 - **Root Cause:** `.github/workflows/lbbdsa_testdc_e2e_audit.yml` pinned deprecated Node 20 `actions/checkout@v4`, which emitted a Node 20 deprecation warning AND failed with `fatal: couldn't find remote ref 6aa0d423cd7d...` (exit 128) on Somethinggram's SHA-256 Git object format repository.
 - **Fix:** Upgraded to Node 24-native `actions/checkout@v7` (full SHA-256 Git support) + `actions/setup-python@v7`, added 60s IST ETA wrapper on Disk Guard, and added graceful `CloseMainWindow()` before `taskkill` for clean `tdata` flush.
 - **Prevention Rule:** Never use `actions/checkout@v4`; always verify and use `actions/checkout@v7` (Node 24 native + SHA-256 compatible) across all workflows.
+
+### Run `49749401367` (`2026-12-16 13:52 IST`, Commit `6cc0672`, `bug_fix_only: true`)
+- **Failed Gate / Step:** `[GATE 1/2]` (`Compile hardened Release Somethinggram.exe`)
+- **Exact Error:** `sg_pseudo_session.cpp(808): error C2027: use of undefined type 'Main::SessionSettings'` / `error C2338: can't delete an incomplete type` (default argument `std::unique_ptr<Main::SessionSettings> settings = nullptr` in `Main::Account::createSession`), plus `warning C4189` on unused `rt` at line 654.
+- **Fix:** Added `#include "main/main_session_settings.h"` and removed unused outer `rt` in `telestream/native_ui/sg_pseudo_session.cpp`.
+- **Prevention:** Whenever calling an upstream method with a `std::unique_ptr<T> = nullptr` default argument, verify `T`'s full header is included in the caller `.cpp`.

@@ -31,6 +31,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
+#include "main/main_session_settings.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
 
@@ -651,7 +652,6 @@ void RunExhaustivePseudoSessionAudit(
 		std::shared_ptr<SeededPseudoContext> ctx) {
 	auto receipt = std::make_shared<QJsonObject>();
 	auto shots = std::make_shared<QJsonArray>();
-	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 
 	(*receipt)[u"mode"_q] = u"lbbdsa_pseudo_session_full_audit"_q;
 	(*receipt)[u"application"_q] = QString::fromLatin1(::TeleStream::kArchitectureName);
