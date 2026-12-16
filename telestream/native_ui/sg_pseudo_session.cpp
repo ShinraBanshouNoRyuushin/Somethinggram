@@ -18,6 +18,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include "settings/sections/settings_telestream.h"
 #include "settings/sections/tsb_ui_widgets.h"
 
+#include "apiwrap.h"
 #include "core/application.h"
 #include "data/data_channel.h"
 #include "data/data_chat_filters.h"
@@ -48,6 +49,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include <QtCore/QTimer>
 #include <QtWidgets/QWidget>
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -510,9 +512,11 @@ struct SeededPseudoContext {
 	ctx.peersSeeded = 6;
 	PseudoTrace("populate:after_6_peers_seeded");
 
+	std::map<PeerData*, QVector<MTPMessage>> peerSlices;
 	auto seedMsg = [&](PeerData *peer, int32 id, const MTPMessage &msg) {
-		const auto h = data.history(peer);
-		h->addNewMessage(MsgId(id), msg, MessageFlags(), NewMessageType::Last);
+		(void)id;
+		// Telegram messages.getHistory wire order is newest-to-oldest (prepend higher MsgId)
+		peerSlices[peer].prepend(msg);
 		++ctx.messagesSeeded;
 	};
 
@@ -584,8 +588,8 @@ struct SeededPseudoContext {
 		41, botMtpPeer, botMtpPeer, true, false, false, false, nowSec - 500,
 		u"SCCAPI Core Control online — API Application: Somethinggram Core Control | Status: HEALTHY #SCCAPI"_q));
 
-	PseudoTrace("populate:after_messages_seeded");
-	// Update chat list existence + unread badges + mark main chatsList loaded (no infinite spinner)
+	// Feed each peer's newest-to-oldest slice into History::addOlderSlice() so real HistoryBlock
+	// message bubbles render inside HistoryWidget and loadedAtTop/loadedAtBottom are both true.
 	for (auto *peer : {
 			ctx.mediaVaultPeer,
 			ctx.savedPeer,
@@ -595,11 +599,19 @@ struct SeededPseudoContext {
 			ctx.botPeer }) {
 		const auto h = data.history(peer);
 		h->clearFolder();
+		if (const auto it = peerSlices.find(peer); it != peerSlices.end()) {
+			h->addOlderSlice(it->second);
+		}
+		h->addOlderSlice(QVector<MTPMessage>());
+		h->addNewerSlice(QVector<MTPMessage>());
 		h->updateChatListExistence();
 	}
+	PseudoTrace("populate:after_messages_seeded");
 	data.history(ctx.alicePeer)->setUnreadCount(2);
 	data.history(ctx.devLabPeer)->setUnreadCount(5);
 	data.chatsList()->setLoaded(true);
+	// Dismiss Dialogs::LoadingSkeleton overlay (dialogs_loading_skeleton.cpp:260) so all 6 live chat rows paint visibly
+	const_cast<rpl::variable<ApiWrap::InitialDialogs>&>(session->api().initialDialogs()) = ApiWrap::InitialDialogs::FirstPage;
 
 	const auto clMsg = std::string("populate:after_chatsList_setLoaded size=")
 		+ std::to_string(data.chatsList()->indexed()->size());

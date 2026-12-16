@@ -84,3 +84,11 @@
 - **Failed Step:** Step #14 (`Compile hardened Release Somethinggram.exe`, object `[1145/1146] sg_pseudo_session.cpp.obj`).
 - **Root Cause:** `sg_pseudo_session.cpp(604)` passed a `std::string` directly to `PseudoTrace(const char *)` (`error C2664`), while `account.mtp().clearGlobalHandlers()` and all `window->sessionController()` guards compiled cleanly.
 - **Permanent Fix:** Pass `clMsg.c_str()` to `PseudoTrace(const char *)`.
+
+### Run #84 (`49797266118`, commit `4fb6398527ab`, 2026-12-16 13:07 UTC)
+- **Failed Step:** Step #18 (`scripts/lbbdsa_gate.ps1:278`). Steps #01–#17, PE hardening, Option 1 harness, Phase 2B 8/8 Pseudo-Session GUI stages (`peers=6, msgs=15, folders=2, special=4`), HTTP 206 Range-Streaming SHA-256 verification (`262144 B`), and Step #19 evidence upload all passed (0 warnings).
+- **Root Causes (1 Programmatic + 2 Direct-Vision LBBDSA Findings):**
+  1. *Programmatic (`lbbdsa_gate.ps1:276`):* PowerShell `Invoke-WebRequest` returned `Content` as `byte[]` for `audio/x-mpegurl` (`.m3u8`), causing `$plResp.Content -notmatch "#EXTM3U"` to fail even though HTTP `200` succeeded.
+  2. *Visual (`pseudo_01..08_*.png` left chat list):* `Dialogs::LoadingSkeleton` (`dialogs_loading_skeleton.cpp:260`) stayed visible over the 6 live chats because `ApiWrap::_initialDialogs` remained `InitialDialogs::Waiting`.
+  3. *Visual (`pseudo_01`, `pseudo_08` center history pane):* Calling `History::addNewMessage(..., NewMessageType::Last)` without `addOlderSlice` left `_loadedAtBottom` unset for multi-message seeding so `HistoryBlock` bubbles were not rendered.
+- **Permanent Fix:** Decode `byte[]` via `[System.Text.Encoding]::UTF8.GetString(...)` in `scripts/lbbdsa_gate.ps1`; populate each peer via `History::addOlderSlice(newestToOldest)` + `addOlderSlice({})` + `addNewerSlice({})` and set `session->api().initialDialogs()` to `ApiWrap::InitialDialogs::FirstPage` in `telestream/native_ui/sg_pseudo_session.cpp`.

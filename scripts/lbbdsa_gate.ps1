@@ -273,11 +273,12 @@ Write-Host "[STREAMING 206 PASS] Authenticated 127.0.0.1 HTTP 206 Partial Conten
 
 # Live Authenticated .m3u Playlist Endpoint Verification
 $plResp = Invoke-WebRequest -Uri ([string]$pseudoReceipt.playlist_url) -UseBasicParsing -TimeoutSec 10
-if ($plResp.StatusCode -ne 200 -or $plResp.Content -notmatch '#EXTM3U') {
+$plText = if ($plResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($plResp.Content) } else { [string]$plResp.Content }
+if ($plResp.StatusCode -ne 200 -or $plText -notmatch '#EXTM3U') {
     taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
-    throw "Livestream .m3u playlist endpoint failed: status=$($plResp.StatusCode)"
+    throw "Livestream .m3u playlist endpoint failed: status=$($plResp.StatusCode) len=$($plText.Length)"
 }
-Write-Host "[PLAYLIST PASS] Authenticated /playlist/*.m3u verified (#EXTM3U, $($plResp.Content.Length) B)!" -ForegroundColor Green
+Write-Host "[PLAYLIST PASS] Authenticated /playlist/*.m3u verified (#EXTM3U, $($plText.Length) B)!" -ForegroundColor Green
 
 # Graceful CloseMainWindow() + 0-orphan teardown
 try { $null = $pPseudo.CloseMainWindow(); Start-Sleep -Milliseconds 1200 } catch {}
