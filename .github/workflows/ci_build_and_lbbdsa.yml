@@ -357,7 +357,7 @@ jobs:
         run: python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 45 -- pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
 
       - name: Upload LBBDSA Evidence Artifact
-        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
+        if: always() && steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
         uses: actions/upload-artifact@v7
         with:
           name: lbbdsa-phase0-evidence
@@ -366,7 +366,8 @@ jobs:
             ${{ runner.temp }}\lbbdsa_clean_room\LBBDSA_FEATURE_PARITY_RECEIPT.json
             ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_logged_in_harness_receipt.json
             ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_pseudo_session_receipt.json
-            ${{ runner.temp }}\lbbdsa_clean_room\Somethinggram.log
+            ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_pseudo_trace.log
+            ${{ runner.temp }}\lbbdsa_clean_room\logs\*.log
           retention-days: 7
 
       - name: Upload Hardened Somethinggram.exe Release Package

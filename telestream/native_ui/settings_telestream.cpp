@@ -1476,7 +1476,7 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 		app->installEventFilter(g_shortcutFilter);
 	}
 	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()) {
-		QTimer::singleShot(800, app.get(), [] {
+		QTimer::singleShot(1200, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
 				StartLbbdsaPseudoSession(window);
 			}

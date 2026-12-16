@@ -50,9 +50,58 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include <memory>
 #include <string>
 #include <vector>
+#include <cstdio>
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef small
+#undef min
+#undef max
+#endif
 
 namespace Settings {
 namespace {
+
+static const char *g_lastPseudoStep = "init";
+
+void PseudoTrace(const char *step) {
+	g_lastPseudoStep = step;
+	const auto path = QDir::current().filePath(u"lbbdsa_pseudo_trace.log"_q).toUtf8();
+	if (FILE *fp = std::fopen(path.constData(), "ab")) {
+		const auto ts = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toUtf8();
+		std::fprintf(fp, "[%s] %s\n", ts.constData(), step);
+		std::fflush(fp);
+		std::fclose(fp);
+	}
+}
+
+#ifdef Q_OS_WIN
+LONG WINAPI PseudoUnhandledExceptionFilter(EXCEPTION_POINTERS *ep) {
+	const auto path = QDir::current().filePath(u"lbbdsa_pseudo_trace.log"_q).toUtf8();
+	if (FILE *fp = std::fopen(path.constData(), "ab")) {
+		const auto code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0UL;
+		const auto addr = ep && ep->ExceptionRecord ? uintptr_t(ep->ExceptionRecord->ExceptionAddress) : uintptr_t(0);
+		const auto base = uintptr_t(GetModuleHandleW(nullptr));
+		const auto rva = (addr >= base) ? (addr - base) : uintptr_t(0);
+		std::fprintf(
+			fp,
+			"[CRASH] UnhandledException code=0x%08lX addr=0x%llX base=0x%llX rva=0x%llX last_step=%s\n",
+			code,
+			static_cast<unsigned long long>(addr),
+			static_cast<unsigned long long>(base),
+			static_cast<unsigned long long>(rva),
+			g_lastPseudoStep ? g_lastPseudoStep : "unknown");
+		std::fflush(fp);
+		std::fclose(fp);
+	}
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 
 [[nodiscard]] MTPUser MakePseudoUser(
 		uint64 id,
@@ -394,6 +443,7 @@ struct SeededPseudoContext {
 	ctx.playlistUrl = QString::fromStdString(pl.playlist_url);
 	ctx.playlistLocalPath = QString::fromStdString(pl.local_path);
 
+	PseudoTrace("populate:after_stream_and_playlist_register");
 	// 1. Self User (Saved Messages)
 	ctx.savedPeer = session->user();
 	const auto selfMtpPeer = MTP_peerUser(MTP_long(9996620001ULL));
@@ -457,10 +507,11 @@ struct SeededPseudoContext {
 	const auto devLabMtpPeer = MTP_peerChannel(MTP_long(9996624005ULL));
 
 	ctx.peersSeeded = 6;
+	PseudoTrace("populate:after_6_peers_seeded");
 
 	auto seedMsg = [&](PeerData *peer, int32 id, const MTPMessage &msg) {
 		const auto h = data.history(peer);
-		h->addNewMessage(MsgId(id), msg, MessageFlags(), NewMessageType::Existing);
+		h->addNewMessage(MsgId(id), msg, MessageFlags(), NewMessageType::Last);
 		++ctx.messagesSeeded;
 	};
 
@@ -532,6 +583,7 @@ struct SeededPseudoContext {
 		41, botMtpPeer, botMtpPeer, true, false, false, false, nowSec - 500,
 		u"SCCAPI Core Control online — API Application: Somethinggram Core Control | Status: HEALTHY #SCCAPI"_q));
 
+	PseudoTrace("populate:after_messages_seeded");
 	// Update chat list existence + unread badges + mark main chatsList loaded (no infinite spinner)
 	for (auto *peer : {
 			ctx.mediaVaultPeer,
@@ -547,7 +599,10 @@ struct SeededPseudoContext {
 	data.history(ctx.devLabPeer)->setUnreadCount(5);
 	data.chatsList()->setLoaded(true);
 
-	// Seed Telegram Chat Folders (Data::ChatFilters) so left folder sidebar renders natively
+	PseudoTrace("populate:after_chatsList_setLoaded");
+	// Seed Telegram Chat Folders (Data::ChatFilters) using upstream setPreloaded() first so FilterId(0) All Chats is initialized
+	data.chatsFilters().setPreloaded(QVector<MTPDialogFilter>(), false);
+	PseudoTrace("populate:after_chatsFilters_setPreloaded");
 	{
 		using CF = Data::ChatFilter;
 		base::flat_set<not_null<History*>> chAlways;
@@ -577,6 +632,7 @@ struct SeededPseudoContext {
 		ctx.foldersSeeded = 2;
 	}
 
+	PseudoTrace("populate:after_chatsFilters_set");
 	// Seed Somethinggram Special Messages Dock with real peer->id.value and MsgId links
 	while (!rt.snapshotSpecialMessages().empty()) {
 		rt.removeSpecialMessage(0);
@@ -636,8 +692,10 @@ struct SeededPseudoContext {
 	rt.flushTransactionsNow();
 	(void)pendingTx;
 
+	PseudoTrace("populate:before_showPeerHistory");
 	// Open Broadcast Channel directly in the right-hand HistoryWidget
 	controller->showPeerHistory(ctx.mediaVaultPeer);
+	PseudoTrace("populate:after_showPeerHistory");
 
 	rt.hub().log("INFO",
 		"LBBDSA Pseudo-Session populated: 6 peers (Self/DM/Group/Channel/Supergroup/Bot), "
@@ -677,7 +735,9 @@ void RunExhaustivePseudoSessionAudit(
 			w->raise();
 			w->activateWindow();
 		}
+		PseudoTrace("audit:step1_before_shot");
 		shots->append(SaveWindowShot(window, u"pseudo_01_main_window_split_pane.png"_q));
+		PseudoTrace("audit:step1_done");
 		const auto up = rt.uploadSummary();
 		(*receipt)[u"step1_main_window_split_pane"_q] = true;
 		(*receipt)[u"upload_pill_active_count"_q] = int(up.active_count);
@@ -704,7 +764,9 @@ void RunExhaustivePseudoSessionAudit(
 		(*receipt)[u"step2_search_filter_strip_verified"_q] =
 			(st1.case_sensitive && st1.type_filter == "Media" && st1.scope_filter == "All Chats"
 			 && st2.type_filter == "Text" && st3.type_filter == "Other");
+		PseudoTrace("audit:step2_before_shot");
 		shots->append(SaveWindowShot(window, u"pseudo_02_search_filter_strip_cycled.png"_q));
+		PseudoTrace("audit:step2_done");
 		// Restore clean default
 		rt.setSearchFilterState({ false, "All", "Current Chat" });
 	});
@@ -717,11 +779,14 @@ void RunExhaustivePseudoSessionAudit(
 		controller->searchInChat(Dialogs::Key(controller->session().data().history(ctx->mediaVaultPeer)));
 		(*receipt)[u"step3_special_dock_resizer_persisted_px"_q] = persistedH;
 		(*receipt)[u"step3_special_dock_tag_search_verified"_q] = (persistedH == 210);
+		PseudoTrace("audit:step3_before_shot");
 		shots->append(SaveWindowShot(window, u"pseudo_03_special_dock_tag_jump.png"_q));
+		PseudoTrace("audit:step3_done");
 	});
 
 	// Step 4 (t=+4400ms): Open live Batch-of-8 Upload Queue Modal on top of real MainWindow
 	QTimer::singleShot(4400, window->widget(), [window, controller, receipt, shots] {
+		PseudoTrace("audit:step4_open_upload_queue");
 		ShowTeleStreamUploadQueueBox(controller);
 		QTimer::singleShot(450, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step4_upload_queue_modal_verified"_q] = true;
@@ -732,6 +797,7 @@ void RunExhaustivePseudoSessionAudit(
 	// Step 5 (t=+5600ms): Open live Livestream Playlist Modal
 	QTimer::singleShot(5600, window->widget(), [window, controller, ctx, receipt, shots] {
 		controller->hideLayer(anim::type::instant);
+		PseudoTrace("audit:step5_open_playlist_modal");
 		ShowLivestreamPlaylistBox(controller, ctx->playlistUrl, ctx->playlistLocalPath, 2);
 		QTimer::singleShot(450, window->widget(), [window, ctx, receipt, shots] {
 			(*receipt)[u"step5_livestream_playlist_modal_verified"_q] =
@@ -743,6 +809,7 @@ void RunExhaustivePseudoSessionAudit(
 	// Step 6 (t=+6800ms): Open full 7-section native Settings::TeleStream Engine Panel inside logged-in SessionController
 	QTimer::singleShot(6800, window->widget(), [window, controller, receipt, shots] {
 		controller->hideLayer(anim::type::instant);
+		PseudoTrace("audit:step6_open_settings");
 		controller->showSettings(TeleStreamId());
 		QTimer::singleShot(550, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step6_engine_settings_panel_verified"_q] = true;
@@ -752,6 +819,7 @@ void RunExhaustivePseudoSessionAudit(
 
 	// Step 7 (t=+8000ms): Open About Somethinggram Version Modal
 	QTimer::singleShot(8000, window->widget(), [window, controller, receipt, shots] {
+		PseudoTrace("audit:step7_open_about");
 		ShowSomethinggramVersionBox(controller);
 		QTimer::singleShot(450, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step7_about_somethinggram_modal_verified"_q] = true;
@@ -762,6 +830,7 @@ void RunExhaustivePseudoSessionAudit(
 	// Step 8 (t=+9200ms): Live multi-peer switching across all 6 peer types (DM, Group, Supergroup, Bot, Saved, Channel) + write receipt
 	QTimer::singleShot(9200, window->widget(), [window, controller, ctx, receipt, shots] {
 		controller->hideLayer(anim::type::instant);
+		PseudoTrace("audit:step8_multi_peer_switch");
 		controller->showPeerHistory(ctx->alicePeer);
 		controller->showPeerHistory(ctx->opsGroupPeer);
 		controller->showPeerHistory(ctx->devLabPeer);
@@ -779,6 +848,7 @@ void RunExhaustivePseudoSessionAudit(
 				rf.write(QJsonDocument(*receipt).toJson(QJsonDocument::Indented));
 				rf.close();
 			}
+			PseudoTrace("audit:step8_receipt_written");
 			::TeleStream::TeleStreamRuntime::instance().hub().log(
 				"INFO",
 				"LBBDSA Exhaustive Pseudo-Session Audit completed 8/8 GUI & programmatic stages and wrote lbbdsa_pseudo_session_receipt.json.");
@@ -789,11 +859,18 @@ void RunExhaustivePseudoSessionAudit(
 } // namespace
 
 void StartLbbdsaPseudoSession(not_null<Window::Controller*> window) {
+#ifdef Q_OS_WIN
+	SetUnhandledExceptionFilter(PseudoUnhandledExceptionFilter);
+#endif
+	PseudoTrace("start:entered");
 	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 	auto &account = Core::App().domain().active();
 	const int32 nowSec = int32(QDateTime::currentSecsSinceEpoch());
 
 	if (!account.sessionExists()) {
+		PseudoTrace("start:before_createSession");
+		auto settings = std::make_unique<Main::SessionSettings>();
+		settings->setDialogsFiltersEnabled(true);
 		const auto selfUser = MakePseudoUser(
 			9996620001ULL,
 			0x010203040506ULL,
@@ -805,19 +882,24 @@ void StartLbbdsaPseudoSession(not_null<Window::Controller*> window) {
 				| MTPDuser::Flag::f_verified
 				| MTPDuser::Flag::f_premium,
 			nowSec);
-		account.createSession(selfUser);
+		account.createSession(selfUser, std::move(settings));
+		PseudoTrace("start:after_createSession");
 	}
 
 	const auto controller = window->sessionController();
 	if (!controller) {
+		PseudoTrace("start:error_null_sessionController");
 		rt.hub().log("ERROR", "LBBDSA Pseudo-Session failed: Window::SessionController is null after createSession().");
 		return;
 	}
 
+	PseudoTrace("start:before_PopulatePseudoSessionData");
 	auto ctx = std::make_shared<SeededPseudoContext>(
 		PopulatePseudoSessionData(&account.session(), controller));
+	PseudoTrace("start:after_PopulatePseudoSessionData");
 
 	if (rt.lbbdsaFullAuditMode()) {
+		PseudoTrace("start:before_RunExhaustivePseudoSessionAudit");
 		RunExhaustivePseudoSessionAudit(window, controller, std::move(ctx));
 	}
 }

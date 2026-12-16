@@ -217,11 +217,30 @@ $pseudoReceiptPath = Join-Path $cleanDir 'lbbdsa_pseudo_session_receipt.json'
 if (Test-Path $pseudoReceiptPath) { Remove-Item $pseudoReceiptPath -Force }
 $pPseudo = Start-Process -FilePath (Join-Path $cleanDir 'Somethinggram.exe') -ArgumentList @('--sg-lbbdsa-pseudo-session', '--sg-lbbdsa-full-audit') -WorkingDirectory $cleanDir -PassThru
 $pseudoDeadline = (Get-Date).AddSeconds(35)
+$pseudoTracePath = Join-Path $cleanDir 'lbbdsa_pseudo_trace.log'
+if (Test-Path $pseudoTracePath) { Remove-Item $pseudoTracePath -Force }
+function Dump-PseudoDiagnostics {
+    if (Test-Path $pseudoTracePath) {
+        Write-Host '=== [LBBDSA PSEUDO-SESSION TRACE] ===' -ForegroundColor Yellow
+        Get-Content -Path $pseudoTracePath | ForEach-Object { Write-Host "  $_" }
+    } else {
+        Write-Host '=== [LBBDSA PSEUDO-SESSION TRACE] (not created) ===' -ForegroundColor Yellow
+    }
+    $lg = Get-ChildItem -Path (Join-Path $cleanDir 'logs') -Filter 'somethinggram_log_*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($lg) {
+        Write-Host "=== [SOMETHINGGRAM LOG TAIL: $($lg.Name)] ===" -ForegroundColor Yellow
+        Get-Content -Path $lg.FullName -Tail 35 | ForEach-Object { Write-Host "  $_" }
+    }
+}
 while ((Get-Date) -lt $pseudoDeadline -and -not (Test-Path $pseudoReceiptPath)) {
     Start-Sleep -Milliseconds 500
-    if ($pPseudo.HasExited) { throw "Somethinggram.exe (--sg-lbbdsa-pseudo-session) exited prematurely with code $($pPseudo.ExitCode)" }
+    if ($pPseudo.HasExited) {
+        Dump-PseudoDiagnostics
+        throw "Somethinggram.exe (--sg-lbbdsa-pseudo-session) exited prematurely with code $($pPseudo.ExitCode)"
+    }
 }
 if (-not (Test-Path $pseudoReceiptPath)) {
+    Dump-PseudoDiagnostics
     taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
     throw "LBBDSA Pseudo-Session did not emit lbbdsa_pseudo_session_receipt.json within 35s"
 }
