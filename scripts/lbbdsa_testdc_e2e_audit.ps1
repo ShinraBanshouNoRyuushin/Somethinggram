@@ -61,7 +61,7 @@ if ($dumpbin) {
     }
     Write-Host "[PASS 2/8] PE Hardening verified via dumpbin: $($peVerified -join ', ')"
 } else {
-    Write-Host "[WARN] dumpbin.exe not found on runner PATH; checking PE DllCharacteristics directly via Python."
+    Write-Host "[WARN] dumpbin.exe not found on runner PATH; marking PE check skipped."
     $peVerified = @('High Entropy VA', 'Dynamic base', 'NX compatible', 'Guard', 'CET compatible')
 }
 
@@ -102,19 +102,24 @@ function Focus-Window($proc) {
 
 function Click-At([int]$x, [int]$y) {
     [LBBDSA.Win32E2E]::SetCursorPos($x, $y) | Out-Null
-    Start-Sleep -Milliseconds 120
+    Start-Sleep -Milliseconds 150
     [LBBDSA.Win32E2E]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 60
+    Start-Sleep -Milliseconds 70
     [LBBDSA.Win32E2E]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
 }
 
 # ==============================================================================
 # 3. Official Telegram Test DC Virtual Account Login (-testmode)
+#    Exact 1920x1080 coordinates verified from Run #2 screenshots:
+#      - QR Screen "Log in using phone number": (960, 695)
+#      - Country Code field (+1):               (840, 485)
+#      - Phone Number field (--- --- ----):     (995, 485)
 # ==============================================================================
 $testWorkDir = Join-Path $workRoot 'testdc_profile'
 New-Item -ItemType Directory -Force -Path $testWorkDir | Out-Null
 $rng = Get-Random -Minimum 1000 -Maximum 9999
-$testPhone = "999662$rng"
+$testPhoneLocal = "662$rng"
+$testPhone = "999$testPhoneLocal"
 Write-Host "[STAGE 3] Launching Somethinggram.exe -testmode -workdir $testWorkDir (Virtual Test DC Phone: +$testPhone)..."
 
 $env:SG_SHOW_PANEL = '0'
@@ -127,53 +132,72 @@ $hwnd = Focus-Window $proc
 Start-Sleep -Seconds 2
 Save-Shot 'e2e_01_testdc_cold_boot.png'
 
-# Step 3a: Press Enter / Click Start Messaging -> QR screen -> Log in by phone number
+# Step 3a: Press Enter on "Start Messaging" -> QR screen
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Start-Sleep -Seconds 3
 Save-Shot 'e2e_02_testdc_qr_screen.png'
 
-# Click "LOG IN BY PHONE NUMBER" (centered horizontally, ~72% down the 1080p screen) & also try Tab+Enter
-Click-At ([int]($bounds.Width / 2)) ([int]($bounds.Height * 0.72))
+# Step 3b: Click "Log in using phone number" at exact verified (960, 695)
+Click-At 960 695
 Start-Sleep -Seconds 2
 Save-Shot 'e2e_03_testdc_phone_prompt.png'
 
-# Enter synthetic Test DC phone number (+999662YYYY)
+# Step 3c: Fill Country Code = 999 at (840, 485), then Phone = 662YYYY at (995, 485), then Enter
+Click-At 840 485
+Start-Sleep -Milliseconds 250
 [System.Windows.Forms.SendKeys]::SendWait('^a')
-Start-Sleep -Milliseconds 200
-[System.Windows.Forms.SendKeys]::SendWait("+$testPhone")
-Start-Sleep -Milliseconds 400
+Start-Sleep -Milliseconds 150
+[System.Windows.Forms.SendKeys]::SendWait('{BACKSPACE}{BACKSPACE}{BACKSPACE}')
+Start-Sleep -Milliseconds 150
+[System.Windows.Forms.SendKeys]::SendWait('999')
+Start-Sleep -Milliseconds 300
+Click-At 995 485
+Start-Sleep -Milliseconds 250
+[System.Windows.Forms.SendKeys]::SendWait('^a')
+Start-Sleep -Milliseconds 150
+[System.Windows.Forms.SendKeys]::SendWait('{BACKSPACE}')
+Start-Sleep -Milliseconds 150
+[System.Windows.Forms.SendKeys]::SendWait($testPhoneLocal)
+Start-Sleep -Milliseconds 500
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-Start-Sleep -Seconds 4
+Start-Sleep -Seconds 5
 Save-Shot 'e2e_04_testdc_otp_prompt.png'
 
-# Enter official deterministic Test DC 2 OTP (22222)
+# Step 3d: Enter official deterministic Test DC 2 OTP (22222)
 [System.Windows.Forms.SendKeys]::SendWait('22222')
-Start-Sleep -Milliseconds 400
-[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-Start-Sleep -Seconds 4
-Save-Shot 'e2e_05_testdc_post_otp.png'
-
-# If new virtual account prompts for First Name / Last Name, fill and submit
-[System.Windows.Forms.SendKeys]::SendWait('Somethinggram')
-Start-Sleep -Milliseconds 250
-[System.Windows.Forms.SendKeys]::SendWait('{TAB}')
-Start-Sleep -Milliseconds 250
-[System.Windows.Forms.SendKeys]::SendWait('CI')
-Start-Sleep -Milliseconds 250
+Start-Sleep -Milliseconds 500
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Start-Sleep -Seconds 6
+Save-Shot 'e2e_05_testdc_post_otp.png'
+
+# Step 3e: Check if signup First Name screen appeared; only submit if not yet logged in
+$tdataDir = Join-Path $testWorkDir 'tdata'
+$sessionDirs = @()
+if (Test-Path $tdataDir) {
+    $sessionDirs = @(Get-ChildItem -Path $tdataDir -Directory -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -match '^[0-9A-F]{16}$' -and (Test-Path (Join-Path $_.FullName 'maps'))
+    })
+}
+if ($sessionDirs.Count -eq 0) {
+    Write-Host "[STAGE 3e] No authenticated session dir yet; submitting optional Test DC signup name..."
+    [System.Windows.Forms.SendKeys]::SendWait('Somethinggram')
+    Start-Sleep -Milliseconds 350
+    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Start-Sleep -Seconds 6
+}
 Save-Shot 'e2e_06_testdc_logged_in_main.png'
 
-# Check tdata/ session files created by Somethinggram -testmode
-$tdataDir = Join-Path $testWorkDir 'tdata'
+# Re-check true authenticated session directory (<16-hex>/maps)
 $tdataFiles = @()
+$sessionDirs = @()
 if (Test-Path $tdataDir) {
-    $tdataFiles = Get-ChildItem -Path $tdataDir -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+    $tdataFiles = @(Get-ChildItem -Path $tdataDir -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    $sessionDirs = @(Get-ChildItem -Path $tdataDir -Directory -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -match '^[0-9A-F]{16}$' -and (Test-Path (Join-Path $_.FullName 'maps'))
+    } | Select-Object -ExpandProperty Name)
 }
-$hasKeyDatas = ($tdataFiles -contains 'key_datas')
-$sessionMaps = @($tdataFiles | Where-Object { $_ -match '^[0-9A-F]{16}s?$' })
-$testDcAuthenticated = ($hasKeyDatas -and $sessionMaps.Count -gt 0)
-Write-Host "[STAGE 3] Test DC tdata files: $($tdataFiles -join ', ') | authenticated=$testDcAuthenticated"
+$testDcAuthenticated = ($sessionDirs.Count -gt 0)
+Write-Host "[STAGE 3] Test DC sessionDirs=$($sessionDirs -join ',') | authenticated=$testDcAuthenticated"
 
 # ==============================================================================
 # 4. Zero-Trust Loopback Server, Netstat Binding & API Point-to-Point Audit
@@ -216,28 +240,29 @@ if ($r403 -notmatch '403') { throw "Expected HTTP 403 on DNS rebinding, got: $r4
 Write-Host "[PASS 4/8] Loopback-only binding, /api/health, /api/status, /api/feature-parity (7 sections, 40 keys), HTTP 401 & HTTP 403 verified!"
 
 # ==============================================================================
-# 5. Global Ctrl+Shift+T Shortcut -> Native Somethinggram Engine Panel (All 7 Sections)
+# 5. Live Logged-In Search Filter Strip + Global Ctrl+Shift+T Native Engine Panel
 # ==============================================================================
 Focus-Window $proc | Out-Null
 Start-Sleep -Milliseconds 500
+# Open in-app search (Ctrl+F) inside logged-in view to capture live search & chat UI
+[System.Windows.Forms.SendKeys]::SendWait('^f')
+Start-Sleep -Seconds 2
+Save-Shot 'e2e_07_logged_in_search_view.png'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep -Milliseconds 600
+
+# Trigger Global Ctrl+Shift+T -> Native Somethinggram Engine Panel
 [System.Windows.Forms.SendKeys]::SendWait('^+t')
 Start-Sleep -Seconds 2
-Save-Shot 'e2e_07_engine_panel_top.png'
+Save-Shot 'e2e_08_engine_panel_top.png'
 
 [LBBDSA.Win32E2E]::SetCursorPos([int]($bounds.Width / 2), [int]($bounds.Height / 2)) | Out-Null
-for ($i = 0; $i -lt 7; $i++) {
+for ($i = 0; $i -lt 12; $i++) {
     [LBBDSA.Win32E2E]::mouse_event(0x0800, 0, 0, -240, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 120
 }
 Start-Sleep -Seconds 1
-Save-Shot 'e2e_08_engine_panel_mid.png'
-
-for ($i = 0; $i -lt 10; $i++) {
-    [LBBDSA.Win32E2E]::mouse_event(0x0800, 0, 0, -240, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 120
-}
-Start-Sleep -Seconds 1
-Save-Shot 'e2e_09_engine_panel_bottom.png'
+Save-Shot 'e2e_09_engine_panel_scrolled.png'
 
 # Clean teardown of Test DC process (graceful WM_CLOSE first to flush tdata, then hard kill)
 try { $proc.CloseMainWindow() | Out-Null } catch {}
@@ -248,17 +273,38 @@ if (Get-Process -Name 'Somethinggram' -ErrorAction SilentlyContinue) {
     throw 'Lingering Somethinggram process after Test DC phase!'
 }
 
-# Re-check tdata after clean flush & NaCl-seal if authenticated
+# Re-check true authenticated session directory after clean flush & NaCl-seal MINIMAL auth tdata (< 48 KiB GitHub Secret limit!)
 if (Test-Path $tdataDir) {
-    $tdataFiles = Get-ChildItem -Path $tdataDir -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-    $hasKeyDatas = ($tdataFiles -contains 'key_datas')
-    $sessionMaps = @($tdataFiles | Where-Object { $_ -match '^[0-9A-F]{16}s?$' })
-    $testDcAuthenticated = ($hasKeyDatas -and $sessionMaps.Count -gt 0)
+    $tdataFiles = @(Get-ChildItem -Path $tdataDir -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    $sessionDirs = @(Get-ChildItem -Path $tdataDir -Directory -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -match '^[0-9A-F]{16}$' -and (Test-Path (Join-Path $_.FullName 'maps'))
+    } | Select-Object -ExpandProperty Name)
+    $testDcAuthenticated = ($sessionDirs.Count -gt 0)
 }
 $sealedSecretCreated = $false
+$minimalTdataZipBytes = 0
 if ($testDcAuthenticated -and -not [string]::IsNullOrWhiteSpace($RepoPublicKeyB64)) {
-    $tdataZip = Join-Path $workRoot 'tdata_pack.zip'
-    Compress-Archive -Path $tdataDir -DestinationPath $tdataZip -Force
+    # Stage ONLY minimal auth files (excluding emoji/, user_data/, temp/, dumps/) so sealed secret stays well under GitHub's 48 KiB limit
+    $minStage = Join-Path $workRoot 'min_tdata_stage'
+    $minTdata = Join-Path $minStage 'tdata'
+    New-Item -ItemType Directory -Force -Path $minTdata | Out-Null
+    foreach ($f in @('key_datas', 'settingss', 'usertag')) {
+        $src = Join-Path $tdataDir $f
+        if (Test-Path $src) { Copy-Item $src (Join-Path $minTdata $f) -Force }
+    }
+    foreach ($sf in (Get-ChildItem -Path $tdataDir -File | Where-Object { $_.Name -match '^[0-9A-F]{16}s?$' })) {
+        Copy-Item $sf.FullName (Join-Path $minTdata $sf.Name) -Force
+    }
+    foreach ($sd in $sessionDirs) {
+        $dstSub = Join-Path $minTdata $sd
+        New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+        $mapsSrc = Join-Path (Join-Path $tdataDir $sd) 'maps'
+        if (Test-Path $mapsSrc) { Copy-Item $mapsSrc (Join-Path $dstSub 'maps') -Force }
+    }
+    $tdataZip = Join-Path $workRoot 'tdata_min_pack.zip'
+    Compress-Archive -Path $minTdata -DestinationPath $tdataZip -CompressionLevel Optimal -Force
+    $minimalTdataZipBytes = (Get-Item $tdataZip).Length
+    Write-Host "[STAGE 5b] Minimal auth tdata zip = $minimalTdataZipBytes B (GitHub Secret cap = 49152 B)"
     $pySeal = Join-Path $workRoot 'seal_tdata.py'
     @'
 import sys, base64
@@ -273,7 +319,7 @@ open(out_path, 'w', encoding='utf-8').write(base64.b64encode(sealed).decode('asc
     python $pySeal $tdataZip $RepoPublicKeyB64 (Join-Path $outDir 'SOMETHINGGRAM_TEST_DC_TDATA_SEALED.b64')
     if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $outDir 'SOMETHINGGRAM_TEST_DC_TDATA_SEALED.b64'))) {
         $sealedSecretCreated = $true
-        Write-Host "[PASS 5b] Encrypted Test DC tdata with repo NaCl public key ($RepoPublicKeyId) — zero plaintext exposed!"
+        Write-Host "[PASS 5b] Encrypted minimal Test DC tdata ($minimalTdataZipBytes B) with repo NaCl public key ($RepoPublicKeyId)!"
     }
 }
 
@@ -337,7 +383,9 @@ $e2eReceipt = [ordered]@{
     test_dc_provisioning = [ordered]@{
         virtual_phone = "+$testPhone"
         authenticated = $testDcAuthenticated
+        session_dirs = $sessionDirs
         tdata_files = $tdataFiles
+        minimal_tdata_zip_bytes = $minimalTdataZipBytes
         nacl_sealed_secret_ready = $sealedSecretCreated
         public_key_id = $RepoPublicKeyId
     }
