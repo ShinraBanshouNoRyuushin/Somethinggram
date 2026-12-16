@@ -593,6 +593,7 @@ struct SeededPseudoContext {
 			ctx.devLabPeer,
 			ctx.botPeer }) {
 		const auto h = data.history(peer);
+		h->clearFolder();
 		h->updateChatListExistence();
 	}
 	data.history(ctx.alicePeer)->setUnreadCount(2);
