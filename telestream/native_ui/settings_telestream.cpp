@@ -41,7 +41,6 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include <algorithm>
 #include <string>
 #include <fstream>
-#include <nlohmann/json.hpp>
 #include <vector>
 
 namespace Settings {

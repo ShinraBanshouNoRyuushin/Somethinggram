@@ -37,3 +37,9 @@
 - **Root Cause:** `telestream/tsb_runtime.hpp(243): error C2086: 'std::atomic<bool> TeleStream::TeleStreamRuntime::lbbdsa_ui_harness_': redefinition` — a duplicate member declaration remained after a two-pass scripted edit. Zero other compile errors across all 1,024 compiled objects.
 - **Fix:** Deduplicated `std::atomic<bool> lbbdsa_ui_harness_{false};` in `telestream/tsb_runtime.hpp`.
 - **Prevention Rule:** Always assert `content.count(member_name) == 1` on newly added class fields before pushing CI.
+
+### Run `#74` (`49729211340`) — Commit `531af56e3e48` (`2026-12-16`)
+- **Failed Step:** `Compile hardened Release Somethinggram.exe` (`[GATE 1/2]`)
+- **Root Cause:** `settings_telestream.cpp(44): fatal error C1083: Cannot open include file: 'nlohmann/json.hpp': No such file or directory` — `nlohmann::json` is already transitively provided via `telestream/tsb_runtime.hpp` (`third_party/json.hpp`). All other 1,142 targets compiled with 0 errors.
+- **Fix:** Removed the redundant `#include <nlohmann/json.hpp>` line from `telestream/native_ui/settings_telestream.cpp`.
+- **Prevention Rule:** Never add `#include <nlohmann/json.hpp>` in `Telegram` target TUs; rely on the transitive `third_party/json.hpp` include from `telestream/tsb_runtime.hpp`.
