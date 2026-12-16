@@ -833,8 +833,9 @@ bool TeleStreamRuntime::updateSpecialMessageText(size_t index, const std::string
     if (!chat_title.empty() && entry.value("chat_title", std::string("")).empty()) {
         entry["chat_title"] = chat_title;
     }
-    cfg_.set_runtime(rs);
-    cfg_.save_runtime();
+    tsb::RuntimeSettings saved{};
+    std::string err;
+    if (!cfg_.save_runtime(rs, saved, err)) return false;
     special_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("INFO", "SPECIAL", "Hydrated Special Message #" + std::to_string(index + 1) + " (" + std::to_string(full_text.size()) + " bytes)");
     return true;
