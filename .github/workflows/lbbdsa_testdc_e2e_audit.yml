@@ -13,6 +13,10 @@ permissions:
   actions: read
   checks: read
 
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
 jobs:
   e2e_audit:
     name: Win64 Test DC Virtual Account + Exhaustive Point-to-Point LBBDSA
@@ -20,11 +24,16 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout Somethinggram
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Windows VM Disk Guard v2.1
+      - name: Setup Python 3.12 (Node 24 native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Windows VM Disk Guard v2.1 (60s ETA)
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 15
+        run: python scripts/step_eta.py --step "Windows VM Disk Guard (C:)" --est-sec 60 -- pwsh -NoProfile -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 15
 
       - name: Enforce Windows VM True Max Display Resolution (1920x1080)
         shell: pwsh

@@ -43,3 +43,9 @@
 - **Root Cause:** `settings_telestream.cpp(44): fatal error C1083: Cannot open include file: 'nlohmann/json.hpp': No such file or directory` — `nlohmann::json` is already transitively provided via `telestream/tsb_runtime.hpp` (`third_party/json.hpp`). All other 1,142 targets compiled with 0 errors.
 - **Fix:** Removed the redundant `#include <nlohmann/json.hpp>` line from `telestream/native_ui/settings_telestream.cpp`.
 - **Prevention Rule:** Never add `#include <nlohmann/json.hpp>` in `Telegram` target TUs; rely on the transitive `third_party/json.hpp` include from `telestream/tsb_runtime.hpp`.
+
+### Run #1 (E2E Audit) — `49739590399` (`lbbdsa_testdc_e2e_audit.yml`, 2026-12-16)
+- **Commit:** `6aa0d423cd7d`
+- **Root Cause:** `.github/workflows/lbbdsa_testdc_e2e_audit.yml` pinned deprecated Node 20 `actions/checkout@v4`, which emitted a Node 20 deprecation warning AND failed with `fatal: couldn't find remote ref 6aa0d423cd7d...` (exit 128) on Somethinggram's SHA-256 Git object format repository.
+- **Fix:** Upgraded to Node 24-native `actions/checkout@v7` (full SHA-256 Git support) + `actions/setup-python@v7`, added 60s IST ETA wrapper on Disk Guard, and added graceful `CloseMainWindow()` before `taskkill` for clean `tdata` flush.
+- **Prevention Rule:** Never use `actions/checkout@v4`; always verify and use `actions/checkout@v7` (Node 24 native + SHA-256 compatible) across all workflows.

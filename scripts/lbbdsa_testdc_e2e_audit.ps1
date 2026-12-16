@@ -239,8 +239,10 @@ for ($i = 0; $i -lt 10; $i++) {
 Start-Sleep -Seconds 1
 Save-Shot 'e2e_09_engine_panel_bottom.png'
 
-# Clean teardown of Test DC process
-taskkill /F /T /PID $proc.Id | Out-Null
+# Clean teardown of Test DC process (graceful WM_CLOSE first to flush tdata, then hard kill)
+try { $proc.CloseMainWindow() | Out-Null } catch {}
+Start-Sleep -Seconds 3
+if (-not $proc.HasExited) { taskkill /F /T /PID $proc.Id | Out-Null }
 Start-Sleep -Seconds 2
 if (Get-Process -Name 'Somethinggram' -ErrorAction SilentlyContinue) {
     throw 'Lingering Somethinggram process after Test DC phase!'
