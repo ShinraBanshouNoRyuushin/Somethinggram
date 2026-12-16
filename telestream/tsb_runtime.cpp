@@ -147,12 +147,19 @@ void TeleStreamRuntime::start(int argc, char** argv) {
         loadTransactionsFromDiskLocked();
     }
 
-    bool show_panel = envTruthy("TSB_SHOW_PANEL");
+    bool show_panel = envTruthy("SG_SHOW_PANEL") || envTruthy("TSB_SHOW_PANEL");
+    bool ui_harness = envTruthy("SG_LBBDSA_UI_HARNESS");
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
         std::string arg(argv[i]);
-        if (arg == "--telestream-panel" || arg == "--tsb-panel") {
+        if (arg == "--somethinggram-panel" || arg == "--telestream-panel" || arg == "--tsb-panel") {
             show_panel = true;
+        } else if (arg == "--sg-lbbdsa-ui-harness") {
+            ui_harness = true;
+        } else if (arg.rfind("--sg-port=", 0) == 0) {
+            try {
+                cfg_.port = std::stoi(arg.substr(10));
+            } catch (...) {}
         } else if (arg.rfind("--tsb-port=", 0) == 0) {
             try {
                 cfg_.port = std::stoi(arg.substr(11));
@@ -160,6 +167,7 @@ void TeleStreamRuntime::start(int argc, char** argv) {
         }
     }
     show_panel_on_start_.store(show_panel, std::memory_order_relaxed);
+    lbbdsa_ui_harness_.store(ui_harness, std::memory_order_relaxed);
 
     hub_.log("INFO", std::string("Somethinggram Native Engine ") + kVersionString + " initialized inside Somethinggram (" + kUpstreamTag + ").");
     hub_.trace("lifecycle", "native_startup", {

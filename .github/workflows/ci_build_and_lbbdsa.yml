@@ -144,7 +144,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $scDir = 'C:\sccache_bin'
           New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
-          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='TeleStreamBot-CI'}
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
           $asset = $rel.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc\.zip$' } | Select-Object -First 1
           $zipPath = Join-Path $env:RUNNER_TEMP 'sccache.zip'
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
@@ -188,22 +188,26 @@ jobs:
           python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
-          Write-Host "[OK] Hydrated tdesktop-libs-cache & applied TeleStream overlay in $tbuild"
+          Write-Host "[OK] Hydrated tdesktop-libs-cache & applied Somethinggram native overlay in $tbuild"
           '@ | Set-Content -Path $scriptPath -Encoding UTF8
           python scripts/step_eta.py --step "Hydrate libs cache & clone tdesktop" --est-sec 180 -- pwsh -NoProfile -File $scriptPath
 
-      - name: Configure hardened Release Telegram.exe (PCH-to-/FI shim, 60s ETA)
+      - name: Configure hardened Release Somethinggram.exe (PCH-to-/FI shim, 60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
         env:
+          SCCAPI_ID: ${{ secrets.SCCAPI_ID }}
+          SCCAPI_HASH: ${{ secrets.SCCAPI_HASH }}
           TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
           TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
         run: |
-          if ($env:TDESKTOP_API_ID -and $env:TDESKTOP_API_HASH) {
-            Write-Host "[OK] Using encrypted repository secrets TDESKTOP_API_ID & TDESKTOP_API_HASH for Somethinggram API identity."
-            $apiFlags = "-D TDESKTOP_API_ID=$($env:TDESKTOP_API_ID) -D TDESKTOP_API_HASH=$($env:TDESKTOP_API_HASH)"
+          $apiId = if ($env:SCCAPI_ID) { $env:SCCAPI_ID } else { $env:TDESKTOP_API_ID }
+          $apiHash = if ($env:SCCAPI_HASH) { $env:SCCAPI_HASH } else { $env:TDESKTOP_API_HASH }
+          if ($apiId -and $apiHash) {
+            Write-Host "[OK] Using encrypted SCCAPI credentials for Somethinggram Core Control API identity."
+            $apiFlags = "-D TDESKTOP_API_ID=$apiId -D TDESKTOP_API_HASH=$apiHash"
           } else {
-            Write-Host "[WARN] TDESKTOP_API_ID/HASH secrets not set; falling back to TDESKTOP_API_TEST=ON"
+            Write-Host "[WARN] SCCAPI credentials not set; falling back to TDESKTOP_API_TEST=ON"
             $apiFlags = "-D TDESKTOP_API_TEST=ON"
           }
           $batPath = Join-Path $env:RUNNER_TEMP 'step_configure_tdesktop.bat'
@@ -214,7 +218,7 @@ jobs:
           "@ | Set-Content -Path $batPath -Encoding ASCII
           python scripts/step_eta.py --step "Configure tdesktop (CMake + PCH-to-/FI)" --est-sec 120 -- cmd /c $batPath
 
-      - name: Compile hardened Release Telegram.exe (1-Min Live Backup + 60s ETA)
+      - name: Compile hardened Release Somethinggram.exe (1-Min Live Backup + 60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
         shell: pwsh
         env:
@@ -307,7 +311,8 @@ jobs:
             --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
             --release-tag "${{ steps.meta.outputs.cache_release_tag }}" `
             --run-id "${{ github.run_id }}" `
-            --step "Compile Telegram.exe (Ninja + sccache)" `
+            --step "Compile Somethinggram.exe (Ninja + sccache)" `
+            --link-est-sec 1020 `
             --interval-minutes $interval `
             --eta-interval-sec 30 `
             --est-sec 14400 `
@@ -344,7 +349,9 @@ jobs:
       - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate (60s ETA)
         if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
         shell: pwsh
-        run: python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 30 -- pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
+        env:
+          SOMETHINGGRAM_TEST_DC_TDATA_B64: ${{ secrets.SOMETHINGGRAM_TEST_DC_TDATA_B64 }}
+        run: python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 45 -- pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
 
       - name: Upload LBBDSA Evidence Artifact
         if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
@@ -354,6 +361,7 @@ jobs:
           path: |
             ${{ runner.temp }}\lbbdsa_clean_room\*.png
             ${{ runner.temp }}\lbbdsa_clean_room\LBBDSA_FEATURE_PARITY_RECEIPT.json
+            ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_logged_in_harness_receipt.json
             ${{ runner.temp }}\lbbdsa_clean_room\Somethinggram.log
           retention-days: 7
 

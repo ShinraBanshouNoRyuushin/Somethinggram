@@ -275,11 +275,11 @@ def refresh_master_vault_body(release_tag: str, repo: Optional[str]) -> None:
         return "".join(f"| `{a['name']}` | `{fmt_mb(int(a.get('size', 0)))}` | [Download]({a.get('url', '')}) |\n" for a in items)
     body = (
         f"# Master Cache Vault (Single Repository Pre-Release)\n\n"
-        f"All permanent and temporary CI build caches for **Telegram-Client-Telestream** live exclusively inside this single categorized Pre-Release (`{release_tag}`).\n"
+        f"All permanent and temporary CI build caches for **Somethinggram** live exclusively inside this single categorized Pre-Release (`{release_tag}`).\n"
         f"Temporary active-run caches (`tmp-run-*`) are uploaded here during CI execution and **automatically pruned** once the latest build for that specific cache completes successfully.\n\n"
         f"<details open>\n<summary><b>1. Permanent Base Libraries (tdesktop-libs &amp; Qt 6.12.1 Debug Overlay) — {len(cat_libs)} assets ({sum(int(a.get('size',0)) for a in cat_libs)/(1024*1024):.2f} MB)</b></summary>\n\n"
         f"| Asset | Size | Direct Link |\n| :--- | :--- | :--- |\n{rows(cat_libs)}</details>\n\n"
-        f"<details open>\n<summary><b>2. Permanent Verified sccache Object Checkpoints (Baseline &amp; TSB-Native) — {len(cat_sccache)} assets ({sum(int(a.get('size',0)) for a in cat_sccache)/(1024*1024):.2f} MB)</b></summary>\n\n"
+        f"<details open>\n<summary><b>2. Permanent Verified sccache Object Checkpoints (Baseline &amp; Somethinggram-Native) — {len(cat_sccache)} assets ({sum(int(a.get('size',0)) for a in cat_sccache)/(1024*1024):.2f} MB)</b></summary>\n\n"
         f"| Asset | Size | Direct Link |\n| :--- | :--- | :--- |\n{rows(cat_sccache)}</details>\n\n"
         f"<details>\n<summary><b>3. Legacy TDLib Fair-Share 32 MiB Build Cache — {len(cat_tdlib)} assets ({sum(int(a.get('size',0)) for a in cat_tdlib)/(1024*1024):.2f} MB)</b></summary>\n\n"
         f"| Asset | Size | Direct Link |\n| :--- | :--- | :--- |\n{rows(cat_tdlib)}</details>\n\n"
@@ -433,16 +433,17 @@ def render_progress_bar(pct: float, width: int = 20) -> str:
     return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
 
 
-def probe_linker_status() -> str:
-    """Return live link.exe PID + RAM telemetry on Windows, or empty string if inactive."""
+def probe_linker_status() -> Tuple[str, float]:
+    """Return (live link.exe PID + RAM string, total_ram_mb) on Windows, or ('', 0.0) if inactive."""
     if os.name != "nt":
-        return ""
+        return "", 0.0
     try:
         r = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq link.exe", "/FO", "CSV", "/NH"],
             capture_output=True, text=True, timeout=5,
         )
         parts = []
+        total_mb = 0.0
         for raw in (r.stdout or "").splitlines():
             raw = raw.strip()
             if not raw or "link.exe" not in raw.lower():
@@ -452,10 +453,11 @@ def probe_linker_status() -> str:
                 pid = cols[1]
                 mem_digits = re.sub(r"[^0-9]", "", cols[4])
                 mem_mb = (int(mem_digits) / 1024.0) if mem_digits else 0.0
+                total_mb += mem_mb
                 parts.append(f"link.exe PID={pid} RAM={mem_mb:,.0f} MB")
-        return " | ".join(parts)
+        return " | ".join(parts), total_mb
     except Exception:
-        return ""
+        return "", 0.0
 
 
 def do_run(args: argparse.Namespace) -> int:
@@ -490,6 +492,7 @@ def do_run(args: argparse.Namespace) -> int:
         "phase": "OBJ",
         "link_target": "",
         "link_start": 0.0,
+        "link_peak_ram_mb": 0.0,
     }
     lock = threading.Lock()
     upload_lock = threading.Lock()
@@ -514,22 +517,41 @@ def do_run(args: argparse.Namespace) -> int:
             elapsed = time.monotonic() - start
             c_cnt, c_bytes = scan_cache_dir(args.cache_dir)
             now_dt = datetime.datetime.now(IST)
-            linker_info = probe_linker_status()
+            linker_info, link_ram_mb = probe_linker_status()
             is_linking = (phase == "LINKING") or bool(linker_info)
             pct = (cur / tot) * 100.0 if (tot > 0 and cur > 0) else 0.0
             bar = render_progress_bar(pct)
             if is_linking:
-                if link_start <= 0.0:
-                    link_start = time.monotonic()
-                    with lock:
-                        if state["link_start"] <= 0.0:
-                            state["link_start"] = link_start
+                with lock:
+                    if state["link_start"] <= 0.0:
+                        state["link_start"] = time.monotonic()
+                    link_start = state["link_start"]
+                    if link_ram_mb > state["link_peak_ram_mb"]:
+                        state["link_peak_ram_mb"] = link_ram_mb
+                    peak_ram = state["link_peak_ram_mb"]
                 link_dur = max(0.0, time.monotonic() - link_start)
-                tgt = link_target or "Telegram.exe"
-                l_str = f" | {linker_info}" if linker_info else " | link.exe active"
+                link_est = max(60.0, float(getattr(args, "link_est_sec", 1020)))
+                # Empirical Win64 LTCG sub-phase detection from link.exe working set curve
+                if peak_ram >= 8000.0 and link_ram_mb > 0.0 and link_ram_mb <= (peak_ram * 0.85):
+                    l_phase = "Pass 2: PE/PDB Emit"
+                    link_pct = min(99.0, max(85.0, (link_dur / link_est) * 100.0))
+                elif peak_ram >= 6000.0 or link_dur >= 90.0:
+                    l_phase = "LTCG Codegen"
+                    link_pct = min(94.0, (link_dur / link_est) * 100.0)
+                else:
+                    l_phase = "Pass 1: Loading OBJs"
+                    link_pct = min(25.0, (link_dur / link_est) * 100.0)
+                link_bar = render_progress_bar(link_pct)
+                link_rem = max(0.0, link_est - link_dur)
+                eta_dt = now_dt + datetime.timedelta(seconds=link_rem)
+                eta_str = f"{fmt_dur(link_rem)} (~{fmt_ist(eta_dt)})" if link_dur < link_est else f"over {fmt_dur(link_est)} baseline (~{fmt_ist(now_dt)})"
+                tgt = link_target or "Somethinggram.exe"
+                if tgt.lower() == "telegram.exe":
+                    tgt = "Somethinggram.exe"
+                l_str = f" | {linker_info} (Peak {peak_ram:,.0f} MB)" if linker_info else " | link.exe active"
                 print(
-                    f"[LINKING | {tgt}] {bar} {pct:.1f}% ({cur}/{tot}) | "
-                    f"Link Elapsed: {fmt_dur(link_dur)}{l_str} | "
+                    f"[LINKING | {tgt}] {link_bar} {link_pct:.1f}% [{l_phase}] | "
+                    f"Link Elapsed: {fmt_dur(link_dur)} | Link ETA: {eta_str}{l_str} | "
                     f"Total Elapsed: {fmt_dur(elapsed)} | Cache: {c_cnt} objs ({c_bytes/1048576:.1f} MB, {ticks} backup(s))",
                     flush=True,
                 )
@@ -696,6 +718,7 @@ def main() -> int:
             sp.add_argument("--interval-minutes", type=float, default=1.0, help="Backup interval in minutes (default 1)")
             sp.add_argument("--eta-interval-sec", type=int, default=60, help="ETA heartbeat interval in seconds (default 60)")
             sp.add_argument("--est-sec", type=int, default=600, help="Baseline ETA in seconds")
+            sp.add_argument("--link-est-sec", type=int, default=1020, help="Empirical Win64 LTCG linker baseline in seconds (default 1020 = 17m)")
             sp.add_argument("--soft-timeout-minutes", type=int, default=300, help="Graceful soft-timeout in minutes (0=off)")
             sp.add_argument("--run-id", default=None, help="Active GitHub run_id for temporary run-scoped cache naming")
             sp.add_argument("cmd", nargs=argparse.REMAINDER, help="Build command after --")

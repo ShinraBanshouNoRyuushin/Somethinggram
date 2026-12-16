@@ -17,3 +17,13 @@
 3. **Defense-in-Depth Security & Privacy:** Pinned upstream SHA verification, MSVC `/guard:cf /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT /GS` verified via `dumpbin /headers`, zero crash telemetry, and strict `127.0.0.1` 256-bit tokenized read-only streaming.
 
 See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) and [`SECURITY.md`](./SECURITY.md) for full details.
+
+## Open-Source Transparency, Public Patch Manifest & Legal Charter
+
+> **Motto:** *Fair, legal, and rightful usage within all applicable laws, Terms & Conditions, and open-source licenses.*
+
+Somethinggram is **100% open source** from the upstream patch applier to the native C++23 engine:
+- **Upstream Patch Applier:** [`patches/apply_patches.py`](patches/apply_patches.py)
+- **Public Upstream Patch Manifest:** [`patches/UPSTREAM_PATCH_MANIFEST.json`](patches/UPSTREAM_PATCH_MANIFEST.json)
+- **Transparency, Attribution & Legal Charter:** [`TRANSPARENCY_AND_LEGAL_CHARTER.md`](TRANSPARENCY_AND_LEGAL_CHARTER.md)
+- **Canonical Identity:** Application `Somethinggram` (`Somethinggram.exe`) | API Application `Somethinggram Core Control` | API ID `SCCAPI`
