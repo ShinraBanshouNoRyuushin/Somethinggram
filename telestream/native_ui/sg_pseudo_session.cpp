@@ -32,6 +32,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
+#include "mtproto/mtp_instance.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
 
@@ -600,7 +601,8 @@ struct SeededPseudoContext {
 	data.history(ctx.devLabPeer)->setUnreadCount(5);
 	data.chatsList()->setLoaded(true);
 
-	PseudoTrace("populate:after_chatsList_setLoaded");
+	PseudoTrace(std::string("populate:after_chatsList_setLoaded size=")
+		+ std::to_string(data.chatsList()->indexed()->size()));
 	// Seed Telegram Chat Folders (Data::ChatFilters) using upstream setPreloaded() first so FilterId(0) All Chats is initialized
 	data.chatsFilters().setPreloaded(QVector<MTPDialogFilter>(), false);
 	PseudoTrace("populate:after_chatsFilters_setPreloaded");
@@ -773,11 +775,13 @@ void RunExhaustivePseudoSessionAudit(
 	});
 
 	// Step 3 (t=+3200ms): Exercise Special Messages Dock resizer persistence + per-chat #STREAM tag search
-	QTimer::singleShot(3200, window->widget(), [window, controller, ctx, receipt, shots] {
+	QTimer::singleShot(3200, window->widget(), [window, ctx, receipt, shots] {
+		const auto ctrl = window->sessionController();
+		if (!ctrl) { PseudoTrace("audit:step3_null_controller"); return; }
 		auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 		rt.setSpecialPaneHeight(210);
 		const int persistedH = rt.specialPaneHeight();
-		controller->searchInChat(Dialogs::Key(controller->session().data().history(ctx->mediaVaultPeer)));
+		ctrl->searchInChat(Dialogs::Key(ctrl->session().data().history(ctx->mediaVaultPeer)));
 		(*receipt)[u"step3_special_dock_resizer_persisted_px"_q] = persistedH;
 		(*receipt)[u"step3_special_dock_tag_search_verified"_q] = (persistedH == 210);
 		PseudoTrace("audit:step3_before_shot");
@@ -786,9 +790,11 @@ void RunExhaustivePseudoSessionAudit(
 	});
 
 	// Step 4 (t=+4400ms): Open live Batch-of-8 Upload Queue Modal on top of real MainWindow
-	QTimer::singleShot(4400, window->widget(), [window, controller, receipt, shots] {
+	QTimer::singleShot(4400, window->widget(), [window, receipt, shots] {
+		const auto ctrl = window->sessionController();
+		if (!ctrl) { PseudoTrace("audit:step4_null_controller"); return; }
 		PseudoTrace("audit:step4_open_upload_queue");
-		ShowTeleStreamUploadQueueBox(controller);
+		ShowTeleStreamUploadQueueBox(ctrl);
 		QTimer::singleShot(450, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step4_upload_queue_modal_verified"_q] = true;
 			shots->append(SaveWindowShot(window, u"pseudo_04_upload_queue_modal.png"_q));
@@ -796,10 +802,12 @@ void RunExhaustivePseudoSessionAudit(
 	});
 
 	// Step 5 (t=+5600ms): Open live Livestream Playlist Modal
-	QTimer::singleShot(5600, window->widget(), [window, controller, ctx, receipt, shots] {
-		controller->hideLayer(anim::type::instant);
+	QTimer::singleShot(5600, window->widget(), [window, ctx, receipt, shots] {
+		const auto ctrl = window->sessionController();
+		if (!ctrl) { PseudoTrace("audit:step5_null_controller"); return; }
+		ctrl->hideLayer(anim::type::instant);
 		PseudoTrace("audit:step5_open_playlist_modal");
-		ShowLivestreamPlaylistBox(controller, ctx->playlistUrl, ctx->playlistLocalPath, 2);
+		ShowLivestreamPlaylistBox(ctrl, ctx->playlistUrl, ctx->playlistLocalPath, 2);
 		QTimer::singleShot(450, window->widget(), [window, ctx, receipt, shots] {
 			(*receipt)[u"step5_livestream_playlist_modal_verified"_q] =
 				(!ctx->playlistUrl.isEmpty() && QFile::exists(ctx->playlistLocalPath));
@@ -808,10 +816,12 @@ void RunExhaustivePseudoSessionAudit(
 	});
 
 	// Step 6 (t=+6800ms): Open full 7-section native Settings::TeleStream Engine Panel inside logged-in SessionController
-	QTimer::singleShot(6800, window->widget(), [window, controller, receipt, shots] {
-		controller->hideLayer(anim::type::instant);
+	QTimer::singleShot(6800, window->widget(), [window, receipt, shots] {
+		const auto ctrl = window->sessionController();
+		if (!ctrl) { PseudoTrace("audit:step6_null_controller"); return; }
+		ctrl->hideLayer(anim::type::instant);
 		PseudoTrace("audit:step6_open_settings");
-		controller->showSettings(TeleStreamId());
+		ctrl->showSettings(TeleStreamId());
 		QTimer::singleShot(550, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step6_engine_settings_panel_verified"_q] = true;
 			shots->append(SaveWindowShot(window, u"pseudo_06_engine_settings_panel.png"_q));
@@ -819,9 +829,11 @@ void RunExhaustivePseudoSessionAudit(
 	});
 
 	// Step 7 (t=+8000ms): Open About Somethinggram Version Modal
-	QTimer::singleShot(8000, window->widget(), [window, controller, receipt, shots] {
+	QTimer::singleShot(8000, window->widget(), [window, receipt, shots] {
+		const auto ctrl = window->sessionController();
+		if (!ctrl) { PseudoTrace("audit:step7_null_controller"); return; }
 		PseudoTrace("audit:step7_open_about");
-		ShowSomethinggramVersionBox(controller);
+		ShowSomethinggramVersionBox(ctrl);
 		QTimer::singleShot(450, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step7_about_somethinggram_modal_verified"_q] = true;
 			shots->append(SaveWindowShot(window, u"pseudo_07_about_somethinggram_modal.png"_q));
@@ -829,15 +841,17 @@ void RunExhaustivePseudoSessionAudit(
 	});
 
 	// Step 8 (t=+9200ms): Live multi-peer switching across all 6 peer types (DM, Group, Supergroup, Bot, Saved, Channel) + write receipt
-	QTimer::singleShot(9200, window->widget(), [window, controller, ctx, receipt, shots] {
-		controller->hideLayer(anim::type::instant);
+	QTimer::singleShot(9200, window->widget(), [window, ctx, receipt, shots] {
+		const auto ctrl = window->sessionController();
+		if (!ctrl) { PseudoTrace("audit:step8_null_controller"); return; }
+		ctrl->hideLayer(anim::type::instant);
 		PseudoTrace("audit:step8_multi_peer_switch");
-		controller->showPeerHistory(ctx->alicePeer);
-		controller->showPeerHistory(ctx->opsGroupPeer);
-		controller->showPeerHistory(ctx->devLabPeer);
-		controller->showPeerHistory(ctx->botPeer);
-		controller->showPeerHistory(ctx->savedPeer);
-		controller->showPeerHistory(ctx->alicePeer);
+		ctrl->showPeerHistory(ctx->alicePeer);
+		ctrl->showPeerHistory(ctx->opsGroupPeer);
+		ctrl->showPeerHistory(ctx->devLabPeer);
+		ctrl->showPeerHistory(ctx->botPeer);
+		ctrl->showPeerHistory(ctx->savedPeer);
+		ctrl->showPeerHistory(ctx->alicePeer);
 		QTimer::singleShot(550, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step8_multi_peer_switch_verified"_q] = true;
 			shots->append(SaveWindowShot(window, u"pseudo_08_multi_peer_switch_dm.png"_q));
@@ -867,6 +881,11 @@ void StartLbbdsaPseudoSession(not_null<Window::Controller*> window) {
 	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
 	auto &account = Core::App().domain().active();
 	const int32 nowSec = int32(QDateTime::currentSecsSinceEpoch());
+
+	// Suppress real-DC 401 AUTH_KEY_UNREGISTERED globalFailHandler -> Account::logOut()
+	// and sessionResetHandler -> getDifference() in offline LBBDSA pseudo-session mode.
+	account.mtp().clearGlobalHandlers();
+	PseudoTrace("start:after_clearGlobalHandlers");
 
 	if (!account.sessionExists()) {
 		PseudoTrace("start:before_createSession");
