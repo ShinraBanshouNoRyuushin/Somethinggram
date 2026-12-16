@@ -601,8 +601,9 @@ struct SeededPseudoContext {
 	data.history(ctx.devLabPeer)->setUnreadCount(5);
 	data.chatsList()->setLoaded(true);
 
-	PseudoTrace(std::string("populate:after_chatsList_setLoaded size=")
-		+ std::to_string(data.chatsList()->indexed()->size()));
+	const auto clMsg = std::string("populate:after_chatsList_setLoaded size=")
+		+ std::to_string(data.chatsList()->indexed()->size());
+	PseudoTrace(clMsg.c_str());
 	// Seed Telegram Chat Folders (Data::ChatFilters) using upstream setPreloaded() first so FilterId(0) All Chats is initialized
 	data.chatsFilters().setPreloaded(QVector<MTPDialogFilter>(), false);
 	PseudoTrace("populate:after_chatsFilters_setPreloaded");
