@@ -1,0 +1,53 @@
+name: Somethinggram Win64 Test DC & Exhaustive LBBDSA E2E Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to audit on Windows VM'
+        required: false
+        default: 'v5.5.0-tdesktop-7.5.3'
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+jobs:
+  e2e_audit:
+    name: Win64 Test DC Virtual Account + Exhaustive Point-to-Point LBBDSA
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Somethinggram
+        uses: actions/checkout@v4
+
+      - name: Windows VM Disk Guard v2.1
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 15
+
+      - name: Enforce Windows VM True Max Display Resolution (1920x1080)
+        shell: pwsh
+        run: python scripts/step_eta.py --step "Enforce Max Resolution" --est-sec 15 -- pwsh -NoProfile -File scripts/enforce_max_resolution.ps1
+
+      - name: Run Exhaustive Test DC & Point-to-Point LBBDSA Audit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ inputs.release_tag || 'v5.5.0-tdesktop-7.5.3' }}"
+          python scripts/step_eta.py --step "Exhaustive Win64 Test DC + Feature E2E Audit" --est-sec 120 -- pwsh -NoProfile -File scripts/lbbdsa_testdc_e2e_audit.ps1 -ReleaseTag $tag -RepoPublicKeyB64 "Hcy3cLlpik8UJRNirF4+vcToM12UCrV5AcppqXNTlww=" -RepoPublicKeyId "3380204578043523366"
+
+      - name: Upload Exhaustive E2E Evidence & NaCl-Sealed Test DC Secret
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: somethinggram-exhaustive-e2e-evidence
+          path: ${{ runner.temp }}\sg_e2e_evidence
+          retention-days: 7
+
+      - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/step_eta.py --step "Hard Compliance Gate" --est-sec 15 -- pwsh -NoProfile -File scripts/hard_gate.ps1
