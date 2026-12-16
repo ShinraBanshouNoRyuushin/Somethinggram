@@ -31,3 +31,9 @@
 - **Step**: Step 14 (`Compile hardened Release Telegram.exe`)
 - **Error**: `tsb_runtime.cpp(824, 836, 837, 1506): error C2065: 'config_': undeclared identifier` (actual member is `cfg_`). All other modified files compiled cleanly with zero errors.
 - **Fix**: Replaced `config_.` with `cfg_.` in `telestream/tsb_runtime.cpp`.
+
+### Run `#73` (`49726480327`) — Commit `076d47e2d327` (`2026-12-16`)
+- **Failed Step:** `Compile hardened Release Somethinggram.exe` (`[GATE 1/2]`)
+- **Root Cause:** `telestream/tsb_runtime.hpp(243): error C2086: 'std::atomic<bool> TeleStream::TeleStreamRuntime::lbbdsa_ui_harness_': redefinition` — a duplicate member declaration remained after a two-pass scripted edit. Zero other compile errors across all 1,024 compiled objects.
+- **Fix:** Deduplicated `std::atomic<bool> lbbdsa_ui_harness_{false};` in `telestream/tsb_runtime.hpp`.
+- **Prevention Rule:** Always assert `content.count(member_name) == 1` on newly added class fields before pushing CI.

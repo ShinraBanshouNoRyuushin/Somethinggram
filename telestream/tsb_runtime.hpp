@@ -240,7 +240,6 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> show_panel_on_start_{false};
     std::atomic<bool> lbbdsa_ui_harness_{false};
-    std::atomic<bool> lbbdsa_ui_harness_{false};
     std::atomic<bool> stop_workers_{false};
     std::atomic<bool> fair_share_32mb_{true};
 
