@@ -110,10 +110,12 @@ function Click-At([int]$x, [int]$y) {
 
 # ==============================================================================
 # 3. Official Telegram Test DC Virtual Account Login (-testmode)
-#    Exact 1920x1080 coordinates verified from Run #2 screenshots:
+#    Exact 1920x1080 coordinates verified from Run #2/#3 screenshots:
 #      - QR Screen "Log in using phone number": (960, 695)
 #      - Country Code field (+1):               (840, 485)
 #      - Phone Number field (--- --- ----):     (995, 485)
+#    NOTE: Do NOT send BackSpace on an empty Phone Number field (tdesktop moves
+#    focus back into Country Code on BackSpace when empty!).
 # ==============================================================================
 $testWorkDir = Join-Path $workRoot 'testdc_profile'
 New-Item -ItemType Directory -Force -Path $testWorkDir | Out-Null
@@ -142,21 +144,15 @@ Click-At 960 695
 Start-Sleep -Seconds 2
 Save-Shot 'e2e_03_testdc_phone_prompt.png'
 
-# Step 3c: Fill Country Code = 999 at (840, 485), then Phone = 662YYYY at (995, 485), then Enter
+# Step 3c: Fill Country Code = 999 at (840, 485), then click Phone at (995, 485) and type 662YYYY directly (NO BackSpace!)
 Click-At 840 485
 Start-Sleep -Milliseconds 250
 [System.Windows.Forms.SendKeys]::SendWait('^a')
-Start-Sleep -Milliseconds 150
-[System.Windows.Forms.SendKeys]::SendWait('{BACKSPACE}{BACKSPACE}{BACKSPACE}')
 Start-Sleep -Milliseconds 150
 [System.Windows.Forms.SendKeys]::SendWait('999')
 Start-Sleep -Milliseconds 300
 Click-At 995 485
 Start-Sleep -Milliseconds 250
-[System.Windows.Forms.SendKeys]::SendWait('^a')
-Start-Sleep -Milliseconds 150
-[System.Windows.Forms.SendKeys]::SendWait('{BACKSPACE}')
-Start-Sleep -Milliseconds 150
 [System.Windows.Forms.SendKeys]::SendWait($testPhoneLocal)
 Start-Sleep -Milliseconds 500
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
