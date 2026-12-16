@@ -821,7 +821,7 @@ bool TeleStreamRuntime::addSpecialMessage(
 
 bool TeleStreamRuntime::updateSpecialMessageText(size_t index, const std::string& full_text, const std::string& chat_title) {
     if (full_text.empty()) return false;
-    auto rs = config_.get_runtime();
+    auto rs = cfg_.get_runtime();
     if (!rs.special_messages.is_array() || index >= rs.special_messages.size()) return false;
     auto& entry = rs.special_messages[index];
     if (!entry.is_object()) return false;
@@ -833,8 +833,8 @@ bool TeleStreamRuntime::updateSpecialMessageText(size_t index, const std::string
     if (!chat_title.empty() && entry.value("chat_title", std::string("")).empty()) {
         entry["chat_title"] = chat_title;
     }
-    config_.set_runtime(rs);
-    config_.save();
+    cfg_.set_runtime(rs);
+    cfg_.save_runtime();
     special_revision_.fetch_add(1, std::memory_order_relaxed);
     hub_.log_module("INFO", "SPECIAL", "Hydrated Special Message #" + std::to_string(index + 1) + " (" + std::to_string(full_text.size()) + " bytes)");
     return true;
@@ -1503,7 +1503,7 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                 ::setsockopt(cs, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
             }
             hub_.inc_streams();
-            const auto rs_stream = config_.get_runtime();
+            const auto rs_stream = cfg_.get_runtime();
             const uint64_t req_chunk_bytes = static_cast<uint64_t>(std::clamp(rs_stream.stream_chunk_size_kb, 128, 1024)) * 1024ULL;
             const auto t_stream_start = std::chrono::steady_clock::now();
             uint64_t total_streamed_bytes = 0;

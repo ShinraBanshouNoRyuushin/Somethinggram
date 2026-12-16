@@ -26,3 +26,8 @@
   1. Replaced both `menu->setDeleteOnHide(true);` calls with verified upstream `menu->deleteOnHide(true);`.
   2. Replaced `QLineEdit` + `object_ptr<QWidget>::fromRaw(...)` with 100% natively Telegram-themed `Ui::InputField` (`#include "ui/widgets/fields/input_field.h"`, `st::defaultInputField`, `getLastText()`).
 - **Prevention Rule:** Cross-check every `Ui::*` method name and `GenericBox::addRow` `RpWidget` inheritance constraint directly against `desktop-app/lib_ui` headers before committing.
+
+### Run #70 (`49713588078`, commit `aa67abf52788`, `2026-12-16`)
+- **Step**: Step 14 (`Compile hardened Release Telegram.exe`)
+- **Error**: `tsb_runtime.cpp(824, 836, 837, 1506): error C2065: 'config_': undeclared identifier` (actual member is `cfg_`). All other modified files compiled cleanly with zero errors.
+- **Fix**: Replaced `config_.` with `cfg_.` in `telestream/tsb_runtime.cpp`.
