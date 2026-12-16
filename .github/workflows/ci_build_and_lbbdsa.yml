@@ -350,6 +350,7 @@ jobs:
         run: python scripts/step_eta.py --step "Enforce Windows VM Max Display Resolution" --est-sec 15 -- pwsh -NoProfile -File scripts/enforce_max_resolution.ps1
 
       - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate (60s ETA)
+        id: lbbdsa
         if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
         shell: pwsh
         env:
@@ -357,7 +358,7 @@ jobs:
         run: python scripts/step_eta.py --step "PE Hardening Audit & Clean-Room LBBDSA Launch" --est-sec 45 -- pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
 
       - name: Upload LBBDSA Evidence Artifact
-        if: always() && steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
+        if: always() && steps.lbbdsa.outcome != 'skipped' && steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
         uses: actions/upload-artifact@v7
         with:
           name: lbbdsa-phase0-evidence

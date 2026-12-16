@@ -75,6 +75,29 @@ def scan_cache_dir(cache_dir: str) -> Tuple[int, int]:
     return count, total
 
 
+def pick_best_temp_root() -> Optional[str]:
+    """Choose the writable temp root with the most free disk space (prefers RUNNER_TEMP on D: over full C: TEMP)."""
+    candidates = []
+    for env_key in ("RUNNER_TEMP", "TEMP", "TMP"):
+        v = os.environ.get(env_key)
+        if v and os.path.isdir(v) and v not in candidates:
+            candidates.append(v)
+    td = tempfile.gettempdir()
+    if td and os.path.isdir(td) and td not in candidates:
+        candidates.append(td)
+    best_dir = None
+    best_free = -1
+    for c in candidates:
+        try:
+            free = shutil.disk_usage(c).free
+            if free > best_free:
+                best_free = free
+                best_dir = c
+        except OSError:
+            pass
+    return best_dir
+
+
 def find_7z() -> str:
     found = shutil.which("7z")
     if found:
@@ -142,7 +165,14 @@ def upload_snapshot(
 
     t0 = time.monotonic()
     seven_z = find_7z()
-    tmp_dir = tempfile.mkdtemp(prefix="sccache_ckpt_")
+    _temp_root = pick_best_temp_root()
+    tmp_dir = tempfile.mkdtemp(prefix="sccache_ckpt_", dir=_temp_root)
+    if _temp_root:
+        try:
+            _free_gb = shutil.disk_usage(_temp_root).free / (1024 ** 3)
+            print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] Staging archive in {_temp_root} ({_free_gb:.2f} GB free)", flush=True)
+        except OSError:
+            pass
     try:
         archive_base = os.path.join(tmp_dir, f"{prefix}-live.7z")
         # -mx=0 (Store mode): sccache objects are already zstd-compressed, so Store is ~0% CPU and ~2-4s!
@@ -316,7 +346,7 @@ def resolve_best_prefix(prefix: str, release_tag: str, repo: Optional[str]) -> s
         return candidates[0]
     best_pref = prefix
     best_cnt = -1
-    with tempfile.TemporaryDirectory(prefix="sccache_pick_") as td:
+    with tempfile.TemporaryDirectory(prefix="sccache_pick_", dir=pick_best_temp_root()) as td:
         for cand in candidates:
             cmd = ["gh", "release", "download", release_tag, "--pattern", f"{cand}-manifest.json", "--dir", td, "--clobber"]
             if repo:
@@ -360,7 +390,7 @@ def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str
     os.makedirs(cache_dir, exist_ok=True)
     local_count, local_bytes = scan_cache_dir(cache_dir)
     prefix = resolve_best_prefix(prefix, release_tag, repo)
-    tmp_dir = tempfile.mkdtemp(prefix="sccache_restore_")
+    tmp_dir = tempfile.mkdtemp(prefix="sccache_restore_", dir=pick_best_temp_root())
     try:
         dl_manifest = ["gh", "release", "download", release_tag, "--pattern", f"{prefix}-manifest.json", "--dir", tmp_dir]
         if repo:
