@@ -147,12 +147,25 @@ void TeleStreamRuntime::start(int argc, char** argv) {
         loadTransactionsFromDiskLocked();
     }
 
-    bool show_panel = envTruthy("TSB_SHOW_PANEL");
+    bool show_panel = envTruthy("SG_SHOW_PANEL") || envTruthy("TSB_SHOW_PANEL");
+    bool ui_harness = envTruthy("SG_LBBDSA_UI_HARNESS");
+    bool pseudo_session = envTruthy("SG_LBBDSA_PSEUDO_SESSION");
+    bool full_audit = envTruthy("SG_LBBDSA_FULL_AUDIT");
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
         std::string arg(argv[i]);
-        if (arg == "--telestream-panel" || arg == "--tsb-panel") {
+        if (arg == "--somethinggram-panel" || arg == "--telestream-panel" || arg == "--tsb-panel") {
             show_panel = true;
+        } else if (arg == "--sg-lbbdsa-ui-harness") {
+            ui_harness = true;
+        } else if (arg == "--sg-lbbdsa-pseudo-session") {
+            pseudo_session = true;
+        } else if (arg == "--sg-lbbdsa-full-audit") {
+            full_audit = true;
+        } else if (arg.rfind("--sg-port=", 0) == 0) {
+            try {
+                cfg_.port = std::stoi(arg.substr(10));
+            } catch (...) {}
         } else if (arg.rfind("--tsb-port=", 0) == 0) {
             try {
                 cfg_.port = std::stoi(arg.substr(11));
@@ -160,6 +173,9 @@ void TeleStreamRuntime::start(int argc, char** argv) {
         }
     }
     show_panel_on_start_.store(show_panel, std::memory_order_relaxed);
+    lbbdsa_ui_harness_.store(ui_harness, std::memory_order_relaxed);
+    lbbdsa_pseudo_session_.store(pseudo_session, std::memory_order_relaxed);
+    lbbdsa_full_audit_.store(full_audit, std::memory_order_relaxed);
 
     hub_.log("INFO", std::string("Somethinggram Native Engine ") + kVersionString + " initialized inside Somethinggram (" + kUpstreamTag + ").");
     hub_.trace("lifecycle", "native_startup", {
@@ -819,6 +835,28 @@ bool TeleStreamRuntime::addSpecialMessage(
     return ok;
 }
 
+bool TeleStreamRuntime::updateSpecialMessageText(size_t index, const std::string& full_text, const std::string& chat_title) {
+    if (full_text.empty()) return false;
+    auto rs = cfg_.get_runtime();
+    if (!rs.special_messages.is_array() || index >= rs.special_messages.size()) return false;
+    auto& entry = rs.special_messages[index];
+    if (!entry.is_object()) return false;
+    const std::string prev = entry.value("text", std::string(""));
+    if (prev == full_text && (chat_title.empty() || !entry.value("chat_title", std::string("")).empty())) {
+        return false;
+    }
+    entry["text"] = full_text;
+    if (!chat_title.empty() && entry.value("chat_title", std::string("")).empty()) {
+        entry["chat_title"] = chat_title;
+    }
+    tsb::RuntimeSettings saved{};
+    std::string err;
+    if (!cfg_.save_runtime(rs, saved, err)) return false;
+    special_revision_.fetch_add(1, std::memory_order_relaxed);
+    hub_.log_module("INFO", "SPECIAL", "Hydrated Special Message #" + std::to_string(index + 1) + " (" + std::to_string(full_text.size()) + " bytes)");
+    return true;
+}
+
 bool TeleStreamRuntime::removeSpecialMessage(size_t index) {
     auto rs = cfg_.get_runtime();
     if (!rs.special_messages.is_array() || index >= rs.special_messages.size()) return false;
@@ -1313,6 +1351,8 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"version", std::string(kVersionString)},
             {"native_telegram_ui", true},
             {"native_somethinggram_ui", true},
+            {"pseudo_session_mode", lbbdsaPseudoSessionMode()},
+            {"full_audit_mode", lbbdsaFullAuditMode()},
             {"max_concurrent_uploads", maxConcurrentUploads()},
             {"fair_share_32mb_enabled", isFairShare32MiBEnabled()},
             {"upload_queue_count", snapshotUploadQueue().size()},
@@ -1475,14 +1515,25 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
         ::send(cs, hdr_str.data(), static_cast<int>(hdr_str.size()), 0);
 
         if (method != "HEAD" && content_len > 0) {
+            {
+                int nodelay = 1;
+                ::setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+                int sndbuf = 1024 * 1024;
+                ::setsockopt(cs, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+            }
             hub_.inc_streams();
+            const auto rs_stream = cfg_.get_runtime();
+            const uint64_t req_chunk_bytes = static_cast<uint64_t>(std::clamp(rs_stream.stream_chunk_size_kb, 128, 1024)) * 1024ULL;
+            const auto t_stream_start = std::chrono::steady_clock::now();
+            uint64_t total_streamed_bytes = 0;
             if (is_cloud) {
                 uint64_t cur = start;
                 uint64_t remaining = content_len;
                 while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
-                    size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, 128ULL * 1024ULL));
+                    size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, req_chunk_bytes));
                     std::string data = st.chunk_fetcher(cur, to_read);
                     if (data.empty()) break;
+                    total_streamed_bytes += data.size();
                     size_t offset_in_buf = 0;
                     bool send_ok = true;
                     while (offset_in_buf < data.size()) {
@@ -1509,6 +1560,21 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                 }
             }
             hub_.dec_streams();
+            if (is_cloud && total_streamed_bytes > 0) {
+                const auto elapsed_ms = std::max<int64_t>(1,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t_stream_start).count());
+                const double mbps = (double(total_streamed_bytes) / (1024.0 * 1024.0)) / (double(elapsed_ms) / 1000.0);
+                hub_.trace("stream", "cloud_transfer", {
+                    {"stream_id", sid},
+                    {"range_start", start},
+                    {"bytes", total_streamed_bytes},
+                    {"elapsed_ms", elapsed_ms},
+                    {"mb_per_sec", mbps},
+                    {"prefetch_chunks", rs_stream.stream_prefetch_chunks},
+                    {"chunk_kb", rs_stream.stream_chunk_size_kb}
+                });
+            }
         }
     } else {
         // Silent 404 (prevents log spam from external local tools probing port 8080, e.g. qBittorrent)

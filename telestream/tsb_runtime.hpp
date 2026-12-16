@@ -108,6 +108,9 @@ public:
 
     bool isRunning() const noexcept { return running_.load(std::memory_order_relaxed); }
     bool showPanelOnStart() const noexcept { return show_panel_on_start_.load(std::memory_order_relaxed); }
+    bool lbbdsaUiHarnessMode() const noexcept { return lbbdsa_ui_harness_.load(std::memory_order_relaxed); }
+    bool lbbdsaPseudoSessionMode() const noexcept { return lbbdsa_pseudo_session_.load(std::memory_order_relaxed); }
+    bool lbbdsaFullAuditMode() const noexcept { return lbbdsa_full_audit_.load(std::memory_order_relaxed); }
 
     tsb::AppConfig& config() noexcept { return cfg_; }
     tsb::ConsoleHub& hub() noexcept { return hub_; }
@@ -205,6 +208,7 @@ public:
         const std::string& chat_title = "",
         const std::string& full_text = "");
     bool removeSpecialMessage(size_t index);
+    bool updateSpecialMessageText(size_t index, const std::string& full_text, const std::string& chat_title = "");
     uint64_t specialMessagesRevision() const noexcept { return special_revision_.load(std::memory_order_relaxed); }
     int specialPaneHeight() const;
     void setSpecialPaneHeight(int height);
@@ -237,6 +241,9 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> show_panel_on_start_{false};
+    std::atomic<bool> lbbdsa_ui_harness_{false};
+    std::atomic<bool> lbbdsa_pseudo_session_{false};
+    std::atomic<bool> lbbdsa_full_audit_{false};
     std::atomic<bool> stop_workers_{false};
     std::atomic<bool> fair_share_32mb_{true};
 

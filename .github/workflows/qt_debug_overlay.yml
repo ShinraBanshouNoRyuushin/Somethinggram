@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 340
 
     steps:
-      - name: Checkout TeleStreamBot
+      - name: Checkout Somethinggram
         uses: actions/checkout@v7
 
       - name: Setup Python 3.12 (Node 24 native)

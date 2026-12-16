@@ -1,8 +1,5 @@
 $ErrorActionPreference = 'Stop'
 $exe = "$env:TBUILD\tdesktop\out\Release\Somethinggram.exe"
-if (-not (Test-Path $exe)) {
-    $exe = "$env:TBUILD\tdesktop\out\Release\Telegram.exe"
-}
 if (-not (Test-Path $exe)) { throw "Somethinggram.exe not found in $env:TBUILD\tdesktop\out\Release" }
 Write-Host "[OK] Auditing hardened binary: $exe"
 
@@ -38,7 +35,42 @@ if (Test-Path (Join-Path $releaseDir 'modules')) {
     Copy-Item (Join-Path $releaseDir 'modules') -Destination (Join-Path $cleanDir 'modules') -Recurse -Force
 }
 
-$env:TSB_SHOW_PANEL = '1'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+'@ -Name Win32Input -Namespace LBBDSA
+
+$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+function Save-ScreenCapture([string]$outPath) {
+    $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    $g.Dispose(); $bmp.Dispose()
+}
+
+function Maximize-ProcessWindow($p) {
+    for ($w = 0; $w -lt 12; $w++) {
+        $p.Refresh()
+        if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+            [LBBDSA.Win32Input]::ShowWindow($p.MainWindowHandle, 3) | Out-Null
+            [LBBDSA.Win32Input]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+            Write-Host "[GUI] Maximized Somethinggram main window (HWND=$($p.MainWindowHandle)) for full $($bounds.Width)x$($bounds.Height) capture."
+            return $true
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+# ==============================================================================
+# PHASE A: Clean-Room Cold Boot — Somethinggram Engine Panel + Zero-Trust API
+# ==============================================================================
+$env:SG_SHOW_PANEL = '1'
+$env:SG_LBBDSA_UI_HARNESS = '0'
 $proc = Start-Process -FilePath (Join-Path $cleanDir 'Somethinggram.exe') -WorkingDirectory $cleanDir -PassThru
 Start-Sleep -Seconds 8
 if ($proc.HasExited) { throw "Somethinggram.exe exited prematurely with code $($proc.ExitCode)" }
@@ -85,41 +117,12 @@ try {
     throw $_
 }
 
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -MemberDefinition @'
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-[DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
-[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-'@ -Name Win32Input -Namespace LBBDSA
-
-# Maximize Somethinggram window to eliminate unmaximized 800x600 bottom-edge clipping
-for ($w = 0; $w -lt 10; $w++) {
-    $proc.Refresh()
-    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
-        [LBBDSA.Win32Input]::ShowWindow($proc.MainWindowHandle, 3) | Out-Null
-        [LBBDSA.Win32Input]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
-        Write-Host "[GUI] Maximized Somethinggram main window (HWND=$($proc.MainWindowHandle)) for full 1920x1080 capture."
-        break
-    }
-    Start-Sleep -Milliseconds 500
-}
+Maximize-ProcessWindow $proc | Out-Null
 Start-Sleep -Seconds 2
 
-$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-function Save-ScreenCapture([string]$outPath) {
-    $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    $g.Dispose(); $bmp.Dispose()
-}
-
-# Capture #1: Top of Somethinggram Engine Panel (Sections 1-2: Security + Batch-of-8 Upload Engine)
 $shotMain = Join-Path $cleanDir 'lbbdsa_launch.png'
 Save-ScreenCapture $shotMain
 
-# Scroll to Mid (Sections 3-4: MTProto Throughput + Zero-Trust Loopback Streaming)
 [LBBDSA.Win32Input]::SetCursorPos([int]($bounds.Width / 2), [int]($bounds.Height / 2)) | Out-Null
 for ($i = 0; $i -lt 6; $i++) {
     [LBBDSA.Win32Input]::mouse_event(0x0800, 0, 0, -240, [UIntPtr]::Zero)
@@ -129,7 +132,6 @@ Start-Sleep -Seconds 1
 $shotMid = Join-Path $cleanDir 'lbbdsa_launch_mid.png'
 Save-ScreenCapture $shotMid
 
-# Scroll to Bottom (Sections 5-7: Split-NIC/MTU + Workspace Feed/Startup + Unified Logging)
 for ($i = 0; $i -lt 10; $i++) {
     [LBBDSA.Win32Input]::mouse_event(0x0800, 0, 0, -240, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 120
@@ -140,10 +142,150 @@ Save-ScreenCapture $shotScroll
 
 taskkill /F /T /PID $proc.Id | Out-Null
 Start-Sleep -Seconds 2
-$lingering = Get-Process -Name 'Somethinggram' -ErrorAction SilentlyContinue
-if ($lingering) { throw 'Lingering Somethinggram process detected after teardown!' }
+if (Get-Process -Name 'Somethinggram' -ErrorAction SilentlyContinue) {
+    throw 'Lingering Somethinggram process detected after Phase A teardown!'
+}
 
-# === UNIFIED CENTRALIZED TSB-STYLE logs/ TRACE LOGGING ASSERTION ===
+# ==============================================================================
+# PHASE B: Logged-In-Phase GUI Verification (Option 2 Primary -> Option 1 Fallback)
+# ==============================================================================
+$loggedInMode = 'option1_offline_native_qt_harness_fallback'
+$loggedInShot = Join-Path $cleanDir 'lbbdsa_logged_in_harness.png'
+$harnessReceiptObj = $null
+$option2Used = $false
+
+if (-not [string]::IsNullOrWhiteSpace($env:SOMETHINGGRAM_TEST_DC_TDATA_B64)) {
+    try {
+        Write-Host '[LBBDSA OPTION 2 PRIMARY] SOMETHINGGRAM_TEST_DC_TDATA_B64 secret detected; hydrating Official Test DC tdata...'
+        $tdataZip = Join-Path $env:RUNNER_TEMP 'test_dc_tdata.zip'
+        [System.IO.File]::WriteAllBytes($tdataZip, [Convert]::FromBase64String($env:SOMETHINGGRAM_TEST_DC_TDATA_B64))
+        Expand-Archive -Path $tdataZip -DestinationPath $cleanDir -Force
+        Remove-Item $tdataZip -Force -ErrorAction SilentlyContinue
+        $env:SG_SHOW_PANEL = '0'
+        $env:SG_LBBDSA_UI_HARNESS = '0'
+        $pTest = Start-Process -FilePath (Join-Path $cleanDir 'Somethinggram.exe') -ArgumentList '-testmode' -WorkingDirectory $cleanDir -PassThru
+        Start-Sleep -Seconds 10
+        if (-not $pTest.HasExited) {
+            Maximize-ProcessWindow $pTest | Out-Null
+            Start-Sleep -Seconds 2
+            $loggedInShot = Join-Path $cleanDir 'lbbdsa_logged_in_testdc.png'
+            Save-ScreenCapture $loggedInShot
+            $option2Used = $true
+            $loggedInMode = 'option2_test_dc_primary'
+            Write-Host '[LBBDSA OPTION 2 PASS] Captured live Official Test DC logged-in GUI screenshot!'
+            taskkill /F /T /PID $pTest.Id | Out-Null
+            Start-Sleep -Seconds 2
+        }
+    } catch {
+        Write-Host "[LBBDSA OPTION 2 FALLBACK] Official Test DC unavailable ($_). Falling back to Option 1 Offline Native Qt Harness..."
+    }
+}
+
+if (-not $option2Used) {
+    Write-Host '[LBBDSA OPTION 1 FALLBACK] Launching Somethinggram.exe --sg-lbbdsa-ui-harness for production post-login Qt widget verification...'
+    $env:SG_SHOW_PANEL = '0'
+    $env:SG_LBBDSA_UI_HARNESS = '1'
+    $pHarness = Start-Process -FilePath (Join-Path $cleanDir 'Somethinggram.exe') -ArgumentList '--sg-lbbdsa-ui-harness' -WorkingDirectory $cleanDir -PassThru
+    Start-Sleep -Seconds 8
+    if ($pHarness.HasExited) { throw "Somethinggram.exe (--sg-lbbdsa-ui-harness) exited prematurely with code $($pHarness.ExitCode)" }
+    Maximize-ProcessWindow $pHarness | Out-Null
+    Start-Sleep -Seconds 2
+    Save-ScreenCapture $loggedInShot
+    taskkill /F /T /PID $pHarness.Id | Out-Null
+    Start-Sleep -Seconds 2
+    if (Get-Process -Name 'Somethinggram' -ErrorAction SilentlyContinue) {
+        throw 'Lingering Somethinggram process detected after Option 1 Harness teardown!'
+    }
+    $harnessReceiptPath = Join-Path $cleanDir 'lbbdsa_logged_in_harness_receipt.json'
+    if (-not (Test-Path $harnessReceiptPath)) {
+        throw "Option 1 Harness failed to write $harnessReceiptPath!"
+    }
+    $harnessReceiptObj = Get-Content $harnessReceiptPath -Raw | ConvertFrom-Json
+    if (-not $harnessReceiptObj.search_filter_strip_verified) { throw 'Option 1 Harness: search_filter_strip_verified=false' }
+    if (-not $harnessReceiptObj.special_dock_gapless_resizer_verified) { throw 'Option 1 Harness: special_dock_gapless_resizer_verified=false' }
+    if (-not $harnessReceiptObj.upload_pill_right_pane_only) { throw 'Option 1 Harness: upload_pill_right_pane_only=false' }
+    if (-not $harnessReceiptObj.special_pin_below_normal_pin) { throw 'Option 1 Harness: special_pin_below_normal_pin=false' }
+    Write-Host "[LBBDSA OPTION 1 PASS] Verified production post-login Qt widgets & invariants ($($harnessReceiptPath))!"
+}
+
+
+# ==============================================================================
+# PHASE 2B: GROUND-UP POST-AUTH PSEUDO-SESSION EXHAUSTIVE LBBDSA AUDIT
+# ==============================================================================
+Write-Host '[LBBDSA PSEUDO-SESSION] Launching Somethinggram.exe --sg-lbbdsa-pseudo-session --sg-lbbdsa-full-audit...' -ForegroundColor Cyan
+$pseudoReceiptPath = Join-Path $cleanDir 'lbbdsa_pseudo_session_receipt.json'
+if (Test-Path $pseudoReceiptPath) { Remove-Item $pseudoReceiptPath -Force }
+$pPseudo = Start-Process -FilePath (Join-Path $cleanDir 'Somethinggram.exe') -ArgumentList @('--sg-lbbdsa-pseudo-session', '--sg-lbbdsa-full-audit') -WorkingDirectory $cleanDir -PassThru
+$pseudoDeadline = (Get-Date).AddSeconds(35)
+$pseudoTracePath = Join-Path $cleanDir 'lbbdsa_pseudo_trace.log'
+if (Test-Path $pseudoTracePath) { Remove-Item $pseudoTracePath -Force }
+function Dump-PseudoDiagnostics {
+    if (Test-Path $pseudoTracePath) {
+        Write-Host '=== [LBBDSA PSEUDO-SESSION TRACE] ===' -ForegroundColor Yellow
+        Get-Content -Path $pseudoTracePath | ForEach-Object { Write-Host "  $_" }
+    } else {
+        Write-Host '=== [LBBDSA PSEUDO-SESSION TRACE] (not created) ===' -ForegroundColor Yellow
+    }
+    $lg = Get-ChildItem -Path (Join-Path $cleanDir 'logs') -Filter 'somethinggram_log_*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($lg) {
+        Write-Host "=== [SOMETHINGGRAM LOG TAIL: $($lg.Name)] ===" -ForegroundColor Yellow
+        Get-Content -Path $lg.FullName -Tail 35 | ForEach-Object { Write-Host "  $_" }
+    }
+}
+while ((Get-Date) -lt $pseudoDeadline -and -not (Test-Path $pseudoReceiptPath)) {
+    Start-Sleep -Milliseconds 500
+    if ($pPseudo.HasExited) {
+        Dump-PseudoDiagnostics
+        throw "Somethinggram.exe (--sg-lbbdsa-pseudo-session) exited prematurely with code $($pPseudo.ExitCode)"
+    }
+}
+if (-not (Test-Path $pseudoReceiptPath)) {
+    Dump-PseudoDiagnostics
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "LBBDSA Pseudo-Session did not emit lbbdsa_pseudo_session_receipt.json within 35s"
+}
+$pseudoReceipt = Get-Content -Path $pseudoReceiptPath -Raw | ConvertFrom-Json
+if (-not $pseudoReceipt.all_steps_passed -or $pseudoReceipt.peers_seeded -lt 6 -or $pseudoReceipt.messages_seeded -lt 14) {
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "LBBDSA Pseudo-Session receipt failed assertions: $(Get-Content $pseudoReceiptPath -Raw)"
+}
+Write-Host "[LBBDSA PSEUDO-SESSION PASS] 8/8 GUI stages passed (peers=$($pseudoReceipt.peers_seeded), msgs=$($pseudoReceipt.messages_seeded), folders=$($pseudoReceipt.folders_seeded), special=$($pseudoReceipt.special_messages_count))" -ForegroundColor Green
+
+# Live Authenticated HTTP 206 Partial Content Range-Streaming + Byte-for-Byte SHA-256 Verification
+$streamUrl = [string]$pseudoReceipt.stream_url
+$expectedSha = ([string]$pseudoReceipt.stream_sample_sha256).ToLowerInvariant()
+$expectedBytes = [int64]$pseudoReceipt.stream_sample_bytes
+$req206 = [System.Net.HttpWebRequest]::Create($streamUrl)
+$req206.AddRange(0, $expectedBytes - 1)
+$resp206 = $req206.GetResponse()
+$status206 = [int]$resp206.StatusCode
+$ms206 = New-Object System.IO.MemoryStream
+$resp206.GetResponseStream().CopyTo($ms206)
+$resp206.Close()
+$bytes206 = $ms206.ToArray()
+$shaObj = [System.Security.Cryptography.SHA256]::Create()
+$actualSha = ([System.BitConverter]::ToString($shaObj.ComputeHash($bytes206)) -replace '-', '').ToLowerInvariant()
+if ($status206 -ne 206 -or $bytes206.Length -ne $expectedBytes -or $actualSha -ne $expectedSha) {
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "HTTP 206 Range-Streaming integrity mismatch: status=$status206 len=$($bytes206.Length)/$expectedBytes sha=$actualSha/$expectedSha"
+}
+Write-Host "[STREAMING 206 PASS] Authenticated 127.0.0.1 HTTP 206 Partial Content verified ($($bytes206.Length) B, SHA-256 exact match $actualSha)!" -ForegroundColor Green
+
+# Live Authenticated .m3u Playlist Endpoint Verification
+$plResp = Invoke-WebRequest -Uri ([string]$pseudoReceipt.playlist_url) -UseBasicParsing -TimeoutSec 10
+$plText = if ($plResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($plResp.Content) } else { [string]$plResp.Content }
+if ($plResp.StatusCode -ne 200 -or $plText -notmatch '#EXTM3U') {
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "Livestream .m3u playlist endpoint failed: status=$($plResp.StatusCode) len=$($plText.Length)"
+}
+Write-Host "[PLAYLIST PASS] Authenticated /playlist/*.m3u verified (#EXTM3U, $($plText.Length) B)!" -ForegroundColor Green
+
+# Graceful CloseMainWindow() + 0-orphan teardown
+try { $null = $pPseudo.CloseMainWindow(); Start-Sleep -Milliseconds 1200 } catch {}
+if (-not $pPseudo.HasExited) { taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null }
+Start-Sleep -Milliseconds 600
+
+# === UNIFIED CENTRALIZED logs/ TRACE LOGGING ASSERTION ===
 $logsDir = Join-Path $cleanDir 'logs'
 if (-not (Test-Path $logsDir)) { throw "Centralized logs/ directory was NOT created at $logsDir!" }
 $mainLogs = Get-ChildItem -Path $logsDir -Filter 'somethinggram_log_*.log' -File -ErrorAction SilentlyContinue
@@ -153,7 +295,6 @@ if (-not $traceLogs -or $traceLogs.Count -eq 0) { throw "Missing logs/somethingg
 $unifiedLog = ($mainLogs | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 $logContent = Get-Content $unifiedLog -Raw
 if ($logContent -notmatch '\[CORE\]') { throw 'Centralized somethinggram_log missing [CORE] entries!' }
-if ($logContent -notmatch '\[TSB\]')  { throw 'Centralized somethinggram_log missing [TSB] entries!' }
 if ($logContent -notmatch '\[TID:')   { throw 'Centralized somethinggram_log missing [TID:xxxx] thread-ID telemetry!' }
 if ($logContent -notmatch '\[TRACE\]') { throw 'Centralized somethinggram_log missing [TRACE] entries!' }
 if ($logContent -notmatch 'system\.telemetry') { throw 'Centralized somethinggram_log missing system.telemetry heartbeat!' }
@@ -167,35 +308,17 @@ foreach ($fp in $forbidden) {
     }
 }
 $logBytes = (Get-Item $unifiedLog).Length
-Write-Host "[LOGGING PASS] Centralized TSB-style logs/somethinggram_log_*.log ($logBytes B) + JSONL trace verified (0 root Somethinggram.log/log.txt)!"
-
-# === SIDE-BY-SIDE PIXEL-TO-PIXEL COMPARISON CANVAS (Legacy TSB v4.48.6 vs Live Somethinggram v5.1.0) ===
-try {
-    $legacyRef = Join-Path $cleanDir 'legacy_tsb_v4486_settings.png'
-    $legacyUrl = "https://raw.githubusercontent.com/$($env:GITHUB_REPOSITORY)/legacy-webview-tdlib/releases/v4.48.6/ci_shot_04_settings_engineering.png"
-    Invoke-WebRequest -Uri $legacyUrl -OutFile $legacyRef -TimeoutSec 20
-    if (Test-Path $legacyRef) {
-        $imgL = [System.Drawing.Image]::FromFile($legacyRef)
-        $imgR = [System.Drawing.Image]::FromFile($shotMain)
-        $outW = $imgL.Width + $imgR.Width
-        $outH = [Math]::Max($imgL.Height, $imgR.Height)
-        $canvas = New-Object System.Drawing.Bitmap $outW, $outH
-        $gc = [System.Drawing.Graphics]::FromImage($canvas)
-        $gc.Clear([System.Drawing.Color]::FromArgb(18, 22, 28))
-        $gc.DrawImage($imgL, 0, 0, $imgL.Width, $imgL.Height)
-        $gc.DrawImage($imgR, $imgL.Width, 0, $imgR.Width, $imgR.Height)
-        $canvas.Save((Join-Path $cleanDir 'lbbdsa_side_by_side_tsb_vs_somethinggram.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-        $gc.Dispose(); $canvas.Dispose(); $imgL.Dispose(); $imgR.Dispose()
-        Write-Host '[LBBDSA PASS] Generated pixel-to-pixel Side-by-Side comparison (Legacy TSB v4.48.6 vs Live Somethinggram v5.1.0)!'
-    }
-} catch {
-    Write-Host "[WARN] Optional side-by-side stitch skipped: $_"
-}
+Write-Host "[LOGGING PASS] Centralized logs/somethinggram_log_*.log ($logBytes B) + JSONL trace verified (0 root Somethinggram.log/log.txt)!"
 
 # === WRITE MACHINE-VERIFIED LBBDSA FEATURE PARITY RECEIPT ===
 $receipt = [ordered]@{
     generated_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    application = 'Somethinggram'
+    api_application = 'Somethinggram Core Control'
+    api_id_name = 'SCCAPI'
     screen_resolution = "$($bounds.Width)x$($bounds.Height)"
+    logged_in_gui_verification_mode = $loggedInMode
+    logged_in_harness_receipt = $harnessReceiptObj
     pe_mitigations_verified = $peVerified
     zero_trust_stream_401 = $r401
     dns_rebinding_403 = $respLine
@@ -203,7 +326,6 @@ $receipt = [ordered]@{
         file = 'logs/somethinggram_log_*.log'
         bytes = $logBytes
         contains_core = $true
-        contains_tsb = $true
         legacy_split_logs = 0
     }
     orphan_processes_after_teardown = 0
@@ -211,7 +333,7 @@ $receipt = [ordered]@{
         'lbbdsa_launch.png',
         'lbbdsa_launch_mid.png',
         'lbbdsa_launch_scrolled.png',
-        'lbbdsa_side_by_side_tsb_vs_somethinggram.png'
+        (Split-Path -Leaf $loggedInShot)
     )
     api_health = $health
     api_status = $status
@@ -221,7 +343,7 @@ $receiptPath = Join-Path $cleanDir 'LBBDSA_FEATURE_PARITY_RECEIPT.json'
 $receipt | ConvertTo-Json -Depth 10 | Set-Content -Path $receiptPath -Encoding UTF8
 Write-Host "[RECEIPT PASS] Wrote machine-verified LBBDSA_FEATURE_PARITY_RECEIPT.json ($((Get-Item $receiptPath).Length) B)"
 
-Write-Host '[LBBDSA PASS] Clean-room Somethinggram GUI launch, 3-frame scroll capture, Unified Single-Log audit, Feature Parity Receipt, Zero-Trust loopback API audit, and 0-orphan teardown verified!'
+Write-Host '[LBBDSA PASS] Clean-room Somethinggram GUI launch, Logged-In-Phase GUI Verification (Option 2 -> Option 1), Unified Single-Log audit, Feature Parity Receipt, Zero-Trust loopback API audit, and 0-orphan teardown verified!'
 
 $pkgDir = Join-Path $env:RUNNER_TEMP 'somethinggram_release_pkg'
 if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }

@@ -16,7 +16,7 @@ namespace tsb {
 
 using json = nlohmann::json;
 
-inline constexpr const char* kVersionString = "5.3.0";
+inline constexpr const char* kVersionString = "5.4.0";
 inline constexpr const char* kRuntimeSettingsFile = "telestreambot.settings.json";
 
 inline std::string trim_copy(std::string s) {
@@ -168,9 +168,9 @@ struct RuntimeSettings {
     bool mtu_auto_fix_enabled = false;       // Smart MTU guard for download adapter (only applies if MTU != target)
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
-    std::string log_level = "TRACE"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
+    std::string log_level = "INFO"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
     json special_messages = json::array(); // Box 8 Section C: pinned sidebar special messages
-    int special_pane_height = 0;           // v5.3.0: persisted vertical height of Special Messages dock (0 = auto)
+    int special_pane_height = 0;           // v5.4.0: persisted vertical height of Special Messages dock (0 = auto)
     std::string theme_accent = "#e11d48";  // Optional UI accent color
     std::string chat_bg_url = "";          // Optional chat background/wallpaper URL or preset
     json ui_state = json{

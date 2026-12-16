@@ -1,4 +1,4 @@
-# TeleStreamBot CMake Shim: Convert MSVC target_precompile_headers() -> /FI (Forced Include)
+# Somethinggram CMake Shim: Convert MSVC target_precompile_headers() -> /FI (Forced Include)
 #
 # Why:
 #   Both sccache and ccache reject MSVC binary precompiled headers (/Yu / .pch) as
@@ -16,7 +16,7 @@
 
 if(MSVC AND NOT DEFINED _TSB_PCH_TO_FI_SHIM_LOADED)
     set(_TSB_PCH_TO_FI_SHIM_LOADED TRUE)
-    message(STATUS "[TeleStreamBot] Active MSVC PCH-to-/FI sccache shim (zero /Yu, 100% forced-include preservation)")
+    message(STATUS "[Somethinggram] Active MSVC PCH-to-/FI sccache shim (zero /Yu, 100% forced-include preservation)")
 
     function(target_precompile_headers target_name)
         set(_scope "PRIVATE")

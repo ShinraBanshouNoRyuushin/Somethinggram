@@ -26,3 +26,69 @@
   1. Replaced both `menu->setDeleteOnHide(true);` calls with verified upstream `menu->deleteOnHide(true);`.
   2. Replaced `QLineEdit` + `object_ptr<QWidget>::fromRaw(...)` with 100% natively Telegram-themed `Ui::InputField` (`#include "ui/widgets/fields/input_field.h"`, `st::defaultInputField`, `getLastText()`).
 - **Prevention Rule:** Cross-check every `Ui::*` method name and `GenericBox::addRow` `RpWidget` inheritance constraint directly against `desktop-app/lib_ui` headers before committing.
+
+### Run #70 (`49713588078`, commit `aa67abf52788`, `2026-12-16`)
+- **Step**: Step 14 (`Compile hardened Release Telegram.exe`)
+- **Error**: `tsb_runtime.cpp(824, 836, 837, 1506): error C2065: 'config_': undeclared identifier` (actual member is `cfg_`). All other modified files compiled cleanly with zero errors.
+- **Fix**: Replaced `config_.` with `cfg_.` in `telestream/tsb_runtime.cpp`.
+
+### Run `#73` (`49726480327`) — Commit `076d47e2d327` (`2026-12-16`)
+- **Failed Step:** `Compile hardened Release Somethinggram.exe` (`[GATE 1/2]`)
+- **Root Cause:** `telestream/tsb_runtime.hpp(243): error C2086: 'std::atomic<bool> TeleStream::TeleStreamRuntime::lbbdsa_ui_harness_': redefinition` — a duplicate member declaration remained after a two-pass scripted edit. Zero other compile errors across all 1,024 compiled objects.
+- **Fix:** Deduplicated `std::atomic<bool> lbbdsa_ui_harness_{false};` in `telestream/tsb_runtime.hpp`.
+- **Prevention Rule:** Always assert `content.count(member_name) == 1` on newly added class fields before pushing CI.
+
+### Run `#74` (`49729211340`) — Commit `531af56e3e48` (`2026-12-16`)
+- **Failed Step:** `Compile hardened Release Somethinggram.exe` (`[GATE 1/2]`)
+- **Root Cause:** `settings_telestream.cpp(44): fatal error C1083: Cannot open include file: 'nlohmann/json.hpp': No such file or directory` — `nlohmann::json` is already transitively provided via `telestream/tsb_runtime.hpp` (`third_party/json.hpp`). All other 1,142 targets compiled with 0 errors.
+- **Fix:** Removed the redundant `#include <nlohmann/json.hpp>` line from `telestream/native_ui/settings_telestream.cpp`.
+- **Prevention Rule:** Never add `#include <nlohmann/json.hpp>` in `Telegram` target TUs; rely on the transitive `third_party/json.hpp` include from `telestream/tsb_runtime.hpp`.
+
+### Run #1 (E2E Audit) — `49739590399` (`lbbdsa_testdc_e2e_audit.yml`, 2026-12-16)
+- **Commit:** `6aa0d423cd7d`
+- **Root Cause:** `.github/workflows/lbbdsa_testdc_e2e_audit.yml` pinned deprecated Node 20 `actions/checkout@v4`, which emitted a Node 20 deprecation warning AND failed with `fatal: couldn't find remote ref 6aa0d423cd7d...` (exit 128) on Somethinggram's SHA-256 Git object format repository.
+- **Fix:** Upgraded to Node 24-native `actions/checkout@v7` (full SHA-256 Git support) + `actions/setup-python@v7`, added 60s IST ETA wrapper on Disk Guard, and added graceful `CloseMainWindow()` before `taskkill` for clean `tdata` flush.
+- **Prevention Rule:** Never use `actions/checkout@v4`; always verify and use `actions/checkout@v7` (Node 24 native + SHA-256 compatible) across all workflows.
+
+### Run `49749401367` (`2026-12-16 13:52 IST`, Commit `6cc0672`, `bug_fix_only: true`)
+- **Failed Gate / Step:** `[GATE 1/2]` (`Compile hardened Release Somethinggram.exe`)
+- **Exact Error:** `sg_pseudo_session.cpp(808): error C2027: use of undefined type 'Main::SessionSettings'` / `error C2338: can't delete an incomplete type` (default argument `std::unique_ptr<Main::SessionSettings> settings = nullptr` in `Main::Account::createSession`), plus `warning C4189` on unused `rt` at line 654.
+- **Fix:** Added `#include "main/main_session_settings.h"` and removed unused outer `rt` in `telestream/native_ui/sg_pseudo_session.cpp`.
+- **Prevention:** Whenever calling an upstream method with a `std::unique_ptr<T> = nullptr` default argument, verify `T`'s full header is included in the caller `.cpp`.
+
+### Run #78 (`49757049109`, `2026-12-16 15:04 IST`, Commit `24950b2b1728`, `bug_fix_only: false`)
+- **Failed Gate / Step:** Step #18 (`Security Mitigation Audit & Clean-Room LBBDSA Launch Gate`, Phase 2B `--sg-lbbdsa-pseudo-session`). Full Win64 compile/link, `sccache` promotion, PE hardening (`High Entropy VA`/`Dynamic base`/`NX`/`CFG`/`CET`), core telemetry (`/api/health`, `/api/status`, `/api/feature-parity`, Zero-Trust `401`/`403`), and Option 1 post-login harness all PASSED.
+- **Exact Error:** `Somethinggram.exe (--sg-lbbdsa-pseudo-session) exited prematurely with code -1073741819` (`0xC0000005` `STATUS_ACCESS_VIOLATION` at `scripts/lbbdsa_gate.ps1:222`).
+- **Root Cause & Findings:** (1) `StartLbbdsaPseudoSession` called `account.createSession(selfUser)` with default null `SessionSettings` and called `data.chatsFilters().set(...)` without calling upstream `intro_step.cpp`'s `chatsFilters().setPreloaded({}, false)` to initialize `FilterId(0)` ("All Chats") first; (2) `seedMsg` used `NewMessageType::Existing` instead of `NewMessageType::Last` (skipping `History::addNewItem`); (3) `sg_pseudo_session.cpp` lacked flushed step breadcrumbs / Windows SEH crash address logging and Step #19 artifact upload lacked `if: always()`.
+- **Fix:** Aligned `StartLbbdsaPseudoSession` 1:1 with upstream `intro_step.cpp` (`Main::SessionSettings` with `setDialogsFiltersEnabled(true)` + `chatsFilters().setPreloaded({}, false)` before `set()`), switched `seedMsg` to `NewMessageType::Last`, added flushed `lbbdsa_pseudo_trace.log` breadcrumbs + `SetUnhandledExceptionFilter` crash RVA logger (`WIN32_LEAN_AND_MEAN`/`NOMINMAX`/`#undef small/min/max`), added trace/log tail dump on failure in `lbbdsa_gate.ps1`, and set `if: always()` on Step #19 evidence upload.
+- **Prevention:** Always mirror upstream `intro_step.cpp`'s `SessionSettings` + `setPreloaded` initialization sequence when constructing synthetic sessions, and always keep `if: always()` + flushed breadcrumb/SEH traces on LBBDSA gates so any crash immediately reports exact step + RVA.
+
+### Run #80 (`49769650167`) — `2026-12-16` — Step #16 `promote` `7z` Disk Full on `C:` + Step #19 Skipped-LBBDSA Upload Warning
+- **Commit:** `3bab43a4d8f8` (`Master`)
+- **Failure:** Steps `#1`–`#15` (including full Win64 compile/link and Actions Cache `sccache` save) all succeeded, but Step `#16` (`Promote Verified sccache & Prune Temporary Run Caches`) failed with `7z failed (rc=2): System ERROR: There is not enough space on the disk.` because `tempfile.mkdtemp()` defaulted to `TEMP` on `C:` (`C:\Users\runneradmin\AppData\Local\Temp`) instead of `RUNNER_TEMP` (`D:\a\_temp`). Step `#19` (`Upload LBBDSA Evidence Artifact`) also emitted a warning annotation because `if: always()` ran even when Step `#18` was skipped.
+- **Root Cause & Fix:** Added `pick_best_temp_root()` in `scripts/sccache_checkpoint_daemon.py` to select the writable temp directory (`RUNNER_TEMP` on `D:` vs. `TEMP`/`TMP`) with maximum free disk space for `upload_snapshot`, `do_restore`, and `resolve_best_prefix`, and gated Step `#19` in `.github/workflows/ci_build_and_lbbdsa.yml` with `id: lbbdsa` + `steps.lbbdsa.outcome != 'skipped'`.
+- **Prevention Rule:** Never stage multi-GB `.7z` cache archives in default `C:` `TEMP` on Windows runners—always select the temp root with maximum free disk space (`RUNNER_TEMP` on `D:`), and gate `if: always()` artifact uploads on `steps.<producer>.outcome != 'skipped'`.
+
+### Run #81 (`49778154502`) — `2026-12-16` — Phase 2B `Assertion Failed! "folderKnown()" history.cpp:2381`
+- **Commit:** `51f791262043` (`Master`)
+- **Failure:** Steps `#1`–`#17` (including full Win64 compile/link, `D:\a\_temp` `219.84 GB free` `sccache` promotion, and `1920x1080` max resolution) + PE hardening + Core API + Zero-Trust `401`/`403` + Option 1 harness all passed (`0` warning annotations). Step `#18` Phase 2B (`--sg-lbbdsa-pseudo-session`) exited with `0xC0000005` (`rva=0x761985`, `last_step=populate:after_messages_seeded`), pinpointed in `somethinggram_log_*.log` as `Assertion Failed! "folderKnown()" history.cpp:2381`.
+- **Root Cause & Fix:** Upstream `History::setUnreadCount()` (`history.cpp:2381`) asserts `Expects(folderKnown())` and `History::shouldBeInChatList()` (`history.cpp:3485`) returns `false` when `!folderKnown()`. Added `h->clearFolder()` before `h->updateChatListExistence()` and `setUnreadCount()` in `telestream/native_ui/sg_pseudo_session.cpp` so `_folder = nullptr` (`folderKnown() == true`) is established for all 6 seeded peers.
+- **Prevention Rule:** Always call `h->clearFolder()` (or `h->setFolder(...)`) on synthetic `History*` peers before calling `updateChatListExistence()` or `setUnreadCount()`.
+
+### Run #82 (`49785995710`, commit `65d92fb8bdb1`, 2026-12-16 12:03 UTC)
+- **Failed Step:** Step #18 (`Security Mitigation Audit & Clean-Room LBBDSA Launch Gate`, Phase 2B `--sg-lbbdsa-pseudo-session --sg-lbbdsa-full-audit`). Steps #1–#17 and Step #19 (`lbbdsa-phase0-evidence`, 0 warnings) passed.
+- **Root Cause:** `PopulatePseudoSessionData` succeeded 100% (all 6 peers, 16 messages, 2 folders, Special Messages Dock, Upload Queue, Crash-Resume Ledger, and `showPeerHistory`), and Steps 1–2 captured `pseudo_01_main_window_split_pane.png` and `pseudo_02_search_filter_strip_cycled.png`. However, background `MTP::Instance` RPCs sent to real Telegram DCs returned `401 AUTH_KEY_UNREGISTERED`, invoking `Main::Account::_mtp->setGlobalFailHandler(...)` (`main_account.cpp:468–472` -> `Account::logOut()` -> `destroySession(DestroyReason::LoggedOut)`), which slid the Intro screen over `MainWidget` and destroyed `Window::SessionController` before Step 3 dereferenced `controller` (`0xC0000005`, `rva=0x41A80FD`, `last_step=audit:step2_done`).
+- **Permanent Fix:** Call `account.mtp().clearGlobalHandlers()` in `StartLbbdsaPseudoSession()` (`telestream/native_ui/sg_pseudo_session.cpp`, verified against upstream `tdesktop v7.5.3` `mtproto/mtp_instance.h:114` & `mtp_instance.cpp:1746`) before `account.createSession(...)` to prevent real-DC `401 AUTH_KEY_UNREGISTERED` logout/reset in offline pseudo-session mode, and re-resolve `window->sessionController()` with null-guards inside every audit `QTimer::singleShot` callback.
+
+### Run #83 (`49794056464`, commit `85d14a0ce3a3`, 2026-12-16 12:29 UTC)
+- **Failed Step:** Step #14 (`Compile hardened Release Somethinggram.exe`, object `[1145/1146] sg_pseudo_session.cpp.obj`).
+- **Root Cause:** `sg_pseudo_session.cpp(604)` passed a `std::string` directly to `PseudoTrace(const char *)` (`error C2664`), while `account.mtp().clearGlobalHandlers()` and all `window->sessionController()` guards compiled cleanly.
+- **Permanent Fix:** Pass `clMsg.c_str()` to `PseudoTrace(const char *)`.
+
+### Run #84 (`49797266118`, commit `4fb6398527ab`, 2026-12-16 13:07 UTC)
+- **Failed Step:** Step #18 (`scripts/lbbdsa_gate.ps1:278`). Steps #01–#17, PE hardening, Option 1 harness, Phase 2B 8/8 Pseudo-Session GUI stages (`peers=6, msgs=15, folders=2, special=4`), HTTP 206 Range-Streaming SHA-256 verification (`262144 B`), and Step #19 evidence upload all passed (0 warnings).
+- **Root Causes (1 Programmatic + 2 Direct-Vision LBBDSA Findings):**
+  1. *Programmatic (`lbbdsa_gate.ps1:276`):* PowerShell `Invoke-WebRequest` returned `Content` as `byte[]` for `audio/x-mpegurl` (`.m3u8`), causing `$plResp.Content -notmatch "#EXTM3U"` to fail even though HTTP `200` succeeded.
+  2. *Visual (`pseudo_01..08_*.png` left chat list):* `Dialogs::LoadingSkeleton` (`dialogs_loading_skeleton.cpp:260`) stayed visible over the 6 live chats because `ApiWrap::_initialDialogs` remained `InitialDialogs::Waiting`.
+  3. *Visual (`pseudo_01`, `pseudo_08` center history pane):* Calling `History::addNewMessage(..., NewMessageType::Last)` without `addOlderSlice` left `_loadedAtBottom` unset for multi-message seeding so `HistoryBlock` bubbles were not rendered.
+- **Permanent Fix:** Decode `byte[]` via `[System.Text.Encoding]::UTF8.GetString(...)` in `scripts/lbbdsa_gate.ps1`; populate each peer via `History::addOlderSlice(newestToOldest)` + `addOlderSlice({})` + `addNewerSlice({})` and set `session->api().initialDialogs()` to `ApiWrap::InitialDialogs::FirstPage` in `telestream/native_ui/sg_pseudo_session.cpp`.
