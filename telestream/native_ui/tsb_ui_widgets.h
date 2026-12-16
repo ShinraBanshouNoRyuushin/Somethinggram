@@ -14,6 +14,7 @@ Somethinggram Version/Release Info Box).
 #include <QtCore/QTimer>
 #include <functional>
 #include <vector>
+#include <unordered_set>
 
 class DocumentData;
 
@@ -37,6 +38,8 @@ void ShowSomethinggramVersionBox(
 [[nodiscard]] QString RegisterCloudStreamUrl(
 	not_null<DocumentData*> document,
 	FullMsgId originId);
+
+QString ExtractSpecialMessageText(not_null<HistoryItem*> item);
 
 // Native Telegram-themed Livestream Playlist Modal (matching TSB ensureLivestreamModal)
 void ShowLivestreamPlaylistBox(
@@ -160,6 +163,7 @@ private:
 	int _customHeight = 0; // 0 = auto, >0 = user-dragged height persisted to settings
 	bool _resizing = false;
 	bool _hoverResizer = false;
+	std::unordered_set<uint64_t> _hydrateRequested;
 	int _resizeStartGlobalY = 0;
 	int _resizeStartH = 0;
 	int _scrollOffset = 0;

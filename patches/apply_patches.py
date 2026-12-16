@@ -605,22 +605,49 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\tQGuiApplication::clipboard()->setText(urls.join(QChar(\'\\n\')));\n'
             '\t\t\tlist->controller()->showToast(u"Copied %1 Somethinggram stream link(s) (zero download required)"_q.arg(urls.size()));\n'
             '\t\t}, &st::menuIconLink);\n'
-            '\t} else if (item) {\n'
-            '\t\tresult->addAction(u"Pin to Sidebar (Special Message)"_q, [=] {\n'
-            '\t\t\tif (const auto m = list->controller()->session().data().message(itemId)) {\n'
-            '\t\t\t\tconst auto txt = m->originalText().text;\n'
+            '\t}'
+        )
+        cmtxt = cmtxt.replace(msg_act_anchor, tsb_ctx_extra, 1)
+        pin_anchor = (
+            '\tif (!pinItem->canPin()) {\n'
+            '\t\treturn false;\n'
+            '\t}\n'
+            '\tconst auto pinItemId = pinItem->fullId();\n'
+            '\tconst auto isPinned = pinItem->isPinned();\n'
+            '\tmenu->addAction(isPinned ? tr::lng_context_unpin_msg(tr::now) : tr::lng_context_pin_msg(tr::now), crl::guard(controller, [=] {\n'
+            '\t\tWindow::ToggleMessagePinned(controller, pinItemId, !isPinned);\n'
+            '\t}), isPinned ? &st::menuIconUnpin : &st::menuIconPin);\n'
+            '\treturn true;'
+        )
+        assert pin_anchor in cmtxt, 'Missing AddPinAction anchor in history_view_context_menu.cpp'
+        special_pin_lambda = (
+            '\tconst auto addSpecialPin = [=](FullMsgId spId) {\n'
+            '\t\tmenu->addAction(u"Pin to Sidebar (Special Message)"_q, crl::guard(controller, [=] {\n'
+            '\t\t\tif (const auto m = controller->session().data().message(spId)) {\n'
+            '\t\t\t\tconst auto txt = Settings::ExtractSpecialMessageText(m);\n'
             '\t\t\t\tQString lbl = txt.simplified().left(48);\n'
             '\t\t\t\tif (lbl.isEmpty()) lbl = m->history()->peer->name();\n'
             '\t\t\t\tTeleStream::TeleStreamRuntime::instance().addSpecialMessage(\n'
             '\t\t\t\t\tlbl.toUtf8().toStdString(), "",\n'
-            '\t\t\t\t\tstd::to_string(itemId.peer.value), int64_t(itemId.msg.bare),\n'
+            '\t\t\t\t\tstd::to_string(spId.peer.value), int64_t(spId.msg.bare),\n'
             '\t\t\t\t\tm->history()->peer->name().toUtf8().toStdString(), txt.toUtf8().toStdString());\n'
-            '\t\t\t\tlist->controller()->showToast(u"Pinned message to Special Messages sidebar"_q);\n'
+            '\t\t\t\tcontroller->showToast(u"Pinned message to Special Messages sidebar"_q);\n'
             '\t\t\t}\n'
-            '\t\t}, &st::menuIconPin);\n'
-            '\t}'
+            '\t\t}), &st::menuIconPin);\n'
+            '\t};\n'
+            '\tconst auto pinItemId = pinItem->fullId();\n'
+            '\tif (!pinItem->canPin()) {\n'
+            '\t\taddSpecialPin(pinItemId);\n'
+            '\t\treturn true;\n'
+            '\t}\n'
+            '\tconst auto isPinned = pinItem->isPinned();\n'
+            '\tmenu->addAction(isPinned ? tr::lng_context_unpin_msg(tr::now) : tr::lng_context_pin_msg(tr::now), crl::guard(controller, [=] {\n'
+            '\t\tWindow::ToggleMessagePinned(controller, pinItemId, !isPinned);\n'
+            '\t}), isPinned ? &st::menuIconUnpin : &st::menuIconPin);\n'
+            '\taddSpecialPin(pinItemId);\n'
+            '\treturn true;'
         )
-        cmtxt = cmtxt.replace(msg_act_anchor, tsb_ctx_extra, 1)
+        cmtxt = cmtxt.replace(pin_anchor, special_pin_lambda, 1)
         cm_cpp.write_text(cmtxt, encoding='utf-8')
         print('[OK] Added full TSB right-click context menu parity to history_view_context_menu.cpp')
 
@@ -809,7 +836,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         )
         pill_geom = (
             '\tif (_tsbUploadPill) {\n'
-            '\t\tconst auto showPill = !_searchMode && !hasSelected && !rootChatsListBar() && (width() >= 480);\n'
+            '\t\tconst auto showPill = !_searchMode && !hasSelected && !rootChatsListBar() && (_activeChat.section != Section::ChatsList) && (_activeChat.key.peer() != nullptr) && !_activeChat.key.folder() && (width() >= 480);\n'
             '\t\t_tsbUploadPill->setVisible(showPill);\n'
             '\t\tif (showPill) {\n'
             '\t\t\tconst auto pillTop = otherButtonsTop + std::max(0, (height() - _tsbUploadPill->height()) / 2);\n'
@@ -858,12 +885,28 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         )
         bot_anchor = '\tputBottomButton(_loadMoreChats);'
         assert inc_anchor in dwctxt and search_geom_anchor in dwctxt and bot_anchor in dwctxt, 'Missing anchors in dialogs_widget.cpp'
-        dwctxt = dwctxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"', 1)
+        dwctxt = dwctxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_runtime.hpp"', 1)
 
         # Inline Aa / All / Filter controls inside the top search bar (same background color as search bar)
         search_geom_inject = (
             '\tif (!_tsbSearchFilterStrip && _layout != Layout::Child && _searchControls) {\n'
             '\t\t_tsbSearchFilterStrip.create(_searchControls.data());\n'
+            '\t\t_tsbSearchFilterStrip->setFilterChangedCallback([=] {\n'
+            '\t\t\tconst auto st = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
+            '\t\t\tconst auto q = _search ? _search->getLastText() : QString();\n'
+            '\t\t\tif (st.scope_filter == "Current Chat") {\n'
+            '\t\t\t\tif (const auto h = controller()->activeChatCurrent().history()) {\n'
+            '\t\t\t\t\tif (_searchState.inChat != Dialogs::Key(h)) {\n'
+            '\t\t\t\t\t\tcontroller()->searchMessages(q, Dialogs::Key(h));\n'
+            '\t\t\t\t\t\treturn;\n'
+            '\t\t\t\t\t}\n'
+            '\t\t\t\t}\n'
+            '\t\t\t} else if (_searchState.inChat) {\n'
+            '\t\t\t\tcontroller()->searchMessages(q, Dialogs::Key());\n'
+            '\t\t\t\treturn;\n'
+            '\t\t\t}\n'
+            '\t\t\tapplySearchUpdate();\n'
+            '\t\t});\n'
             '\t\t_tsbSearchFilterStrip->show();\n'
             '\t}\n'
             '\tauto tsbSearchWidth = filterWidth;\n'
@@ -910,6 +953,43 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         dwctxt = dwctxt.replace(bot_anchor, bot_inject, 1)
         dw_cpp.write_text(dwctxt, encoding='utf-8')
         print('[OK] Wired native TSB Search Filter Strip + Special Messages Dock into dialogs_widget.cpp')
+
+    # 8b. Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp — enforce Aa (case-sensitive) & All/Media/Text/Other search filters
+    di_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'dialogs' / 'dialogs_inner_widget.cpp'
+    dictxt = di_cpp.read_text(encoding='utf-8')
+    if 'TSB_SEARCH_FILTER_ENFORCE' not in dictxt:
+        di_inc = '#include "dialogs/dialogs_inner_widget.h"'
+        di_loop = '\tauto &results = toPreview ? _previewResults : _searchResults;\n\tfor (const auto &item : messages) {'
+        assert di_inc in dictxt and di_loop in dictxt, 'Missing anchors in dialogs_inner_widget.cpp'
+        dictxt = dictxt.replace(di_inc, di_inc + '\n#include "data/data_document.h"\n#include "telestream/tsb_runtime.hpp"', 1)
+        di_filter_code = (
+            '\tauto &results = toPreview ? _previewResults : _searchResults;\n'
+            '\t// TSB_SEARCH_FILTER_ENFORCE: live Aa (case-sensitive) + All/Media/Text/Other filtering\n'
+            '\tconst auto tsbFilter = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
+            '\tconst auto tsbQueryTrim = _searchState.query.trimmed();\n'
+            '\tfor (const auto &item : messages) {\n'
+            '\t\tif (tsbFilter.type_filter == "Media") {\n'
+            '\t\t\tconst auto m = item->media();\n'
+            '\t\t\tif (!m || (!m->photo() && !m->document())) continue;\n'
+            '\t\t} else if (tsbFilter.type_filter == "Text") {\n'
+            '\t\t\tif (item->media() || item->originalText().text.trimmed().isEmpty()) continue;\n'
+            '\t\t} else if (tsbFilter.type_filter == "Other") {\n'
+            '\t\t\tconst auto m = item->media();\n'
+            '\t\t\tif (!m || m->photo() || m->document()) continue;\n'
+            '\t\t}\n'
+            '\t\tif (tsbFilter.case_sensitive && !tsbQueryTrim.isEmpty()) {\n'
+            '\t\t\tbool matchedCase = item->originalText().text.contains(tsbQueryTrim, Qt::CaseSensitive);\n'
+            '\t\t\tif (!matchedCase && item->media()) {\n'
+            '\t\t\t\tif (const auto doc = item->media()->document()) {\n'
+            '\t\t\t\t\tmatchedCase = doc->filename().contains(tsbQueryTrim, Qt::CaseSensitive);\n'
+            '\t\t\t\t}\n'
+            '\t\t\t}\n'
+            '\t\t\tif (!matchedCase) continue;\n'
+            '\t\t}'
+        )
+        dictxt = dictxt.replace(di_loop, di_filter_code, 1)
+        di_cpp.write_text(dictxt, encoding='utf-8')
+        print('[OK] Wired live Aa + All/Media/Text/Other search filtering into dialogs_inner_widget.cpp')
 
     # 9. Telegram/SourceFiles/boxes/about_box.cpp — Somethinggram About Window + Dual Version + GitHub/Releases links
     ab_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'boxes' / 'about_box.cpp'
@@ -1156,7 +1236,7 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         new_dbg_en = (
             'bool DebugEnabled() {\n'
             '\tconst auto lv = ::TeleStream::TeleStreamRuntime::instance().hub().get_log_level();\n'
-            '\treturn (DebugModeEnabled) || (lv == "TRACE") || (lv == "DEBUG");\n'
+            '\treturn (DebugModeEnabled) || (lv == "TRACE");\n'
             '}'
         )
         if old_dbg_en in ltxt:

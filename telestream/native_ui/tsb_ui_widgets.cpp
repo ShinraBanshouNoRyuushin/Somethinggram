@@ -19,6 +19,8 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "data/data_file_origin.h"
 #include "data/data_peer_id.h"
 #include "data/data_session.h"
+#include "data/data_web_page.h"
+#include "apiwrap.h"
 #include "dialogs/dialogs_key.h"
 #include "history/history.h"
 #include "history/history_item.h"
@@ -112,16 +114,19 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 	base::weak_ptr<Main::Session> weakSession;
 	DocumentId docId = 0;
 	Data::FileOrigin origin;
+	uint64_t totalSize = 0;
 
 	// Main-thread-only loader state
 	std::unique_ptr<Media::Streaming::Loader> loader;
 	rpl::lifetime loaderLife;
 
-	// Cross-thread synchronization & 8-part (1 MiB) RAM LRU cache
+	// Cross-thread synchronization & pipelined multi-chunk RAM LRU cache
 	std::mutex mu;
 	std::unordered_map<int64, QByteArray> cache;
 	std::deque<int64> cacheOrder;
 	std::unordered_map<int64, std::vector<std::shared_ptr<std::promise<QByteArray>>>> inflight;
+	std::unordered_set<int64> prefetchedInflight;
+	size_t maxCacheParts = 64;
 
 	~CloudStreamBridge() {
 		if (loader) {
@@ -133,18 +138,57 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 		}
 	}
 
+	void schedulePartsOnMain(std::vector<int64> offsets) {
+		if (offsets.empty()) return;
+		auto self = shared_from_this();
+		crl::on_main(weakSession, [self, offsets = std::move(offsets)] {
+			const auto session = self->weakSession.get();
+			if (!session) {
+				for (int64 off : offsets) self->resolveOffset(off, QByteArray());
+				return;
+			}
+			if (!self->loader) {
+				const auto doc = session->data().document(self->docId);
+				if (!doc) {
+					for (int64 off : offsets) self->resolveOffset(off, QByteArray());
+					return;
+				}
+				self->loader = doc->createStreamingLoader(self->origin, false);
+				if (!self->loader) {
+					for (int64 off : offsets) self->resolveOffset(off, QByteArray());
+					return;
+				}
+				self->loader->parts(
+				) | rpl::on_next([self](Media::Streaming::LoadedPart &&part) {
+					if (part.offset == Media::Streaming::LoadedPart::kFailedOffset) {
+						self->failAllInflight();
+					} else {
+						self->resolveOffset(part.offset, part.bytes);
+					}
+				}, self->loaderLife);
+			}
+			for (int64 off : offsets) {
+				self->loader->load(off);
+			}
+		});
+	}
+
 	std::string fetchRange(uint64_t offset, size_t length) {
 		if (length == 0) return {};
 		constexpr uint64_t kPart = uint64_t(Media::Streaming::Loader::kPartSize);
 		const int64 aligned = int64((offset / kPart) * kPart);
 		const size_t innerOff = size_t(offset - uint64_t(aligned));
 
+		const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		const int prefetchCount = std::clamp(rs.stream_prefetch_chunks, 4, 32);
+
 		QByteArray partData;
 		std::future<QByteArray> fut;
-		bool needRequest = false;
+		std::vector<int64> toSchedule;
 
 		{
 			std::lock_guard<std::mutex> lk(mu);
+			maxCacheParts = std::max<size_t>(48, size_t(prefetchCount) * 3);
 			auto cit = cache.find(aligned);
 			if (cit != cache.end()) {
 				partData = cit->second;
@@ -152,44 +196,31 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 				auto prom = std::make_shared<std::promise<QByteArray>>();
 				fut = prom->get_future();
 				auto &waiters = inflight[aligned];
-				needRequest = waiters.empty();
+				if (waiters.empty() && prefetchedInflight.find(aligned) == prefetchedInflight.end()) {
+					prefetchedInflight.insert(aligned);
+					toSchedule.push_back(aligned);
+				}
 				waiters.push_back(std::move(prom));
+			}
+			// Parallel lookahead prefetch of next stream_prefetch_chunks parts (eliminates 1-part RTT bottleneck!)
+			for (int k = 1; k <= prefetchCount; ++k) {
+				const uint64_t nextOff = uint64_t(aligned) + uint64_t(k) * kPart;
+				if (totalSize > 0 && nextOff >= totalSize) break;
+				const int64 nextAligned = int64(nextOff);
+				if (cache.find(nextAligned) == cache.end()
+					&& inflight.find(nextAligned) == inflight.end()
+					&& prefetchedInflight.find(nextAligned) == prefetchedInflight.end()) {
+					prefetchedInflight.insert(nextAligned);
+					toSchedule.push_back(nextAligned);
+				}
 			}
 		}
 
-		if (partData.isEmpty() && fut.valid()) {
-			if (needRequest) {
-				auto self = shared_from_this();
-				crl::on_main(weakSession, [self, aligned] {
-					const auto session = self->weakSession.get();
-					if (!session) {
-						self->resolveOffset(aligned, QByteArray());
-						return;
-					}
-					if (!self->loader) {
-						const auto doc = session->data().document(self->docId);
-						if (!doc) {
-							self->resolveOffset(aligned, QByteArray());
-							return;
-						}
-						self->loader = doc->createStreamingLoader(self->origin, false);
-						if (!self->loader) {
-							self->resolveOffset(aligned, QByteArray());
-							return;
-						}
-						self->loader->parts(
-						) | rpl::on_next([self](Media::Streaming::LoadedPart &&part) {
-							if (part.offset == Media::Streaming::LoadedPart::kFailedOffset) {
-								self->failAllInflight();
-							} else {
-								self->resolveOffset(part.offset, part.bytes);
-							}
-						}, self->loaderLife);
-					}
-					self->loader->load(aligned);
-				});
-			}
+		if (!toSchedule.empty()) {
+			schedulePartsOnMain(std::move(toSchedule));
+		}
 
+		if (partData.isEmpty() && fut.valid()) {
 			if (fut.wait_for(std::chrono::seconds(20)) == std::future_status::ready) {
 				partData = fut.get();
 			} else {
@@ -200,19 +231,37 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 		if (partData.isEmpty() || innerOff >= size_t(partData.size())) {
 			return {};
 		}
-		const size_t avail = size_t(partData.size()) - innerOff;
-		const size_t take = std::min(length, avail);
-		return std::string(partData.constData() + innerOff, take);
+		std::string out;
+		const size_t firstAvail = size_t(partData.size()) - innerOff;
+		const size_t firstTake = std::min(length, firstAvail);
+		out.append(partData.constData() + innerOff, firstTake);
+
+		// Coalesce any contiguous prefetched parts already warm in RAM cache
+		if (out.size() < length && firstTake == firstAvail) {
+			std::lock_guard<std::mutex> lk(mu);
+			uint64_t nextOff = uint64_t(aligned) + kPart;
+			while (out.size() < length) {
+				auto nit = cache.find(int64(nextOff));
+				if (nit == cache.end() || nit->second.isEmpty()) break;
+				const size_t need = length - out.size();
+				const size_t take = std::min(need, size_t(nit->second.size()));
+				out.append(nit->second.constData(), take);
+				if (take < size_t(nit->second.size())) break;
+				nextOff += kPart;
+			}
+		}
+		return out;
 	}
 
 	void resolveOffset(int64 offset, const QByteArray &bytes) {
 		std::vector<std::shared_ptr<std::promise<QByteArray>>> waiters;
 		{
 			std::lock_guard<std::mutex> lk(mu);
+			prefetchedInflight.erase(offset);
 			if (!bytes.isEmpty()) {
 				if (cache.find(offset) == cache.end()) {
 					cacheOrder.push_back(offset);
-					while (cacheOrder.size() > 12) {
+					while (cacheOrder.size() > maxCacheParts) {
 						cache.erase(cacheOrder.front());
 						cacheOrder.pop_front();
 					}
@@ -238,6 +287,7 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 				for (auto &p : vec) allWaiters.push_back(std::move(p));
 			}
 			inflight.clear();
+			prefetchedInflight.clear();
 		}
 		for (auto &p : allWaiters) {
 			try { p->set_value(QByteArray()); } catch (...) {}
@@ -652,6 +702,7 @@ QString RegisterCloudStreamUrl(
 	bridge->origin = Data::FileOrigin(originId);
 
 	const uint64_t totalSize = uint64_t(std::max<int64>(0, document->size));
+	bridge->totalSize = totalSize;
 	const std::string mime = document->mimeString().isEmpty()
 		? std::string()
 		: document->mimeString().toUtf8().toStdString();
@@ -1181,14 +1232,36 @@ void TsbSpecialMessagesDock::pollSpecialMessages() {
 	}
 }
 
+QString ExtractSpecialMessageText(not_null<HistoryItem*> item) {
+	QString out = item->originalText().text.trimmed();
+	if (const auto media = item->media()) {
+		if (const auto wp = media->webpage()) {
+			QStringList wpParts;
+			if (!wp->title.isEmpty() && !out.contains(wp->title)) wpParts.push_back(wp->title);
+			if (!wp->description.text.isEmpty() && !out.contains(wp->description.text)) wpParts.push_back(wp->description.text);
+			if (!wpParts.isEmpty()) {
+				if (!out.isEmpty()) out += u"\n"_q;
+				out += wpParts.join(u"\n"_q);
+			}
+		}
+		if (out.isEmpty()) {
+			if (const auto doc = media->document()) {
+				if (!doc->filename().isEmpty()) out = doc->filename();
+			}
+		}
+	}
+	return out.trimmed();
+}
+
 void TsbSpecialMessagesDock::refreshEntries() {
 	_rows.clear();
 	const auto entries = ::TeleStream::TeleStreamRuntime::instance().snapshotSpecialMessages();
-	for (const auto &e : entries) {
+	auto &session = _controller->session();
+	for (size_t idx = 0; idx < entries.size(); ++idx) {
+		const auto &e = entries[idx];
 		RowItem r;
 		r.title = ToQ(e.title);
 		r.fullText = ToQ(e.text);
-		if (r.fullText.isEmpty()) r.fullText = r.title;
 		r.chatTitle = ToQ(e.chat_title);
 		r.messageId = e.message_id;
 		try {
@@ -1196,6 +1269,43 @@ void TsbSpecialMessagesDock::refreshEntries() {
 		} catch (...) {
 			r.chatId = 0;
 		}
+		const bool needsHydrate = (r.chatId != 0 && r.messageId > 0) && (
+			r.fullText.isEmpty()
+			|| r.fullText == r.title
+			|| (r.fullText.size() < 48 && !r.fullText.contains(QChar('#'))));
+		if (needsHydrate) {
+			const FullMsgId fid(PeerId(r.chatId), MsgId(r.messageId));
+			if (const auto liveMsg = session.data().message(fid)) {
+				const QString extracted = ExtractSpecialMessageText(liveMsg);
+				if (!extracted.isEmpty() && extracted.size() > r.fullText.size()) {
+					r.fullText = extracted;
+					const QString liveChat = liveMsg->history()->peer->name();
+					if (r.chatTitle.isEmpty()) r.chatTitle = liveChat;
+					::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
+						idx, extracted.toUtf8().toStdString(), liveChat.toUtf8().toStdString());
+				}
+			} else {
+				const uint64_t reqKey = (r.chatId << 24) ^ uint64_t(r.messageId);
+				if (_hydrateRequested.insert(reqKey).second) {
+					if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
+						const auto weakDock = base::make_weak(this);
+						session.api().requestMessageData(peer, MsgId(r.messageId), [weakDock, idx, fid] {
+							if (const auto dock = weakDock.get()) {
+								if (const auto loaded = dock->_controller->session().data().message(fid)) {
+									const QString extracted = ExtractSpecialMessageText(loaded);
+									if (!extracted.isEmpty()) {
+										::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
+											idx, extracted.toUtf8().toStdString(),
+											loaded->history()->peer->name().toUtf8().toStdString());
+									}
+								}
+							}
+						});
+					}
+				}
+			}
+		}
+		if (r.fullText.isEmpty()) r.fullText = r.title;
 		_rows.push_back(std::move(r));
 	}
 	updateDockHeight();
@@ -1491,16 +1601,16 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 
 	p.fillRect(rect(), bgMain);
 
-	// 1. Top 6px Vertical Drag-Resizer Handle (matching TSB #tsb-resizer-h)
+	// 1. Seamless Top Vertical Drag-Resizer (Option A: zero glowing bar, zero gap, crisp white drag mark)
 	const QRect resR = rectResizer();
-	p.fillRect(resR, (_resizing || _hoverResizer) ? WithAlpha(accent, 55) : bgHead);
-	p.fillRect(0, 0, width(), 1, (_resizing || _hoverResizer) ? accent : borderCol);
+	p.fillRect(resR, bgHead);
+	p.fillRect(0, 0, width(), 1, borderCol);
 	{
-		const int gripW = std::min(44, std::max(20, width() / 6));
+		const int gripW = std::min(42, std::max(24, width() / 7));
 		const QRectF grip((width() - gripW) / 2.0, 2.0, gripW, 2.5);
 		QPainterPath gp;
 		gp.addRoundedRect(grip, 1.25, 1.25);
-		p.fillPath(gp, (_resizing || _hoverResizer) ? accent : WithAlpha(fgSub, 130));
+		p.fillPath(gp, QColor(255, 255, 255, (_resizing || _hoverResizer) ? 235 : 155));
 	}
 
 	// 2. Header bar: 📌 SPECIAL MESSAGES (count)  [+] [▾]

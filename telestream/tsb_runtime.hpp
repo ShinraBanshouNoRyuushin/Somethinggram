@@ -205,6 +205,7 @@ public:
         const std::string& chat_title = "",
         const std::string& full_text = "");
     bool removeSpecialMessage(size_t index);
+    bool updateSpecialMessageText(size_t index, const std::string& full_text, const std::string& chat_title = "");
     uint64_t specialMessagesRevision() const noexcept { return special_revision_.load(std::memory_order_relaxed); }
     int specialPaneHeight() const;
     void setSpecialPaneHeight(int height);

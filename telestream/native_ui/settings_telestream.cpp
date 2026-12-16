@@ -16,6 +16,8 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include "ui/vertical_list.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
+#include "styles/style_widgets.h"
+#include "ui/widgets/fields/input_field.h"
 #include "ui/wrap/vertical_layout.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
@@ -44,6 +46,46 @@ namespace {
 
 [[nodiscard]] QString ToQ(const std::string &s) {
 	return QString::fromUtf8(s.data(), int(s.size()));
+}
+
+[[nodiscard]] QString JoinComma(const std::vector<std::string> &v) {
+	QStringList out;
+	for (const auto &s : v) {
+		if (!s.empty()) out.push_back(ToQ(s));
+	}
+	return out.join(u", "_q);
+}
+
+[[nodiscard]] std::vector<std::string> SplitComma(const QString &q) {
+	std::vector<std::string> out;
+	for (const auto &part : q.split(QChar(','), Qt::SkipEmptyParts)) {
+		const auto t = part.trimmed();
+		if (!t.isEmpty()) out.push_back(t.toUtf8().toStdString());
+	}
+	return out;
+}
+
+void ShowTextSettingBox(
+		not_null<Window::Controller*> window,
+		const QString &title,
+		const QString &placeholder,
+		const QString &initialValue,
+		std::function<void(const QString &)> onSave) {
+	window->show(Box([=](not_null<Ui::GenericBox*> box) {
+		box->setTitle(rpl::single(title));
+		box->setWidth(st::boxWidth);
+		const auto field = box->addRow(object_ptr<Ui::InputField>(
+			box,
+			st::defaultInputField,
+			rpl::single(placeholder),
+			initialValue));
+		box->setFocusCallback([=] { field->setFocusFast(); });
+		box->addButton(rpl::single(u"Save"_q), [=] {
+			onSave(field->getLastText().trimmed());
+			box->closeBox();
+		});
+		box->addButton(rpl::single(u"Cancel"_q), [=] { box->closeBox(); });
+	}));
 }
 
 void SaveRuntimeWithToast(
@@ -340,7 +382,7 @@ void FillTeleStreamContent(
 		rpl::single(u"Security Posture"_q),
 		rpl::single(u"CFG + CET + 127.0.0.1 Only"_q),
 		st::settingsButton,
-		{ &st::menuIconLock }
+		{ &st::menuIconSettings }
 	)->setClickedCallback([=] {
 		window->showToast(u"Zero-Trust: 127.0.0.1 loopback bind, DNS-rebinding guard, 256-bit CSPRNG token"_q);
 	});
@@ -969,6 +1011,250 @@ void FillTeleStreamContent(
 				},
 			});
 		}));
+	});
+
+	Ui::AddSkip(container);
+	Ui::AddDivider(container);
+
+	// --- Full Legacy TSB Settings Parity (All Remaining 17 RuntimeSettings Keys) ---
+
+	// 6b. Default Group By
+	const auto groupLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.default_group_by.empty() ? "date" : rs.default_group_by));
+	AddButtonWithLabel(
+		container, rpl::single(u"Default Group By"_q), groupLabel->value(),
+		st::settingsButton, { &st::menuIconReorder }
+	)->setClickedCallback([=] {
+		const std::vector<std::string> vals = { "date", "type", "chat", "none" };
+		const std::vector<QString> opts = { u"Date"_q, u"Media Type"_q, u"Chat / Channel"_q, u"None"_q };
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Default Group By"_q),
+				.options = opts,
+				.initialSelection = 0,
+				.callback = [=](int idx) {
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.default_group_by = vals[std::clamp(idx, 0, 3)];
+					*groupLabel = ToQ(next.default_group_by);
+					SaveRuntimeWithToast(window, next, u"Default Group By: "_q + ToQ(next.default_group_by));
+				},
+			});
+		}));
+	});
+
+	// 6c. Startup Page
+	const auto startPageLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.startup_page.empty() ? "dashboard" : rs.startup_page));
+	AddButtonWithLabel(
+		container, rpl::single(u"Startup Page"_q), startPageLabel->value(),
+		st::settingsButton, { &st::menuIconChats }
+	)->setClickedCallback([=] {
+		const std::vector<std::string> vals = { "dashboard", "feed", "uploads", "settings" };
+		const std::vector<QString> opts = { u"Dashboard"_q, u"Chat Feed"_q, u"Upload Queue"_q, u"Somethinggram Engine"_q };
+		window->show(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(u"Startup Page"_q),
+				.options = opts,
+				.initialSelection = 0,
+				.callback = [=](int idx) {
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					next.startup_page = vals[std::clamp(idx, 0, 3)];
+					*startPageLabel = ToQ(next.startup_page);
+					SaveRuntimeWithToast(window, next, u"Startup page: "_q + ToQ(next.startup_page));
+				},
+			});
+		}));
+	});
+
+	// 6d. Theme Accent Color
+	const auto accentLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.theme_accent.empty() ? "#e11d48" : rs.theme_accent));
+	AddButtonWithLabel(
+		container, rpl::single(u"TSB Theme Accent Color"_q), accentLabel->value(),
+		st::settingsButton, { &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		const auto cur = ToQ(::TeleStream::TeleStreamRuntime::instance().config().get_runtime().theme_accent);
+		ShowTextSettingBox(window, u"TSB Theme Accent Color (Hex)"_q, u"#e11d48"_q, cur, [=](const QString &v) {
+			auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+			next.theme_accent = v.isEmpty() ? "#e11d48" : v.toUtf8().toStdString();
+			*accentLabel = ToQ(next.theme_accent);
+			SaveRuntimeWithToast(window, next, u"Theme accent updated: "_q + ToQ(next.theme_accent));
+		});
+	});
+
+	// 6e. Custom Chat Background URL / Path
+	const auto bgLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		rs.chat_bg_url.empty() ? u"Default"_q : ToQ(rs.chat_bg_url).left(28));
+	AddButtonWithLabel(
+		container, rpl::single(u"Custom Chat Background URL / Path"_q), bgLabel->value(),
+		st::settingsButton, { &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		const auto cur = ToQ(::TeleStream::TeleStreamRuntime::instance().config().get_runtime().chat_bg_url);
+		ShowTextSettingBox(window, u"Chat Background URL or File Path"_q, u"Leave empty for default"_q, cur, [=](const QString &v) {
+			auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+			next.chat_bg_url = v.toUtf8().toStdString();
+			*bgLabel = v.isEmpty() ? u"Default"_q : v.left(28);
+			SaveRuntimeWithToast(window, next, u"Chat background setting saved"_q);
+		});
+	});
+
+	// 6f. Channel Order
+	const auto chanOrderLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		rs.channel_order.empty() ? u"Default"_q : QString("%1 pinned").arg(rs.channel_order.size()));
+	AddButtonWithLabel(
+		container, rpl::single(u"Custom Channel Order (IDs)"_q), chanOrderLabel->value(),
+		st::settingsButton, { &st::menuIconReorder }
+	)->setClickedCallback([=] {
+		const auto cur = JoinComma(::TeleStream::TeleStreamRuntime::instance().config().get_runtime().channel_order);
+		ShowTextSettingBox(window, u"Custom Channel Order (comma-separated chat IDs)"_q, u"-100123456, -100789012"_q, cur, [=](const QString &v) {
+			auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+			next.channel_order = SplitComma(v);
+			*chanOrderLabel = next.channel_order.empty() ? u"Default"_q : QString("%1 pinned").arg(next.channel_order.size());
+			SaveRuntimeWithToast(window, next, u"Channel order updated"_q);
+		});
+	});
+
+	// 6g. Special Messages & Persisted UI State
+	const auto spCountLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		QString("%1 pinned").arg(rs.special_messages.is_array() ? rs.special_messages.size() : 0));
+	AddButtonWithLabel(
+		container, rpl::single(u"Special Messages (Sidebar Pins)"_q), spCountLabel->value(),
+		st::settingsButton, { &st::menuIconPin }
+	)->setClickedCallback([=] {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		const auto cnt = next.special_messages.is_array() ? next.special_messages.size() : 0;
+		*spCountLabel = QString("%1 pinned").arg(cnt);
+		window->showToast(QString("%1 Special Message(s) active in sidebar dock (right-click any message -> Pin to Sidebar)").arg(cnt));
+	});
+
+	const auto uiStateLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		rs.ui_state.is_object() && !rs.ui_state.empty() ? u"Saved"_q : u"Default"_q);
+	AddButtonWithLabel(
+		container, rpl::single(u"Reset Saved UI Layout State"_q), uiStateLabel->value(),
+		st::settingsButton, { &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.ui_state = nlohmann::json::object();
+		*uiStateLabel = u"Default"_q;
+		SaveRuntimeWithToast(window, next, u"UI layout state reset to defaults"_q);
+	});
+
+	Ui::AddSkip(container);
+	Ui::AddDivider(container);
+
+	// =========================================================================
+	// 6h. Advanced Legacy TSB Upload Concurrency, Rate & Worker Bot Tuning
+	// =========================================================================
+	Ui::AddSkip(container);
+	Ui::AddSubsectionTitle(container, rpl::single(u"Advanced TSB Upload Workers, Rate & Bot Pool"_q));
+
+	const auto addChoiceInt = [&](const QString &title, int initialVal, const std::vector<int> &vals, const QString &suffix, std::function<void(int)> onApply) {
+		const auto lbl = container->lifetime().make_state<rpl::variable<QString>>(
+			QString("%1%2").arg(initialVal).arg(suffix));
+		AddButtonWithLabel(
+			container, rpl::single(title), lbl->value(),
+			st::settingsButton, { &st::menuIconSettings }
+		)->setClickedCallback([=] {
+			std::vector<QString> opts;
+			int initIdx = 0;
+			for (int i = 0; i < int(vals.size()); ++i) {
+				opts.push_back(QString("%1%2").arg(vals[i]).arg(suffix));
+				if (vals[i] == initialVal) initIdx = i;
+			}
+			window->show(Box([=](not_null<Ui::GenericBox*> box) {
+				SingleChoiceBox(box, {
+					.title = rpl::single(title),
+					.options = opts,
+					.initialSelection = initIdx,
+					.callback = [=](int idx) {
+						const int chosen = vals[std::clamp(idx, 0, int(vals.size()) - 1)];
+						*lbl = QString("%1%2").arg(chosen).arg(suffix);
+						onApply(chosen);
+					},
+				});
+			}));
+		});
+	};
+
+	addChoiceInt(u"Userbot Upload Workers (0 = Auto)"_q, rs.userbot_upload_workers, { 0, 2, 4, 8, 12, 16 }, u""_q, [=](int v) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.userbot_upload_workers = v;
+		SaveRuntimeWithToast(window, next, QString("Upload workers set to %1").arg(v));
+	});
+	addChoiceInt(u"Userbot Upload Sessions (0 = Auto)"_q, rs.userbot_upload_sessions, { 0, 2, 4, 8, 12, 16 }, u""_q, [=](int v) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.userbot_upload_sessions = v;
+		SaveRuntimeWithToast(window, next, QString("Upload sessions set to %1").arg(v));
+	});
+	addChoiceInt(u"Userbot Upload Threads"_q, rs.userbot_upload_threads, { 1, 2, 4, 8, 12, 16 }, u""_q, [=](int v) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.userbot_upload_threads = v;
+		SaveRuntimeWithToast(window, next, QString("Upload threads set to %1").arg(v));
+	});
+	addChoiceInt(u"Userbot Upload Connections"_q, rs.userbot_upload_connections, { 2, 4, 8, 12, 16, 24, 32 }, u""_q, [=](int v) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.userbot_upload_connections = v;
+		SaveRuntimeWithToast(window, next, QString("Upload connections set to %1").arg(v));
+	});
+	addChoiceInt(u"Userbot Absolute Interval (ms)"_q, rs.userbot_absolute_interval_ms, { 0, 100, 250, 500, 1000, 2000 }, u" ms"_q, [=](int v) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.userbot_absolute_interval_ms = v;
+		SaveRuntimeWithToast(window, next, QString("Absolute interval set to %1 ms").arg(v));
+	});
+	addChoiceInt(u"Worker Bot Rate Burst"_q, rs.bot_rate_burst, { 1, 5, 10, 20, 30, 60 }, u""_q, [=](int v) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.bot_rate_burst = v;
+		SaveRuntimeWithToast(window, next, QString("Bot rate burst set to %1").arg(v));
+	});
+	addChoiceInt(u"MTU Guard Check Interval"_q, rs.mtu_check_interval_sec, { 10, 15, 30, 60, 120, 300 }, u" s"_q, [=](int v) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.mtu_check_interval_sec = v;
+		SaveRuntimeWithToast(window, next, QString("MTU check interval set to %1s").arg(v));
+	});
+
+	const auto allowedChatsLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		rs.userbot_allowed_chats.empty() ? u"All Chats"_q : ToQ(rs.userbot_allowed_chats).left(24));
+	AddButtonWithLabel(
+		container, rpl::single(u"Allowed Upload Chats (IDs)"_q), allowedChatsLabel->value(),
+		st::settingsButton, { &st::menuIconChats }
+	)->setClickedCallback([=] {
+		const auto cur = ToQ(::TeleStream::TeleStreamRuntime::instance().config().get_runtime().userbot_allowed_chats);
+		ShowTextSettingBox(window, u"Allowed Upload Chats (comma-separated IDs, empty = all)"_q, u"Leave empty for all chats"_q, cur, [=](const QString &v) {
+			auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+			next.userbot_allowed_chats = v.toUtf8().toStdString();
+			*allowedChatsLabel = v.isEmpty() ? u"All Chats"_q : v.left(24);
+			SaveRuntimeWithToast(window, next, u"Allowed upload chats updated"_q);
+		});
+	});
+
+	const auto botTokensLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		rs.worker_bot_tokens.empty() ? u"None"_q : QString("%1 token(s)").arg(rs.worker_bot_tokens.size()));
+	AddButtonWithLabel(
+		container, rpl::single(u"Worker Bot Tokens Pool"_q), botTokensLabel->value(),
+		st::settingsButton, { &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		const auto cur = JoinComma(::TeleStream::TeleStreamRuntime::instance().config().get_runtime().worker_bot_tokens);
+		ShowTextSettingBox(window, u"Worker Bot Tokens (comma-separated)"_q, u"123456:ABC..., 789012:DEF..."_q, cur, [=](const QString &v) {
+			auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+			next.worker_bot_tokens = SplitComma(v);
+			*botTokensLabel = next.worker_bot_tokens.empty() ? u"None"_q : QString("%1 token(s)").arg(next.worker_bot_tokens.size());
+			SaveRuntimeWithToast(window, next, QString("Saved %1 worker bot token(s)").arg(next.worker_bot_tokens.size()));
+		});
+	});
+
+	const auto prioLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		rs.net_iface_priority.empty() ? u"Auto"_q : JoinComma(rs.net_iface_priority).left(24));
+	AddButtonWithLabel(
+		container, rpl::single(u"Network Adapter Priority Order"_q), prioLabel->value(),
+		st::settingsButton, { &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		const auto cur = JoinComma(::TeleStream::TeleStreamRuntime::instance().config().get_runtime().net_iface_priority);
+		ShowTextSettingBox(window, u"Adapter Priority Order (comma-separated names)"_q, u"Phone USB Tethering, Ethernet, Wi-Fi"_q, cur, [=](const QString &v) {
+			auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+			next.net_iface_priority = SplitComma(v);
+			*prioLabel = next.net_iface_priority.empty() ? u"Auto"_q : JoinComma(next.net_iface_priority).left(24);
+			SaveRuntimeWithToast(window, next, u"Adapter priority order saved"_q);
+		});
 	});
 
 	Ui::AddSkip(container);

@@ -409,11 +409,14 @@ public:
         }
 
         // Enqueue disk write asynchronously (zero disk I/O on calling thread)
+        // Legacy TSB Parity: never duplicate raw per-packet DEBUG/MTPROTO spam into trace_*.log!
         PendingDiskWrite pw;
         pw.log_line = formatted + "\n";
         pw.urgent_flush = (rank >= 4); // ERROR / FATAL
         pw.droppable = (rank <= 1);    // TRACE / DEBUG
-        {
+        const bool mirror_to_trace = (rank >= 3) || (
+            mod != "DEBUG" && mod != "MTPROTO" && mod != "CORE" && mod != "QT.default");
+        if (mirror_to_trace) {
             json rec = {
                 {"seq", ++trace_seq_},
                 {"ts", ts},
@@ -433,7 +436,7 @@ public:
     }
 
     void trace(const std::string& category, const std::string& event, const json& fields = json::object()) {
-        if (min_level_rank_.load(std::memory_order_relaxed) > 0 && category != "lifecycle") return;
+        if (min_level_rank_.load(std::memory_order_relaxed) > 2 && category != "lifecycle" && category != "stream" && category != "upload") return;
         uint64_t seq = ++trace_seq_;
         std::string ts = iso_now_ms();
         std::string tid = current_tid_str();
@@ -928,7 +931,7 @@ private:
     uint32_t log_part_idx_ = 0;
     uint32_t trace_part_idx_ = 0;
     bool shutdown_called_ = false;
-    std::atomic<int> min_level_rank_{0};
+    std::atomic<int> min_level_rank_{2};
     std::string min_level_name_ = "TRACE";
     std::atomic<uint64_t> trace_seq_{0};
     std::chrono::steady_clock::time_point start_time_;
