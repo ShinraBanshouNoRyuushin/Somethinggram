@@ -110,12 +110,11 @@ function Click-At([int]$x, [int]$y) {
 
 # ==============================================================================
 # 3. Official Telegram Test DC Virtual Account Login (-testmode)
-#    Exact 1920x1080 coordinates verified from Run #2/#3 screenshots:
-#      - QR Screen "Log in using phone number": (960, 695)
-#      - Country Code field (+1):               (840, 485)
-#      - Phone Number field (--- --- ----):     (995, 485)
-#    NOTE: Do NOT send BackSpace on an empty Phone Number field (tdesktop moves
-#    focus back into Country Code on BackSpace when empty!).
+#    Empirically verified Run #3/#4 keyboard flow:
+#      - QR Screen "Log in using phone number": Click (960, 695)
+#      - On Phone Screen: focus starts in empty Phone box (+1 in Country Code).
+#      - Sending {BACKSPACE}x4 jumps into Country Code & clears "+1" cleanly.
+#      - Type "999" (Country Code = +999), Click (995, 485) (Phone box), type "662YYYY", Enter.
 # ==============================================================================
 $testWorkDir = Join-Path $workRoot 'testdc_profile'
 New-Item -ItemType Directory -Force -Path $testWorkDir | Out-Null
@@ -144,11 +143,9 @@ Click-At 960 695
 Start-Sleep -Seconds 2
 Save-Shot 'e2e_03_testdc_phone_prompt.png'
 
-# Step 3c: Fill Country Code = 999 at (840, 485), then click Phone at (995, 485) and type 662YYYY directly (NO BackSpace!)
-Click-At 840 485
-Start-Sleep -Milliseconds 250
-[System.Windows.Forms.SendKeys]::SendWait('^a')
-Start-Sleep -Milliseconds 150
+# Step 3c: Jump into Country Code via BackSpace x4 (clears +1), type 999, click Phone (995, 485), type 662YYYY, Enter
+[System.Windows.Forms.SendKeys]::SendWait('{BACKSPACE}{BACKSPACE}{BACKSPACE}{BACKSPACE}')
+Start-Sleep -Milliseconds 300
 [System.Windows.Forms.SendKeys]::SendWait('999')
 Start-Sleep -Milliseconds 300
 Click-At 995 485
@@ -240,14 +237,12 @@ Write-Host "[PASS 4/8] Loopback-only binding, /api/health, /api/status, /api/fea
 # ==============================================================================
 Focus-Window $proc | Out-Null
 Start-Sleep -Milliseconds 500
-# Open in-app search (Ctrl+F) inside logged-in view to capture live search & chat UI
 [System.Windows.Forms.SendKeys]::SendWait('^f')
 Start-Sleep -Seconds 2
 Save-Shot 'e2e_07_logged_in_search_view.png'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep -Milliseconds 600
 
-# Trigger Global Ctrl+Shift+T -> Native Somethinggram Engine Panel
 [System.Windows.Forms.SendKeys]::SendWait('^+t')
 Start-Sleep -Seconds 2
 Save-Shot 'e2e_08_engine_panel_top.png'
@@ -280,7 +275,6 @@ if (Test-Path $tdataDir) {
 $sealedSecretCreated = $false
 $minimalTdataZipBytes = 0
 if ($testDcAuthenticated -and -not [string]::IsNullOrWhiteSpace($RepoPublicKeyB64)) {
-    # Stage ONLY minimal auth files (excluding emoji/, user_data/, temp/, dumps/) so sealed secret stays well under GitHub's 48 KiB limit
     $minStage = Join-Path $workRoot 'min_tdata_stage'
     $minTdata = Join-Path $minStage 'tdata'
     New-Item -ItemType Directory -Force -Path $minTdata | Out-Null
