@@ -238,7 +238,10 @@ jobs:
             'SourceFiles/window/window_main_menu.cpp.obj',
             'SourceFiles/history/view/history_view_context_menu.cpp.obj',
             'SourceFiles/storage/file_upload.cpp.obj',
-            'SourceFiles/settings/sections/settings_telestream.cpp.obj'
+            'SourceFiles/settings/sections/settings_telestream.cpp.obj',
+            'SourceFiles/settings/sections/tsb_ui_widgets.cpp.obj',
+            'SourceFiles/settings/sections/sg_pseudo_session.cpp.obj',
+            'SourceFiles/main/main_account.cpp.obj'
           )
           $allTargets = & ninja -C "$outDir" -f $ninjaFile -t targets all | ForEach-Object { ($_ -split ':')[0].Trim() }
           $gateTargets = @()
@@ -362,6 +365,7 @@ jobs:
             ${{ runner.temp }}\lbbdsa_clean_room\*.png
             ${{ runner.temp }}\lbbdsa_clean_room\LBBDSA_FEATURE_PARITY_RECEIPT.json
             ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_logged_in_harness_receipt.json
+            ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_pseudo_session_receipt.json
             ${{ runner.temp }}\lbbdsa_clean_room\Somethinggram.log
           retention-days: 7
 

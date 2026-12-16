@@ -6,6 +6,7 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 */
 #include "settings/sections/settings_telestream.h"
 #include "settings/sections/tsb_ui_widgets.h"
+#include "settings/sections/sg_pseudo_session.h"
 
 #include "core/application.h"
 #include "settings/sections/settings_main.h"
@@ -1474,7 +1475,13 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 		g_shortcutFilter = new TeleStreamShortcutFilter(app.get());
 		app->installEventFilter(g_shortcutFilter);
 	}
-	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaUiHarnessMode()) {
+	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()) {
+		QTimer::singleShot(800, app.get(), [] {
+			if (const auto window = Core::App().activeWindow()) {
+				StartLbbdsaPseudoSession(window);
+			}
+		});
+	} else if (::TeleStream::TeleStreamRuntime::instance().lbbdsaUiHarnessMode()) {
 		QTimer::singleShot(1400, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
 				ShowLoggedInUiHarnessBox(window);

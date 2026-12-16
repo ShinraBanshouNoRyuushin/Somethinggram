@@ -321,7 +321,9 @@ def patch_msvc_hardening(tdesktop_dir: pathlib.Path) -> None:
             + '    settings/sections/settings_telestream.cpp\n'
             + '    settings/sections/settings_telestream.h\n'
             + '    settings/sections/tsb_ui_widgets.cpp\n'
-            + '    settings/sections/tsb_ui_widgets.h\n',
+            + '    settings/sections/tsb_ui_widgets.h\n'
+            + '    settings/sections/sg_pseudo_session.cpp\n'
+            + '    settings/sections/sg_pseudo_session.h\n',
             1,
         )
         print('[OK] Registered settings/sections/settings_telestream.cpp/.h in Telegram/CMakeLists.txt')
@@ -359,6 +361,8 @@ def stage_telestream_module(tdesktop_dir: pathlib.Path) -> None:
     shutil.copy2(src / 'native_ui' / 'settings_telestream.cpp', sec_dst / 'settings_telestream.cpp')
     shutil.copy2(src / 'native_ui' / 'tsb_ui_widgets.h', sec_dst / 'tsb_ui_widgets.h')
     shutil.copy2(src / 'native_ui' / 'tsb_ui_widgets.cpp', sec_dst / 'tsb_ui_widgets.cpp')
+    shutil.copy2(src / 'native_ui' / 'sg_pseudo_session.h', sec_dst / 'sg_pseudo_session.h')
+    shutil.copy2(src / 'native_ui' / 'sg_pseudo_session.cpp', sec_dst / 'sg_pseudo_session.cpp')
 
     # Stage custom non-boxed die-cut Somethinggram icons (Explorer/Taskbar .ico + Qt art PNGs + Monochrome Tray SVGs)
     icons_src = src / 'assets' / 'icons'
@@ -1094,6 +1098,25 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 
 
 
+
+
+    # 9. Telegram/SourceFiles/main/main_account.cpp — guard forcedLogOut() during --sg-lbbdsa-pseudo-session
+    ma_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'main' / 'main_account.cpp'
+    if ma_cpp.exists():
+        matxt = ma_cpp.read_text(encoding='utf-8')
+        if 'lbbdsaPseudoSessionMode' not in matxt:
+            ma_inc = '#include "main/main_account.h"'
+            ma_anchor = 'void Account::forcedLogOut() {'
+            if ma_inc not in matxt or ma_anchor not in matxt:
+                raise RuntimeError('Could not locate expected anchors in Telegram/SourceFiles/main/main_account.cpp')
+            matxt = matxt.replace(ma_inc, ma_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
+            matxt = matxt.replace(
+                ma_anchor,
+                ma_anchor + '\n\tif (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()) {\n\t\treturn;\n\t}',
+                1,
+            )
+            ma_cpp.write_text(matxt, encoding='utf-8')
+            print('[OK] Hooked --sg-lbbdsa-pseudo-session offline logout guard into main/main_account.cpp')
 
 def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
     """

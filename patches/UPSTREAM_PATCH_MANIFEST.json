@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "project": "Somethinggram",
-  "version": "5.5.0-tdesktop-7.5.3",
+  "version": "5.6.0-tdesktop-7.5.3",
   "api_application": "Somethinggram Core Control",
   "api_id_name": "SCCAPI",
   "license": "GPL-3.0-or-later (with OpenSSL exception, matching upstream tdesktop)",
@@ -60,6 +60,12 @@
       "target_file": "Telegram/SourceFiles/storage/file_upload.cpp",
       "purpose": "Support configurable parallel upload chunk scheduling and fair-share bandwidth management within Telegram MTProto flood-wait limits.",
       "security_invariant": "Respects Telegram server FLOOD_WAIT responses and adaptive rate limits."
+    },
+    {
+      "id": "PATCH-09",
+      "target_file": "Telegram/SourceFiles/main/main_account.cpp",
+      "purpose": "Guard Main::Account::forcedLogOut() strictly when --sg-lbbdsa-pseudo-session is enabled so offline LBBDSA verification can exercise the real post-authentication MainWindow without remote DC logout interruption.",
+      "security_invariant": "Strictly gated behind explicit CLI/env LBBDSA flag; completely inactive in normal production launches."
     }
   ],
   "open_source_attributions": [

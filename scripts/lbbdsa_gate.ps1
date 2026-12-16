@@ -208,6 +208,63 @@ if (-not $option2Used) {
     Write-Host "[LBBDSA OPTION 1 PASS] Verified production post-login Qt widgets & invariants ($($harnessReceiptPath))!"
 }
 
+
+# ==============================================================================
+# PHASE 2B: GROUND-UP POST-AUTH PSEUDO-SESSION EXHAUSTIVE LBBDSA AUDIT
+# ==============================================================================
+Write-Host '[LBBDSA PSEUDO-SESSION] Launching Somethinggram.exe --sg-lbbdsa-pseudo-session --sg-lbbdsa-full-audit...' -ForegroundColor Cyan
+$pseudoReceiptPath = Join-Path $cleanDir 'lbbdsa_pseudo_session_receipt.json'
+if (Test-Path $pseudoReceiptPath) { Remove-Item $pseudoReceiptPath -Force }
+$pPseudo = Start-Process -FilePath (Join-Path $cleanDir 'Somethinggram.exe') -ArgumentList @('--sg-lbbdsa-pseudo-session', '--sg-lbbdsa-full-audit') -WorkingDirectory $cleanDir -PassThru
+$pseudoDeadline = (Get-Date).AddSeconds(35)
+while ((Get-Date) -lt $pseudoDeadline -and -not (Test-Path $pseudoReceiptPath)) {
+    Start-Sleep -Milliseconds 500
+    if ($pPseudo.HasExited) { throw "Somethinggram.exe (--sg-lbbdsa-pseudo-session) exited prematurely with code $($pPseudo.ExitCode)" }
+}
+if (-not (Test-Path $pseudoReceiptPath)) {
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "LBBDSA Pseudo-Session did not emit lbbdsa_pseudo_session_receipt.json within 35s"
+}
+$pseudoReceipt = Get-Content -Path $pseudoReceiptPath -Raw | ConvertFrom-Json
+if (-not $pseudoReceipt.all_steps_passed -or $pseudoReceipt.peers_seeded -lt 6 -or $pseudoReceipt.messages_seeded -lt 14) {
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "LBBDSA Pseudo-Session receipt failed assertions: $(Get-Content $pseudoReceiptPath -Raw)"
+}
+Write-Host "[LBBDSA PSEUDO-SESSION PASS] 8/8 GUI stages passed (peers=$($pseudoReceipt.peers_seeded), msgs=$($pseudoReceipt.messages_seeded), folders=$($pseudoReceipt.folders_seeded), special=$($pseudoReceipt.special_messages_count))" -ForegroundColor Green
+
+# Live Authenticated HTTP 206 Partial Content Range-Streaming + Byte-for-Byte SHA-256 Verification
+$streamUrl = [string]$pseudoReceipt.stream_url
+$expectedSha = ([string]$pseudoReceipt.stream_sample_sha256).ToLowerInvariant()
+$expectedBytes = [int64]$pseudoReceipt.stream_sample_bytes
+$req206 = [System.Net.HttpWebRequest]::Create($streamUrl)
+$req206.AddRange(0, $expectedBytes - 1)
+$resp206 = $req206.GetResponse()
+$status206 = [int]$resp206.StatusCode
+$ms206 = New-Object System.IO.MemoryStream
+$resp206.GetResponseStream().CopyTo($ms206)
+$resp206.Close()
+$bytes206 = $ms206.ToArray()
+$shaObj = [System.Security.Cryptography.SHA256]::Create()
+$actualSha = ([System.BitConverter]::ToString($shaObj.ComputeHash($bytes206)) -replace '-', '').ToLowerInvariant()
+if ($status206 -ne 206 -or $bytes206.Length -ne $expectedBytes -or $actualSha -ne $expectedSha) {
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "HTTP 206 Range-Streaming integrity mismatch: status=$status206 len=$($bytes206.Length)/$expectedBytes sha=$actualSha/$expectedSha"
+}
+Write-Host "[STREAMING 206 PASS] Authenticated 127.0.0.1 HTTP 206 Partial Content verified ($($bytes206.Length) B, SHA-256 exact match $actualSha)!" -ForegroundColor Green
+
+# Live Authenticated .m3u Playlist Endpoint Verification
+$plResp = Invoke-WebRequest -Uri ([string]$pseudoReceipt.playlist_url) -UseBasicParsing -TimeoutSec 10
+if ($plResp.StatusCode -ne 200 -or $plResp.Content -notmatch '#EXTM3U') {
+    taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
+    throw "Livestream .m3u playlist endpoint failed: status=$($plResp.StatusCode)"
+}
+Write-Host "[PLAYLIST PASS] Authenticated /playlist/*.m3u verified (#EXTM3U, $($plResp.Content.Length) B)!" -ForegroundColor Green
+
+# Graceful CloseMainWindow() + 0-orphan teardown
+try { $null = $pPseudo.CloseMainWindow(); Start-Sleep -Milliseconds 1200 } catch {}
+if (-not $pPseudo.HasExited) { taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null }
+Start-Sleep -Milliseconds 600
+
 # === UNIFIED CENTRALIZED logs/ TRACE LOGGING ASSERTION ===
 $logsDir = Join-Path $cleanDir 'logs'
 if (-not (Test-Path $logsDir)) { throw "Centralized logs/ directory was NOT created at $logsDir!" }

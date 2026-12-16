@@ -149,6 +149,8 @@ void TeleStreamRuntime::start(int argc, char** argv) {
 
     bool show_panel = envTruthy("SG_SHOW_PANEL") || envTruthy("TSB_SHOW_PANEL");
     bool ui_harness = envTruthy("SG_LBBDSA_UI_HARNESS");
+    bool pseudo_session = envTruthy("SG_LBBDSA_PSEUDO_SESSION");
+    bool full_audit = envTruthy("SG_LBBDSA_FULL_AUDIT");
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
         std::string arg(argv[i]);
@@ -156,6 +158,10 @@ void TeleStreamRuntime::start(int argc, char** argv) {
             show_panel = true;
         } else if (arg == "--sg-lbbdsa-ui-harness") {
             ui_harness = true;
+        } else if (arg == "--sg-lbbdsa-pseudo-session") {
+            pseudo_session = true;
+        } else if (arg == "--sg-lbbdsa-full-audit") {
+            full_audit = true;
         } else if (arg.rfind("--sg-port=", 0) == 0) {
             try {
                 cfg_.port = std::stoi(arg.substr(10));
@@ -168,6 +174,8 @@ void TeleStreamRuntime::start(int argc, char** argv) {
     }
     show_panel_on_start_.store(show_panel, std::memory_order_relaxed);
     lbbdsa_ui_harness_.store(ui_harness, std::memory_order_relaxed);
+    lbbdsa_pseudo_session_.store(pseudo_session, std::memory_order_relaxed);
+    lbbdsa_full_audit_.store(full_audit, std::memory_order_relaxed);
 
     hub_.log("INFO", std::string("Somethinggram Native Engine ") + kVersionString + " initialized inside Somethinggram (" + kUpstreamTag + ").");
     hub_.trace("lifecycle", "native_startup", {
@@ -1343,6 +1351,8 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"version", std::string(kVersionString)},
             {"native_telegram_ui", true},
             {"native_somethinggram_ui", true},
+            {"pseudo_session_mode", lbbdsaPseudoSessionMode()},
+            {"full_audit_mode", lbbdsaFullAuditMode()},
             {"max_concurrent_uploads", maxConcurrentUploads()},
             {"fair_share_32mb_enabled", isFairShare32MiBEnabled()},
             {"upload_queue_count", snapshotUploadQueue().size()},
