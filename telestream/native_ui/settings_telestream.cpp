@@ -9,6 +9,8 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include "settings/sections/sg_pseudo_session.h"
 
 #include "core/application.h"
+#include "core/core_settings.h"
+#include "mtproto/mtproto_proxy_data.h"
 #include "settings/sections/settings_main.h"
 #include "settings/settings_common.h"
 #include "settings/settings_common_session.h"
@@ -896,8 +898,14 @@ void FillTeleStreamContent(
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					if (isUpload) { next.net_iface_upload = chosen; *upNicLabel = ToQ(chosen); }
 					else { next.net_iface_download = chosen; *dlNicLabel = ToQ(chosen); }
-					SaveRuntimeWithToast(window, next, (isUpload ? u"Upload NIC: "_q : u"Download NIC: "_q) + ToQ(chosen));
-					::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
+					::TeleStream::TeleStreamRuntime::instance().config().set_runtime(next);
+					::TeleStream::TeleStreamRuntime::instance().config().save();
+					const bool routed = ::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
+					const auto relayPort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
+					const auto toastMsg = (relayPort != 0)
+						? QString("%1: %2 (Active SOCKS5 Relay 127.0.0.1:%3)").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen)).arg(relayPort)
+						: QString("%1: %2%3").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen), routed ? u" (System Default)"_q : u" (Adapter bind failed)"_q);
+					window->showToast(toastMsg);
 				},
 			});
 		}));
@@ -1073,11 +1081,11 @@ void FillTeleStreamContent(
 	const auto accentLabel = container->lifetime().make_state<rpl::variable<QString>>(
 		ToQ(rs.theme_accent.empty() ? "#e11d48" : rs.theme_accent));
 	AddButtonWithLabel(
-		container, rpl::single(u"TSB Theme Accent Color"_q), accentLabel->value(),
+		container, rpl::single(u"Somethinggram Theme Accent Color"_q), accentLabel->value(),
 		st::settingsButton, { &st::menuIconSettings }
 	)->setClickedCallback([=] {
 		const auto cur = ToQ(::TeleStream::TeleStreamRuntime::instance().config().get_runtime().theme_accent);
-		ShowTextSettingBox(window, u"TSB Theme Accent Color (Hex)"_q, u"#e11d48"_q, cur, [=](const QString &v) {
+		ShowTextSettingBox(window, u"Somethinggram Theme Accent Color (Hex)"_q, u"#e11d48"_q, cur, [=](const QString &v) {
 			auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 			next.theme_accent = v.isEmpty() ? "#e11d48" : v.toUtf8().toStdString();
 			*accentLabel = ToQ(next.theme_accent);
@@ -1149,7 +1157,31 @@ void FillTeleStreamContent(
 	// 6h. Advanced Legacy TSB Upload Concurrency, Rate & Worker Bot Tuning
 	// =========================================================================
 	Ui::AddSkip(container);
-	Ui::AddSubsectionTitle(container, rpl::single(u"Advanced TSB Upload Workers, Rate & Bot Pool"_q));
+	Ui::AddSubsectionTitle(container, rpl::single(u"Advanced Somethinggram Upload Workers, Rate & Bot Pool"_q));
+
+	// =========================================================================
+	// 6i. Offline GUI & Feature Test Mode (No-Login Pseudo-Session) (#94)
+	// =========================================================================
+	AddButtonWithIcon(
+		container, rpl::single(u"Offline GUI & Feature Test Mode (No-Login on Startup)"_q),
+		st::settingsButton, { &st::menuIconSettings }
+	)->toggleOn(rpl::single(rs.offline_gui_test_mode)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.offline_gui_test_mode = enabled;
+		SaveRuntimeWithToast(window, next, enabled
+			? u"Offline GUI & Feature Test Mode enabled (No-Login)"_q
+			: u"Offline GUI & Feature Test Mode disabled"_q);
+	}, container->lifetime());
+
+	AddButtonWithIcon(
+		container, rpl::single(u"Launch Offline GUI & Feature Test Now (No-Login)"_q),
+		st::settingsButton, { &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		window->showToast(u"Launching No-Login Offline GUI & Feature Test Mode..."_q);
+		StartLbbdsaPseudoSession(window);
+	});
 
 	const auto addChoiceInt = [&](const QString &title, int initialVal, const std::vector<int> &vals, const QString &suffix, std::function<void(int)> onApply) {
 		const auto lbl = container->lifetime().make_state<rpl::variable<QString>>(
@@ -1475,7 +1507,32 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 		g_shortcutFilter = new TeleStreamShortcutFilter(app.get());
 		app->installEventFilter(g_shortcutFilter);
 	}
-	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()) {
+	// v5.6.1 (#96): Wire Split-NIC local SOCKS5 adapter relays directly into Core::App() MTProto proxy
+	::TeleStream::TeleStreamRuntime::instance().setProxyApplyCallback(
+		[appPtr = app.get()](bool enabled, uint16_t port, const std::string &ifaceName) {
+			QMetaObject::invokeMethod(appPtr, [enabled, port, ifaceName] {
+				if (enabled && port != 0) {
+					MTP::ProxyData proxy;
+					proxy.type = MTP::ProxyData::Type::Socks5;
+					proxy.host = u"127.0.0.1"_q;
+					proxy.port = static_cast<uint32>(port);
+					Core::App().setCurrentProxy(proxy, MTP::ProxyData::Settings::Enabled);
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "ADAPTER",
+						"Wired Core::App() MTProto proxy -> 127.0.0.1:" + std::to_string(port) + " (" + ifaceName + ")");
+				} else {
+					const auto cur = Core::App().settings().proxy().selected();
+					if (cur.type == MTP::ProxyData::Type::Socks5 && cur.host == u"127.0.0.1"_q) {
+						Core::App().setCurrentProxy(MTP::ProxyData(), MTP::ProxyData::Settings::System);
+						::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+							"INFO", "ADAPTER",
+							"Cleared local Split-NIC SOCKS5 relay from Core::App() (restored System proxy).");
+					}
+				}
+			}, Qt::QueuedConnection);
+		});
+	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()
+		|| ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().offline_gui_test_mode) {
 		QTimer::singleShot(1200, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
 				StartLbbdsaPseudoSession(window);

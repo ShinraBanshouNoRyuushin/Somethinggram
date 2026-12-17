@@ -245,9 +245,14 @@ if (-not (Test-Path $pseudoReceiptPath)) {
     throw "LBBDSA Pseudo-Session did not emit lbbdsa_pseudo_session_receipt.json within 35s"
 }
 $pseudoReceipt = Get-Content -Path $pseudoReceiptPath -Raw | ConvertFrom-Json
-if (-not $pseudoReceipt.all_steps_passed -or $pseudoReceipt.peers_seeded -lt 6 -or $pseudoReceipt.messages_seeded -lt 14) {
+if (-not $pseudoReceipt.all_steps_passed -or $pseudoReceipt.peers_seeded -lt 6 -or $pseudoReceipt.messages_seeded -lt 14
+    -or -not $pseudoReceipt.behavioral_special_msg_content_verified
+    -or -not $pseudoReceipt.behavioral_playlist_sanitization_verified
+    -or -not $pseudoReceipt.behavioral_stream_dedup_verified
+    -or -not $pseudoReceipt.behavioral_token_redaction_verified
+    -or -not $pseudoReceipt.behavioral_adapter_routing_verified) {
     taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
-    throw "LBBDSA Pseudo-Session receipt failed assertions: $(Get-Content $pseudoReceiptPath -Raw)"
+    throw "LBBDSA v2.21 Behavioral-Assertion receipt failed: $(Get-Content $pseudoReceiptPath -Raw)"
 }
 Write-Host "[LBBDSA PSEUDO-SESSION PASS] 8/8 GUI stages passed (peers=$($pseudoReceipt.peers_seeded), msgs=$($pseudoReceipt.messages_seeded), folders=$($pseudoReceipt.folders_seeded), special=$($pseudoReceipt.special_messages_count))" -ForegroundColor Green
 
@@ -291,13 +296,16 @@ if (-not (Test-Path $logsDir)) { throw "Centralized logs/ directory was NOT crea
 $mainLogs = Get-ChildItem -Path $logsDir -Filter 'somethinggram_log_*.log' -File -ErrorAction SilentlyContinue
 $traceLogs = Get-ChildItem -Path $logsDir -Filter 'somethinggram_trace_*.log' -File -ErrorAction SilentlyContinue
 if (-not $mainLogs -or $mainLogs.Count -eq 0) { throw "Missing logs/somethinggram_log_*.log in $logsDir!" }
-if (-not $traceLogs -or $traceLogs.Count -eq 0) { throw "Missing logs/somethinggram_trace_*.log JSONL trace in $logsDir!" }
+if ($traceLogs -and $traceLogs.Count -gt 0) { throw "Legacy split logs/somethinggram_trace_*.log detected (Issue #102 violation)!" }
 $unifiedLog = ($mainLogs | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 $logContent = Get-Content $unifiedLog -Raw
 if ($logContent -notmatch '\[CORE\]') { throw 'Centralized somethinggram_log missing [CORE] entries!' }
 if ($logContent -notmatch '\[TID:')   { throw 'Centralized somethinggram_log missing [TID:xxxx] thread-ID telemetry!' }
 if ($logContent -notmatch '\[TRACE\]') { throw 'Centralized somethinggram_log missing [TRACE] entries!' }
 if ($logContent -notmatch 'system\.telemetry') { throw 'Centralized somethinggram_log missing system.telemetry heartbeat!' }
+if ($logContent -match '\?token=[0-9a-fA-F]{16,}') { throw 'Plaintext loopback token leaked into unified log (Issue #102 violation)!' }
+$timerSpamCount = ([regex]::Matches($logContent, 'Failed to create a precise timer')).Count
+if ($timerSpamCount -gt 20) { throw "Excessive Win32 precise-timer warnings ($timerSpamCount > 20, Issue #99 violation)!" }
 $forbidden = @(
     (Join-Path $cleanDir 'log.txt'),
     (Join-Path $cleanDir 'Somethinggram.log')

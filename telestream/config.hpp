@@ -166,6 +166,7 @@ struct RuntimeSettings {
     std::string net_iface_download = "auto";
     bool local_server_enabled = true;        // v4.48.5 Issue #45: Hardened loopback-only read-only Streaming Media Server ON by default (127.0.0.1 only; zero auth/token/config/WS exposure)
     bool mtu_auto_fix_enabled = false;       // Smart MTU guard for download adapter (only applies if MTU != target)
+    bool offline_gui_test_mode = false;      // v5.6.1 #94: No-Login Offline GUI & Feature Test Mode (Pseudo-Session)
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
     std::string log_level = "INFO"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
@@ -302,6 +303,7 @@ struct RuntimeSettings {
             {"net_iface_download", net_iface_download},
             {"local_server_enabled", local_server_enabled},
             {"mtu_auto_fix_enabled", mtu_auto_fix_enabled},
+            {"offline_gui_test_mode", offline_gui_test_mode},
             {"mtu_target_value", mtu_target_value},
             {"mtu_check_interval_sec", mtu_check_interval_sec},
             {"log_level", log_level},
@@ -392,6 +394,8 @@ struct RuntimeSettings {
             base.local_server_enabled = j["local_server_enabled"].get<bool>();
         if (j.contains("mtu_auto_fix_enabled") && j["mtu_auto_fix_enabled"].is_boolean())
             base.mtu_auto_fix_enabled = j["mtu_auto_fix_enabled"].get<bool>();
+        if (j.contains("offline_gui_test_mode") && j["offline_gui_test_mode"].is_boolean())
+            base.offline_gui_test_mode = j["offline_gui_test_mode"].get<bool>();
         if (j.contains("mtu_target_value") && j["mtu_target_value"].is_number())
             base.mtu_target_value = std::clamp(j["mtu_target_value"].get<int>(), 576, 1500);
         if (j.contains("mtu_check_interval_sec") && j["mtu_check_interval_sec"].is_number())

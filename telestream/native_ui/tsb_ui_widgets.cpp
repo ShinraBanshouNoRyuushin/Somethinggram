@@ -16,6 +16,8 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "core/file_utilities.h"
 #include "core/version.h"
 #include "data/data_document.h"
+#include "data/data_poll.h"
+#include "data/data_todo_list.h"
 #include "data/data_file_origin.h"
 #include "data/data_peer_id.h"
 #include "data/data_session.h"
@@ -314,6 +316,7 @@ public:
 			refreshData();
 			update();
 		});
+		_timer.setTimerType(Qt::CoarseTimer);
 		_timer.start(180);
 	}
 
@@ -727,7 +730,7 @@ void ShowLivestreamPlaylistBox(
 		int itemCount,
 		FullMsgId firstItemId) {
 	auto &rt = ::TeleStream::TeleStreamRuntime::instance();
-	rt.hub().log_module("INFO", "PLAYLIST", "Opened Livestream Playlist modal (" + std::to_string(itemCount) + " items): " + playlistUrl.toUtf8().toStdString());
+	rt.hub().log_module("INFO", "PLAYLIST", "Opened Livestream Playlist modal (" + std::to_string(itemCount) + " items): " + ::TeleStream::TeleStreamRuntime::redactUrlToken(playlistUrl.toUtf8().toStdString()));
 
 	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
 		box->setTitle(rpl::single(QString("Livestream Playlist (%1 items)").arg(itemCount)));
@@ -970,6 +973,7 @@ TsbUploadPillWidget::TsbUploadPillWidget(
 	QObject::connect(&_pollTimer, &QTimer::timeout, this, [=] {
 		pollRuntime();
 	});
+	_pollTimer.setTimerType(Qt::CoarseTimer);
 	_pollTimer.start(300);
 }
 
@@ -1068,6 +1072,7 @@ void TsbUploadPillWidget::paintEvent(QPaintEvent *e) {
 TsbSearchFilterStrip::TsbSearchFilterStrip(QWidget *parent)
 : Ui::RpWidget(parent) {
 	setFixedSize(preferredWidth(), 32);
+	setFocusPolicy(Qt::NoFocus);
 	setMouseTracking(true);
 	setCursor(style::cur_pointer);
 }
@@ -1220,6 +1225,7 @@ TsbSpecialMessagesDock::TsbSpecialMessagesDock(
 	QObject::connect(&_pollTimer, &QTimer::timeout, this, [=] {
 		pollSpecialMessages();
 	});
+	_pollTimer.setTimerType(Qt::CoarseTimer);
 	_pollTimer.start(500);
 }
 
@@ -1235,19 +1241,57 @@ void TsbSpecialMessagesDock::pollSpecialMessages() {
 QString ExtractSpecialMessageText(not_null<HistoryItem*> item) {
 	QString out = item->originalText().text.trimmed();
 	if (const auto media = item->media()) {
+		if (const auto tl = media->todolist()) {
+			QStringList parts;
+			if (!tl->title.text.trimmed().isEmpty() && !out.contains(tl->title.text.trimmed())) {
+				parts.push_back(tl->title.text.trimmed());
+			}
+			for (const auto &ti : tl->items) {
+				const auto line = ti.text.text.trimmed();
+				if (!line.isEmpty()) {
+					parts.push_back((ti.completedBy ? u"[x] "_q : u"[ ] "_q) + line);
+				}
+			}
+			if (!parts.isEmpty()) {
+				if (!out.isEmpty()) out += u"\n"_q;
+				out += parts.join(u"\n"_q);
+			}
+		}
+		if (const auto poll = media->poll()) {
+			QStringList parts;
+			if (!poll->question.text.trimmed().isEmpty() && !out.contains(poll->question.text.trimmed())) {
+				parts.push_back(poll->question.text.trimmed());
+			}
+			for (const auto &ans : poll->answers) {
+				const auto line = ans.text.text.trimmed();
+				if (!line.isEmpty()) parts.push_back(u"• "_q + line);
+			}
+			if (!parts.isEmpty()) {
+				if (!out.isEmpty()) out += u"\n"_q;
+				out += parts.join(u"\n"_q);
+			}
+		}
 		if (const auto wp = media->webpage()) {
 			QStringList wpParts;
 			if (!wp->title.isEmpty() && !out.contains(wp->title)) wpParts.push_back(wp->title);
 			if (!wp->description.text.isEmpty() && !out.contains(wp->description.text)) wpParts.push_back(wp->description.text);
+			if (!wp->displayUrl.isEmpty() && !out.contains(wp->displayUrl)) wpParts.push_back(wp->displayUrl);
 			if (!wpParts.isEmpty()) {
 				if (!out.isEmpty()) out += u"\n"_q;
 				out += wpParts.join(u"\n"_q);
 			}
 		}
-		if (out.isEmpty()) {
-			if (const auto doc = media->document()) {
-				if (!doc->filename().isEmpty()) out = doc->filename();
+		if (const auto doc = media->document()) {
+			if (!doc->filename().isEmpty() && !out.contains(doc->filename())) {
+				if (!out.isEmpty()) out += u"\n"_q;
+				out += doc->filename();
 			}
+		}
+	}
+	const QString notif = item->notificationText().text.trimmed();
+	if (out.isEmpty() || (!out.contains(QChar('\n')) && notif.size() > out.size() + 6)) {
+		if (!notif.isEmpty()) {
+			out = out.isEmpty() ? notif : (out + u"\n"_q + notif);
 		}
 	}
 	return out.trimmed();
@@ -1272,6 +1316,7 @@ void TsbSpecialMessagesDock::refreshEntries() {
 		const bool needsHydrate = (r.chatId != 0 && r.messageId > 0) && (
 			r.fullText.isEmpty()
 			|| r.fullText == r.title
+			|| r.fullText.size() <= r.title.size()
 			|| (r.fullText.size() < 48 && !r.fullText.contains(QChar('#'))));
 		if (needsHydrate) {
 			const FullMsgId fid(PeerId(r.chatId), MsgId(r.messageId));

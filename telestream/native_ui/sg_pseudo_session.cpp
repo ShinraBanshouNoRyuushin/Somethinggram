@@ -868,8 +868,35 @@ void RunExhaustivePseudoSessionAudit(
 		QTimer::singleShot(550, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step8_multi_peer_switch_verified"_q] = true;
 			shots->append(SaveWindowShot(window, u"pseudo_08_multi_peer_switch_dm.png"_q));
+			// v5.6.1 LBBDSA v2.21 Behavioral-Assertion Gate (Visual Presence != Functional Behavior)
+			auto &rtBeh = ::TeleStream::TeleStreamRuntime::instance();
+			const auto spList = rtBeh.snapshotSpecialMessages();
+			bool behSpecialContent = !spList.empty() && !spList.front().text.empty() && spList.front().text.size() > spList.front().title.size();
+			const std::string dirtyCaption = "Ep 01 [1080p] ( ) https://t.me/AnimeAbode/123 | Fall 2026\nLine2";
+			const std::string cleanName = ::TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(dirtyCaption, "fallback.mkv");
+			const std::string cleanUrl = ::TeleStream::TeleStreamRuntime::sanitizePlaylistStreamUrl("http://127.0.0.1:8080/stream/1/My Video [4K] #1.mkv?token=abc123");
+			bool behSanitize = (cleanName.find("t.me") == std::string::npos
+				&& cleanName.find("( )") == std::string::npos
+				&& cleanName.find('\n') == std::string::npos
+				&& cleanUrl.find("%20") != std::string::npos
+				&& cleanUrl.find("%23") != std::string::npos
+				&& cleanUrl.find("?token=abc123") != std::string::npos);
+			const size_t beforeCnt = rtBeh.streamTargetCount();
+			const std::string u1 = rtBeh.registerStreamFile(ctx->playlistLocalPath.toUtf8().toStdString(), "dedup_probe.m3u8");
+			const size_t afterFirst = rtBeh.streamTargetCount();
+			const std::string u2 = rtBeh.registerStreamFile(ctx->playlistLocalPath.toUtf8().toStdString(), "dedup_probe.m3u8");
+			const size_t afterSecond = rtBeh.streamTargetCount();
+			bool behDedup = (!u1.empty() && u1 == u2 && afterSecond == afterFirst && afterFirst <= beforeCnt + 1);
+			const std::string redacted = ::TeleStream::TeleStreamRuntime::redactUrlToken("http://127.0.0.1:8080/playlist/p.m3u8?token=deadbeef012345");
+			bool behRedact = (redacted.find("deadbeef") == std::string::npos && redacted.find("token=<redacted>") != std::string::npos);
+			bool behAdapter = rtBeh.applyNetworkRouting();
+			(*receipt)[u"behavioral_special_msg_content_verified"_q] = behSpecialContent;
+			(*receipt)[u"behavioral_playlist_sanitization_verified"_q] = behSanitize;
+			(*receipt)[u"behavioral_stream_dedup_verified"_q] = behDedup;
+			(*receipt)[u"behavioral_token_redaction_verified"_q] = behRedact;
+			(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
 			(*receipt)[u"screenshots"_q] = *shots;
-			(*receipt)[u"all_steps_passed"_q] = true;
+			(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter);
 			const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
 			QFile rf(receiptPath);
 			if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

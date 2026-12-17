@@ -83,7 +83,8 @@ public:
     }
 
     // Rebind centralized Somethinggram logs/ directory to the resolved application working directory
-    // Writes TSB-style logs/somethinggram_log_DD-MM-YYYY_HH-MM-SS-mmm.log + logs/somethinggram_trace_YYYY-MM-DD_HH-MM-SS.log
+    // v5.6.1 (#100, #102): Single unified rotating logs/somethinggram_log_DD-MM-YYYY_HH-MM-SS-mmm.log (zero split _trace_ files)
+    // with canonical path equivalence checks so startup lines are NEVER self-merged or duplicated.
     void set_unified_log_dir(const std::string& working_dir) {
         if (working_dir.empty()) return;
         flush_async_queue_now();
@@ -95,17 +96,17 @@ public:
             clean_base.pop_back();
         }
         std::string target_logs_dir = clean_base + "/logs";
-        if (target_logs_dir == log_dir_ && log_file_.is_open() && trace_file_.is_open()) return;
+        fs::path cur_dir_canon = fs::weakly_canonical(fs::absolute(fs::path(log_dir_), ec), ec);
+        fs::path tgt_dir_canon = fs::weakly_canonical(fs::absolute(fs::path(target_logs_dir), ec), ec);
+        if (!ec && cur_dir_canon == tgt_dir_canon && log_file_.is_open()) {
+            log_dir_ = target_logs_dir;
+            return;
+        }
 
         std::string prev_log = log_file_path_;
-        std::string prev_trace = trace_file_path_;
         if (log_file_.is_open()) {
             log_file_.flush();
             log_file_.close();
-        }
-        if (trace_file_.is_open()) {
-            trace_file_.flush();
-            trace_file_.close();
         }
         log_dir_ = target_logs_dir;
         shutdown_called_ = false;
@@ -118,22 +119,24 @@ public:
         // Merge any early startup lines written before cWorkingDir() resolved and remove old early files
         auto merge_and_remove = [&](const std::string& old_p, const std::string& new_p,
                                     std::ofstream& dst, uint64_t& counter) {
-            if (!old_p.empty() && old_p != new_p && fs::exists(old_p, ec)) {
-                std::ifstream prev_in(old_p, std::ios::in);
-                if (prev_in && dst.is_open()) {
-                    std::string buf((std::istreambuf_iterator<char>(prev_in)), std::istreambuf_iterator<char>());
-                    if (!buf.empty()) {
-                        dst << buf;
-                        dst.flush();
-                        counter += buf.size();
-                    }
-                }
-                prev_in.close();
-                fs::remove(old_p, ec);
+            if (old_p.empty() || !fs::exists(old_p, ec)) return;
+            std::error_code eq_ec;
+            if (old_p == new_p || (fs::exists(new_p, eq_ec) && fs::equivalent(old_p, new_p, eq_ec))) {
+                return;
             }
+            std::ifstream prev_in(old_p, std::ios::in);
+            if (prev_in && dst.is_open()) {
+                std::string buf((std::istreambuf_iterator<char>(prev_in)), std::istreambuf_iterator<char>());
+                if (!buf.empty()) {
+                    dst << buf;
+                    dst.flush();
+                    counter += buf.size();
+                }
+            }
+            prev_in.close();
+            fs::remove(old_p, ec);
         };
         merge_and_remove(prev_log, log_file_path_, log_file_, log_bytes_written_);
-        merge_and_remove(prev_trace, trace_file_path_, trace_file_, trace_bytes_written_);
     }
 
     // Install Windows SEH unhandled exception hook to flush logs & transactions cleanly before exit
@@ -345,7 +348,7 @@ public:
     }
 
     void log(const std::string& level, const std::string& msg) {
-        log_module(level, "TSB", msg);
+        log_module(level, "SG", msg);
     }
 
     static std::string current_tid_str() {
@@ -755,18 +758,15 @@ private:
         if (session_trace_stamp_.empty()) session_trace_stamp_ = make_tsb_trace_stamp();
 
         log_base_stem_ = log_dir_ + "/somethinggram_log_" + session_log_stamp_;
-        trace_base_stem_ = log_dir_ + "/somethinggram_trace_" + session_trace_stamp_;
-
         log_file_path_ = log_base_stem_ + ".log";
-        trace_file_path_ = trace_base_stem_ + ".log";
+        // v5.6.1 (#102): Single unified log file only; all [TRACE] entries live inside somethinggram_log_*.log
+        trace_file_path_ = log_file_path_;
 
         log_file_.open(log_file_path_, std::ios::out | std::ios::app);
-        trace_file_.open(trace_file_path_, std::ios::out | std::ios::app);
         log_bytes_written_ = fs::exists(log_file_path_, ec) ? fs::file_size(log_file_path_, ec) : 0;
-        trace_bytes_written_ = fs::exists(trace_file_path_, ec) ? fs::file_size(trace_file_path_, ec) : 0;
+        trace_bytes_written_ = 0;
 
         prune_old_logs_locked("somethinggram_log_", log_file_path_);
-        prune_old_logs_locked("somethinggram_trace_", trace_file_path_);
     }
 
     void maybe_rotate_log_locked(size_t incoming_bytes) {
