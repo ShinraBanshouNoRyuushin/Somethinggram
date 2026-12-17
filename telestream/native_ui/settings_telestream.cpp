@@ -898,8 +898,9 @@ void FillTeleStreamContent(
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 					if (isUpload) { next.net_iface_upload = chosen; *upNicLabel = ToQ(chosen); }
 					else { next.net_iface_download = chosen; *dlNicLabel = ToQ(chosen); }
-					::TeleStream::TeleStreamRuntime::instance().config().set_runtime(next);
-					::TeleStream::TeleStreamRuntime::instance().config().save();
+					tsb::RuntimeSettings savedRt{};
+					std::string saveErr;
+					::TeleStream::TeleStreamRuntime::instance().config().save_runtime(next, savedRt, saveErr);
 					const bool routed = ::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
 					const auto relayPort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
 					const auto toastMsg = (relayPort != 0)
