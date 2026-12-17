@@ -42,6 +42,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDateTime>
+#include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QJsonArray>
@@ -900,13 +901,16 @@ void RunExhaustivePseudoSessionAudit(
 			const bool behMpvLib = SgMpvPlayer::probeLibraryAvailable();
 			auto *mpvWin = SgMediaPlayerWindow::instance();
 			mpvWin->openPlaylistEntries(parsedM3u, 0, u"LBBDSA Demo Playlist"_q, true);
-			shots->append(SaveWindowShot(window, u"pseudo_09_mpv_player_playlist.png"_q));
+			QCoreApplication::processEvents();
+			const auto mpvShotPath = QDir::current().filePath(u"pseudo_09_mpv_player_playlist.png"_q);
+			mpvWin->grab().save(mpvShotPath, "PNG");
+			shots->append(mpvShotPath);
 			mpvWin->hide();
 			(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
 			(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
 			(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
 			(*receipt)[u"screenshots"_q] = *shots;
-			(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist);
+			(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist && behMpvLib);
 			const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
 			QFile rf(receiptPath);
 			if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
