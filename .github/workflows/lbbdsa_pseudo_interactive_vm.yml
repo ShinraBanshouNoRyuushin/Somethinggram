@@ -1,0 +1,78 @@
+name: Somethinggram Pseudo-Interactive Live Windows VM LBBDSA (Gate 12)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag to download Win64 binary from (e.g. v5.7.1-tdesktop-7.5.3)'
+        required: true
+        default: 'v5.7.1-tdesktop-7.5.3'
+      mode:
+        description: 'before_fix (records defects without blocking) or after_fix (fails job on any defect)'
+        required: true
+        default: 'before_fix'
+        type: choice
+        options:
+          - before_fix
+          - after_fix
+
+jobs:
+  pseudo-interactive-vm-lbbdsa:
+    name: Live Windows VM LBBDSA (${{ inputs.release_tag }} / ${{ inputs.mode }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Somethinggram Repo
+        uses: actions/checkout@v4
+
+      - name: Enforce Maximum VM Display Resolution (1920x1080)
+        shell: pwsh
+        run: |
+          if (Test-Path scripts/enforce_max_resolution.ps1) {
+            pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/enforce_max_resolution.ps1
+          }
+
+      - name: Download & Extract Target Release Win64 Archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          $workDir = Join-Path $env:RUNNER_TEMP 'sg_vm_target'
+          if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/tags/$($env:REL_TAG)" -Headers @{ Authorization = "Bearer $($env:GH_TOKEN)"; 'User-Agent' = 'Somethinggram-LBBDSA' }
+          $zipAsset = $rel.assets | Where-Object { $_.name -match '^Somethinggram-.*-Win64\.zip$' } | Select-Object -First 1
+          if (-not $zipAsset) { throw "Could not find Win64 zip asset on release $($env:REL_TAG)" }
+
+          $zipPath = Join-Path $env:RUNNER_TEMP $zipAsset.name
+          Write-Host "[FETCH] Downloading $($zipAsset.name) ($([math]::Round($zipAsset.size / 1MB, 1)) MB)..."
+          Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -Headers @{ Authorization = "Bearer $($env:GH_TOKEN)" }
+          Expand-Archive -Path $zipPath -DestinationPath $workDir -Force
+
+          $exe = Get-ChildItem -Path $workDir -Recurse -Filter 'Somethinggram.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'Somethinggram.exe not found inside extracted release archive!' }
+          "SG_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          "SG_WORKDIR=$($exe.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          Write-Host "[OK] Extracted $($exe.FullName)"
+
+      - name: Run Pseudo-Interactive Live Windows VM LBBDSA (Real Mouse/Keyboard + MP4 + Dual Virtual NICs)
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'lbbdsa_vm_evidence'
+          "SG_OUTDIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/lbbdsa_pseudo_interactive_vm.ps1 `
+            -ExePath "$env:SG_EXE" `
+            -WorkDir "$env:SG_WORKDIR" `
+            -OutDir "$outDir" `
+            -Mode "${{ inputs.mode }}"
+
+      - name: Upload 100% Live VM Evidence (PNGs + MP4s + Defect Ledger + Logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lbbdsa-live-vm-evidence-${{ inputs.mode }}-${{ inputs.release_tag }}
+          path: ${{ env.SG_OUTDIR }}
+          retention-days: 14
