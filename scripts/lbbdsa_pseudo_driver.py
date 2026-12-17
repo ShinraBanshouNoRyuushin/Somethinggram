@@ -321,9 +321,8 @@ def main():
         except Exception:
             cfg_data = {}
     if args.nics_provisioned:
-        cfg_data["upload_adapter"] = "Virtual-WiFi-NIC"
-        cfg_data["download_adapter"] = "Virtual-USB-Tether-NIC"
-        cfg_data["preferred_adapter"] = "Virtual-USB-Tether-NIC"
+        cfg_data["net_iface_upload"] = "Virtual-WiFi-NIC"
+        cfg_data["net_iface_download"] = "Virtual-USB-Tether-NIC"
     cfg_data["use_internal_mpv_player"] = True
     cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
 
@@ -464,17 +463,29 @@ def main():
         )
 
         # ------------------------------------------------------------------
-        # TEST 3: Dual Virtual NIC 1:1 Routing Probe (Upload=52011 vs Download=52012)
+        # TEST 3: Dual Virtual NIC 1:1 Routing Probe (parse dynamic SOCKS5 ports from unified log)
         # ------------------------------------------------------------------
         if args.nics_provisioned:
+            import re
+            up_port, dl_port = 52011, 52012
+            logs_dir_pre = workdir / "logs"
+            if logs_dir_pre.exists():
+                for lf in sorted(logs_dir_pre.glob("somethinggram_log_*.log")):
+                    ltxt = lf.read_text(encoding="utf-8", errors="replace")
+                    m_up = re.search(r"up=Virtual-WiFi-NIC[^\]]*-> 127\.0\.0\.1:(\d+)", ltxt)
+                    m_dl = re.search(r"dl=Virtual-USB-Tether-NIC[^\]]*-> 127\.0\.0\.1:(\d+)", ltxt)
+                    if m_up:
+                        up_port = int(m_up.group(1))
+                    if m_dl:
+                        dl_port = int(m_dl.group(1))
             up_res = {}
             dl_res = {}
             try:
-                up_res = socks5_probe(52011, args.wifi_ip, 18955)
+                up_res = socks5_probe(up_port, args.wifi_ip, 18955)
             except Exception as e:
                 up_res = {"ok": False, "error": str(e)}
             try:
-                dl_res = socks5_probe(52012, args.usb_ip, 18955)
+                dl_res = socks5_probe(dl_port, args.usb_ip, 18955)
             except Exception as e:
                 dl_res = {"ok": False, "error": str(e)}
 

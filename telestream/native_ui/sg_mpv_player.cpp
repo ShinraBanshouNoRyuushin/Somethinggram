@@ -253,6 +253,10 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 	_handle = ctx;
 
 	// Attach native Win32 child HWND for zero-ANGLE direct rendering
+	const QByteArray envVo = qgetenv("SG_MPV_VO").trimmed();
+	if (!envVo.isEmpty()) {
+		_vo = QString::fromUtf8(envVo);
+	}
 	setOptionStr("wid", QByteArray::number(static_cast<qulonglong>(windowId)).constData());
 	setOptionStr("vo", _vo.toUtf8().constData());
 	setOptionStr("hwdec", _hwdec.toUtf8().constData());

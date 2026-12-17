@@ -1601,6 +1601,21 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 				}
 			}, Qt::QueuedConnection);
 		});
+	// v5.7.2 (#107): Re-assert active Split-NIC SOCKS5 relay after Core::App() finishes loading saved proxy settings
+	QTimer::singleShot(3500, app.get(), [] {
+		const uint16_t activePort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
+		if (activePort != 0) {
+			MTP::ProxyData proxy;
+			proxy.type = MTP::ProxyData::Type::Socks5;
+			proxy.host = u"127.0.0.1"_q;
+			proxy.port = static_cast<uint32>(activePort);
+			Core::App().setCurrentProxy(proxy, MTP::ProxyData::Settings::Enabled);
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "ADAPTER",
+				"Re-asserted Split-NIC MTProto proxy post-boot -> 127.0.0.1:" + std::to_string(activePort)
+				+ " (" + ::TeleStream::TeleStreamRuntime::instance().activeAdapterName() + ")");
+		}
+	});
 	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()
 		|| ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().offline_gui_test_mode) {
 		QTimer::singleShot(1200, app.get(), [] {

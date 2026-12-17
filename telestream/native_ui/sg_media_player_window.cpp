@@ -268,6 +268,8 @@ void SgMediaPlayerWindow::buildUi() {
 	_playlistWidget = new QListWidget(_playlistDrawer);
 	_playlistWidget->setUniformItemSizes(true);
 	_playlistWidget->setAlternatingRowColors(false);
+	_playlistWidget->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	_playlistWidget->setTextElideMode(Qt::ElideRight);
 	plLayout->addWidget(_playlistWidget, 1);
 
 	auto *plRow1 = new QHBoxLayout();
@@ -419,6 +421,10 @@ void SgMediaPlayerWindow::connectPlayerSignals() {
 }
 
 void SgMediaPlayerWindow::applySomethinggramTheme() {
+	setAttribute(Qt::WA_StyledBackground, true);
+	if (_topBar) _topBar->setAttribute(Qt::WA_StyledBackground, true);
+	if (_bottomBar) _bottomBar->setAttribute(Qt::WA_StyledBackground, true);
+	if (_playlistDrawer) _playlistDrawer->setAttribute(Qt::WA_StyledBackground, true);
 	const auto bg = st::windowBg->c;
 	const auto fg = st::windowFg->c;
 	const auto bgOver = st::windowBgOver->c;
@@ -435,9 +441,9 @@ void SgMediaPlayerWindow::applySomethinggramTheme() {
 		"QLabel#sgMpvBadge { font-size: 11px; color: %4; background-color: %3; padding: 2px 8px; border-radius: 9px; }"
 		"QLabel#sgMpvPlaylistHeader { font-size: 13px; font-weight: 600; color: %2; }"
 		"QLabel#sgMpvTime { font-size: 11px; color: %5; }"
-		"QPushButton { background-color: %3; color: %2; border: 1px solid %6; border-radius: 6px; padding: 2px 8px; }"
-		"QPushButton:hover { background-color: %7; border-color: %4; }"
-		"QPushButton:pressed { background-color: %4; color: #ffffff; }"
+		"QPushButton { background-color: %3; color: %2; border: 1px solid %6; border-radius: 6px; padding: 3px 10px; font-weight: 500; }"
+		"QPushButton:hover { background-color: %7; border-color: %4; color: %4; }"
+		"QPushButton:pressed { background-color: %4; color: #ffffff; border-color: %4; }"
 		"QLineEdit { background-color: %3; color: %2; border: 1px solid %6; border-radius: 6px; padding: 4px 8px; }"
 		"QLineEdit:focus { border-color: %4; }"
 		"QListWidget { background-color: %1; border: 1px solid %6; border-radius: 6px; outline: 0; }"

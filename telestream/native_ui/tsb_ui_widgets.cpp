@@ -1322,7 +1322,18 @@ void TsbSpecialMessagesDock::refreshEntries() {
 		r.chatTitle = ToQ(e.chat_title);
 		r.messageId = e.message_id;
 		try {
-			if (!e.chat_id.empty()) r.chatId = std::stoull(e.chat_id);
+			if (!e.chat_id.empty()) {
+				if (e.chat_id[0] == '-') {
+					const int64_t signedId = std::stoll(e.chat_id);
+					if (signedId <= -1000000000000LL) {
+						r.chatId = peerFromChannel(ChannelId(uint64_t(-(signedId + 1000000000000LL)))).value;
+					} else {
+						r.chatId = peerFromChat(ChatId(uint64_t(-signedId))).value;
+					}
+				} else {
+					r.chatId = std::stoull(e.chat_id);
+				}
+			}
 		} catch (...) {
 			r.chatId = 0;
 		}
@@ -1344,8 +1355,8 @@ void TsbSpecialMessagesDock::refreshEntries() {
 				}
 			} else {
 				const uint64_t reqKey = (r.chatId << 24) ^ uint64_t(r.messageId);
-				if (_hydrateRequested.insert(reqKey).second) {
-					if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
+				if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
+					if (_hydrateRequested.insert(reqKey).second) {
 						const auto weakDock = base::make_weak(this);
 						session.api().requestMessageData(peer, MsgId(r.messageId), [weakDock, idx, fid] {
 							if (const auto dock = weakDock.get()) {

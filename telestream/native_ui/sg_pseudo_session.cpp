@@ -44,6 +44,9 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include <QtCore/QDateTime>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
+#include <QtCore/QFileInfo>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
 #include <QtCore/QFile>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
@@ -661,7 +664,7 @@ struct SeededPseudoContext {
 		std::to_string(ctx.mediaVaultPeer->id.value),
 		102,
 		"Somethinggram Media Vault",
-		"4K Streamable Master Clip (127.0.0.1 Zero-Download Range Streaming Ready) #STREAM #4K #LBBDSA");
+		"Fall 2026 Anime Index — Multi-Line Table\n#1 Blue Box Season 2 #F2026AL_01\n#2 4K Streamable Master Clip (127.0.0.1 Zero-Download Range Streaming Ready) #STREAM #4K #LBBDSA");
 	rt.addSpecialMessage(
 		"Audit Bookmark",
 		"#AUDIT",
@@ -896,31 +899,45 @@ void RunExhaustivePseudoSessionAudit(
 			(*receipt)[u"behavioral_playlist_sanitization_verified"_q] = behSanitize;
 			(*receipt)[u"behavioral_stream_dedup_verified"_q] = behDedup;
 			(*receipt)[u"behavioral_token_redaction_verified"_q] = behRedact;
-			const auto parsedM3u = SgMpvPlayer::parseM3uFileOrText(ctx->playlistLocalPath);
+			auto parsedM3u = SgMpvPlayer::parseM3uFileOrText(ctx->playlistLocalPath);
 			const bool behMpvPlaylist = !parsedM3u.isEmpty();
 			const bool behMpvLib = SgMpvPlayer::probeLibraryAvailable();
+			const auto realSampleMp4 = QDir::current().filePath(u"lbbdsa_sample_testsrc2.mp4"_q);
+			if (QFileInfo::exists(realSampleMp4)) {
+				parsedM3u.prepend(MpvPlaylistItem{ realSampleMp4, u"LBBDSA Live Synthetic 6s MP4 (testsrc2)"_q, true, true });
+			}
 			auto *mpvWin = SgMediaPlayerWindow::instance();
 			mpvWin->openPlaylistEntries(parsedM3u, 0, u"LBBDSA Demo Playlist"_q, true);
-			QCoreApplication::processEvents();
-			const auto mpvShotPath = QDir::current().filePath(u"pseudo_09_mpv_player_playlist.png"_q);
-			mpvWin->grab().save(mpvShotPath, "PNG");
-			shots->append(mpvShotPath);
-			mpvWin->hide();
-			(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
-			(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
-			(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
-			(*receipt)[u"screenshots"_q] = *shots;
-			(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist && behMpvLib);
-			const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
-			QFile rf(receiptPath);
-			if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-				rf.write(QJsonDocument(*receipt).toJson(QJsonDocument::Indented));
-				rf.close();
-			}
-			PseudoTrace("audit:step8_receipt_written");
-			::TeleStream::TeleStreamRuntime::instance().hub().log(
-				"INFO",
-				"LBBDSA Exhaustive Pseudo-Session Audit completed 8/8 GUI & programmatic stages and wrote lbbdsa_pseudo_session_receipt.json.");
+			QTimer::singleShot(2000, mpvWin, [mpvWin, receipt, shots, behSpecialContent, behSanitize, behDedup, behRedact, behAdapter, behMpvPlaylist, behMpvLib] {
+				const auto mpvShotPath = QDir::current().filePath(u"pseudo_09_mpv_player_playlist.png"_q);
+				if (auto *scr = QGuiApplication::primaryScreen()) {
+					const auto g = mpvWin->frameGeometry();
+					scr->grabWindow(0, g.x(), g.y(), g.width(), g.height()).save(mpvShotPath, "PNG");
+				} else {
+					mpvWin->grab().save(mpvShotPath, "PNG");
+				}
+				const double mpvPos = mpvWin->player() ? mpvWin->player()->position() : 0.0;
+				const double mpvDur = mpvWin->player() ? mpvWin->player()->duration() : 0.0;
+				shots->append(mpvShotPath);
+				mpvWin->hide();
+				(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
+				(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
+				(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
+				(*receipt)[u"behavioral_mpv_time_pos"_q] = mpvPos;
+				(*receipt)[u"behavioral_mpv_duration"_q] = mpvDur;
+				(*receipt)[u"screenshots"_q] = *shots;
+				(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist && behMpvLib);
+				const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
+				QFile rf(receiptPath);
+				if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+					rf.write(QJsonDocument(*receipt).toJson(QJsonDocument::Indented));
+					rf.close();
+				}
+				PseudoTrace("audit:step8_receipt_written");
+				::TeleStream::TeleStreamRuntime::instance().hub().log(
+					"INFO",
+					"LBBDSA Exhaustive Pseudo-Session Audit completed 8/8 GUI & programmatic stages and wrote lbbdsa_pseudo_session_receipt.json.");
+			});
 		});
 	});
 }
