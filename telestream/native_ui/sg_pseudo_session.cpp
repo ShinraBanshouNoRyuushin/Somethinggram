@@ -15,6 +15,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
     7-Section Native Engine Settings Panel, About Somethinggram Modal, Crash-Resume Ledger.
 */
 #include "settings/sections/sg_pseudo_session.h"
+#include "settings/sections/sg_media_player_window.h"
 #include "settings/sections/settings_telestream.h"
 #include "settings/sections/tsb_ui_widgets.h"
 
@@ -894,9 +895,18 @@ void RunExhaustivePseudoSessionAudit(
 			(*receipt)[u"behavioral_playlist_sanitization_verified"_q] = behSanitize;
 			(*receipt)[u"behavioral_stream_dedup_verified"_q] = behDedup;
 			(*receipt)[u"behavioral_token_redaction_verified"_q] = behRedact;
+			const auto parsedM3u = SgMpvPlayer::parseM3uFileOrText(ctx->playlistLocalPath);
+			const bool behMpvPlaylist = !parsedM3u.isEmpty();
+			const bool behMpvLib = SgMpvPlayer::probeLibraryAvailable();
+			auto *mpvWin = SgMediaPlayerWindow::instance();
+			mpvWin->openPlaylistEntries(parsedM3u, 0, u"LBBDSA Demo Playlist"_q, true);
+			shots->append(SaveWindowShot(window, u"pseudo_09_mpv_player_playlist.png"_q));
+			mpvWin->hide();
 			(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
+			(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
+			(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
 			(*receipt)[u"screenshots"_q] = *shots;
-			(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter);
+			(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist);
 			const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
 			QFile rf(receiptPath);
 			if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

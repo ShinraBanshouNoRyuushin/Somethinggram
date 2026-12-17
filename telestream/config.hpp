@@ -167,6 +167,13 @@ struct RuntimeSettings {
     bool local_server_enabled = true;        // v4.48.5 Issue #45: Hardened loopback-only read-only Streaming Media Server ON by default (127.0.0.1 only; zero auth/token/config/WS exposure)
     bool mtu_auto_fix_enabled = false;       // Smart MTU guard for download adapter (only applies if MTU != target)
     bool offline_gui_test_mode = false;      // v5.6.1 #94: No-Login Offline GUI & Feature Test Mode (Pseudo-Session)
+    bool mpv_internal_player_enabled = true; // v5.7.0: Embedded libmpv internal media player
+    std::string mpv_vo = "gpu-next";         // v5.7.0: libmpv video output (gpu-next|gpu|d3d11)
+    std::string mpv_hwdec = "d3d11va-copy";  // v5.7.0: libmpv hardware decode (d3d11va-copy|d3d11va|auto|no)
+    bool mpv_hdr_tonemap = true;             // v5.7.0: libplacebo HDR10/HLG-to-SDR tone-mapping
+    std::string mpv_shader_preset = "none";  // v5.7.0: GLSL preset (none|deband|anime4k-fast|anime4k-hq)
+    bool mpv_auto_advance = true;            // v5.7.0: Auto-advance playlist queue
+    bool mpv_remember_position = true;       // v5.7.0: Persist sanitized resume positions
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
     std::string log_level = "INFO"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
@@ -304,6 +311,13 @@ struct RuntimeSettings {
             {"local_server_enabled", local_server_enabled},
             {"mtu_auto_fix_enabled", mtu_auto_fix_enabled},
             {"offline_gui_test_mode", offline_gui_test_mode},
+            {"mpv_internal_player_enabled", mpv_internal_player_enabled},
+            {"mpv_vo", mpv_vo},
+            {"mpv_hwdec", mpv_hwdec},
+            {"mpv_hdr_tonemap", mpv_hdr_tonemap},
+            {"mpv_shader_preset", mpv_shader_preset},
+            {"mpv_auto_advance", mpv_auto_advance},
+            {"mpv_remember_position", mpv_remember_position},
             {"mtu_target_value", mtu_target_value},
             {"mtu_check_interval_sec", mtu_check_interval_sec},
             {"log_level", log_level},
@@ -396,6 +410,20 @@ struct RuntimeSettings {
             base.mtu_auto_fix_enabled = j["mtu_auto_fix_enabled"].get<bool>();
         if (j.contains("offline_gui_test_mode") && j["offline_gui_test_mode"].is_boolean())
             base.offline_gui_test_mode = j["offline_gui_test_mode"].get<bool>();
+        if (j.contains("mpv_internal_player_enabled") && j["mpv_internal_player_enabled"].is_boolean())
+            base.mpv_internal_player_enabled = j["mpv_internal_player_enabled"].get<bool>();
+        if (j.contains("mpv_vo") && j["mpv_vo"].is_string())
+            base.mpv_vo = j["mpv_vo"].get<std::string>();
+        if (j.contains("mpv_hwdec") && j["mpv_hwdec"].is_string())
+            base.mpv_hwdec = j["mpv_hwdec"].get<std::string>();
+        if (j.contains("mpv_hdr_tonemap") && j["mpv_hdr_tonemap"].is_boolean())
+            base.mpv_hdr_tonemap = j["mpv_hdr_tonemap"].get<bool>();
+        if (j.contains("mpv_shader_preset") && j["mpv_shader_preset"].is_string())
+            base.mpv_shader_preset = j["mpv_shader_preset"].get<std::string>();
+        if (j.contains("mpv_auto_advance") && j["mpv_auto_advance"].is_boolean())
+            base.mpv_auto_advance = j["mpv_auto_advance"].get<bool>();
+        if (j.contains("mpv_remember_position") && j["mpv_remember_position"].is_boolean())
+            base.mpv_remember_position = j["mpv_remember_position"].get<bool>();
         if (j.contains("mtu_target_value") && j["mtu_target_value"].is_number())
             base.mtu_target_value = std::clamp(j["mtu_target_value"].get<int>(), 576, 1500);
         if (j.contains("mtu_check_interval_sec") && j["mtu_check_interval_sec"].is_number())

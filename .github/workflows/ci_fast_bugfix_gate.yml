@@ -154,7 +154,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "[OK] Hydrated & configured for Ultrafast Bug-Fix Gate"
 
-      - name: Restore Read-Only Upstream Codegen Cache (Zero Telegram .obj Caching)
+      - name: Restore Read-Only Upstream Codegen Cache (Zero Somethinggram .obj Caching)
         id: codegen_cache
         uses: actions/cache/restore@v6
         with:
@@ -224,6 +224,8 @@ jobs:
             'SourceFiles/settings/sections/settings_telestream.cpp.obj',
             'SourceFiles/settings/sections/tsb_ui_widgets.cpp.obj',
             'SourceFiles/settings/sections/sg_pseudo_session.cpp.obj',
+            'SourceFiles/settings/sections/sg_mpv_player.cpp.obj',
+            'SourceFiles/settings/sections/sg_media_player_window.cpp.obj',
             'SourceFiles/main/main_account.cpp.obj',
             'SourceFiles/dialogs/dialogs_widget.cpp.obj',
             'SourceFiles/dialogs/dialogs_inner_widget.cpp.obj',

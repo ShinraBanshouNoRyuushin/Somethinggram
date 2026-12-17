@@ -7,6 +7,7 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include "settings/sections/settings_telestream.h"
 #include "settings/sections/tsb_ui_widgets.h"
 #include "settings/sections/sg_pseudo_session.h"
+#include "settings/sections/sg_media_player_window.h"
 
 #include "core/application.h"
 #include "core/core_settings.h"
@@ -1182,6 +1183,74 @@ void FillTeleStreamContent(
 	)->setClickedCallback([=] {
 		window->showToast(u"Launching No-Login Offline GUI & Feature Test Mode..."_q);
 		StartLbbdsaPseudoSession(window);
+	});
+
+	Ui::AddSkip(container);
+	Ui::AddDivider(container);
+	Ui::AddSkip(container);
+	Ui::AddSubsectionTitle(container, rpl::single(u"Internal Media Player (libmpv — gpu-next + libass)"_q));
+
+	AddButtonWithIcon(
+		container, rpl::single(u"Use Internal libmpv Player (Single Files & Playlists)"_q),
+		st::settingsButton, { &st::menuIconVideoChat }
+	)->toggleOn(rpl::single(rs.mpv_internal_player_enabled)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.mpv_internal_player_enabled = enabled;
+		SaveRuntimeWithToast(window, next, enabled
+			? u"Internal libmpv player enabled"_q
+			: u"Internal libmpv player disabled (fallback to built-in Qt)"_q);
+	}, container->lifetime());
+
+	AddButtonWithIcon(
+		container, rpl::single(u"HDR10/HLG Tone-Mapping (libplacebo)"_q),
+		st::settingsButton, { &st::menuIconSettings }
+	)->toggleOn(rpl::single(rs.mpv_hdr_tonemap)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.mpv_hdr_tonemap = enabled;
+		SaveRuntimeWithToast(window, next, enabled
+			? u"HDR tone-mapping enabled"_q
+			: u"HDR tone-mapping disabled"_q);
+	}, container->lifetime());
+
+	AddButtonWithIcon(
+		container, rpl::single(u"Auto-Advance Playlist Queue"_q),
+		st::settingsButton, { &st::menuIconSettings }
+	)->toggleOn(rpl::single(rs.mpv_auto_advance)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.mpv_auto_advance = enabled;
+		SaveRuntimeWithToast(window, next, enabled
+			? u"Playlist auto-advance enabled"_q
+			: u"Playlist auto-advance disabled"_q);
+	}, container->lifetime());
+
+	AddButtonWithIcon(
+		container, rpl::single(u"Remember Playback Position (Resume Memory)"_q),
+		st::settingsButton, { &st::menuIconSettings }
+	)->toggleOn(rpl::single(rs.mpv_remember_position)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.mpv_remember_position = enabled;
+		SaveRuntimeWithToast(window, next, enabled
+			? u"Playback resume memory enabled"_q
+			: u"Playback resume memory disabled"_q);
+	}, container->lifetime());
+
+	AddButtonWithIcon(
+		container, rpl::single(u"Open Somethinggram Media Player Window (libmpv)"_q),
+		st::settingsButton, { &st::menuIconVideoChat }
+	)->setClickedCallback([=] {
+		auto *p = SgMediaPlayerWindow::instance();
+		p->setPlaylistDrawerVisible(true);
+		p->show();
+		p->raise();
+		p->activateWindow();
 	});
 
 	const auto addChoiceInt = [&](const QString &title, int initialVal, const std::vector<int> &vals, const QString &suffix, std::function<void(int)> onApply) {
