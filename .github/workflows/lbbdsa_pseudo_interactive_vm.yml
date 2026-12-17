@@ -16,6 +16,16 @@ on:
           - before_fix
           - after_fix
 
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+  SG_OUTDIR: lbbdsa_vm_evidence
+
 jobs:
   pseudo-interactive-vm-lbbdsa:
     name: Live Windows VM LBBDSA (${{ inputs.release_tag }} / ${{ inputs.mode }})
@@ -23,8 +33,21 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: Checkout Somethinggram Repo
-        uses: actions/checkout@v4
+      - name: Checkout Somethinggram Repo (Node 24 + SHA-256 native)
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12 (Node 24 native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Windows VM Disk Guard on C:\ (>= 20 GB)
+        shell: pwsh
+        run: |
+          if (Test-Path scripts/ci_win_disk_guard.ps1) {
+            pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 20 -CriticalMinGb 10
+          }
+          New-Item -ItemType Directory -Force -Path "$env:SG_OUTDIR" | Out-Null
 
       - name: Enforce Maximum VM Display Resolution (1920x1080)
         shell: pwsh
@@ -39,6 +62,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ inputs.release_tag }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $workDir = Join-Path $env:RUNNER_TEMP 'sg_vm_target'
           if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
           New-Item -ItemType Directory -Force -Path $workDir | Out-Null
@@ -61,18 +85,18 @@ jobs:
       - name: Run Pseudo-Interactive Live Windows VM LBBDSA (Real Mouse/Keyboard + MP4 + Dual Virtual NICs)
         shell: pwsh
         run: |
-          $outDir = Join-Path $env:RUNNER_TEMP 'lbbdsa_vm_evidence'
-          "SG_OUTDIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          $absOut = (Resolve-Path "$env:SG_OUTDIR").Path
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/lbbdsa_pseudo_interactive_vm.ps1 `
             -ExePath "$env:SG_EXE" `
             -WorkDir "$env:SG_WORKDIR" `
-            -OutDir "$outDir" `
+            -OutDir "$absOut" `
             -Mode "${{ inputs.mode }}"
 
       - name: Upload 100% Live VM Evidence (PNGs + MP4s + Defect Ledger + Logs)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lbbdsa-live-vm-evidence-${{ inputs.mode }}-${{ inputs.release_tag }}
-          path: ${{ env.SG_OUTDIR }}
+          path: lbbdsa_vm_evidence/
+          if-no-files-found: warn
           retention-days: 14
