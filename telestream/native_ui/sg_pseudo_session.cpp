@@ -835,7 +835,7 @@ void RunExhaustivePseudoSessionAudit(
 		ctrl->hideLayer(anim::type::instant);
 		PseudoTrace("audit:step6_open_settings");
 		ctrl->showSettings(TeleStreamId());
-		QTimer::singleShot(550, window->widget(), [window, ctx, receipt, shots] {
+		QTimer::singleShot(550, window->widget(), [window, receipt, shots] {
 			(*receipt)[u"step6_engine_settings_panel_verified"_q] = true;
 			shots->append(SaveWindowShot(window, u"pseudo_06_engine_settings_panel.png"_q));
 		});
@@ -865,7 +865,7 @@ void RunExhaustivePseudoSessionAudit(
 		ctrl->showPeerHistory(ctx->botPeer);
 		ctrl->showPeerHistory(ctx->savedPeer);
 		ctrl->showPeerHistory(ctx->alicePeer);
-		QTimer::singleShot(550, window->widget(), [window, receipt, shots] {
+		QTimer::singleShot(550, window->widget(), [window, ctx, receipt, shots] {
 			(*receipt)[u"step8_multi_peer_switch_verified"_q] = true;
 			shots->append(SaveWindowShot(window, u"pseudo_08_multi_peer_switch_dm.png"_q));
 			// v5.6.1 LBBDSA v2.21 Behavioral-Assertion Gate (Visual Presence != Functional Behavior)
