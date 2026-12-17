@@ -24,6 +24,7 @@
 #include "tsb_runtime.hpp"
 
 #include <algorithm>
+#include <regex>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -76,12 +77,29 @@ std::string urlEncodeFilename(const std::string& raw) {
     return out.empty() ? std::string("media") : out;
 }
 
-std::string sanitizePlaylistDisplayName(std::string name) {
-    for (char& c : name) {
-        if (c == '\r' || c == '\n' || c == ',') c = ' ';
+int hexValLocal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string urlDecodeSegment(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int h1 = hexValLocal(s[i + 1]);
+            int h2 = hexValLocal(s[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                out.push_back(static_cast<char>((h1 << 4) | h2));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
     }
-    name = tsb::trim_copy(name);
-    return name.empty() ? std::string("Telegram Media") : name;
+    return out;
 }
 
 int64_t nowEpochMs() {
@@ -229,6 +247,118 @@ std::string TeleStreamRuntime::sessionToken() const {
     return session_token_;
 }
 
+void TeleStreamRuntime::setProxyApplyCallback(ProxyApplyCallback cb) {
+    bool active = false;
+    uint16_t port = 0;
+    std::string name;
+    {
+        std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+        proxy_apply_cb_ = std::move(cb);
+        port = active_adapter_port_;
+        name = active_adapter_name_;
+        active = (port != 0);
+    }
+    if (active) {
+        ProxyApplyCallback copy;
+        {
+            std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+            copy = proxy_apply_cb_;
+        }
+        if (copy) copy(true, port, name);
+    }
+}
+
+uint16_t TeleStreamRuntime::activeAdapterProxyPort() const {
+    std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+    return active_adapter_port_;
+}
+
+std::string TeleStreamRuntime::activeAdapterName() const {
+    std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+    return active_adapter_name_;
+}
+
+std::string TeleStreamRuntime::urlEncodePathSegment(const std::string& seg) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(seg.size() * 3 / 2 + 8);
+    for (unsigned char c : seg) {
+        const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out.empty() ? std::string("media") : out;
+}
+
+std::string TeleStreamRuntime::sanitizePlaylistStreamUrl(const std::string& raw_url) {
+    std::string url = tsb::trim_copy(raw_url);
+    if (url.empty()) return url;
+    std::string query;
+    const size_t qpos = url.find('?');
+    if (qpos != std::string::npos) {
+        query = url.substr(qpos);
+        url = url.substr(0, qpos);
+    }
+    const size_t slash = url.rfind('/');
+    if (slash == std::string::npos || slash + 1 >= url.size()) return url + query;
+    const std::string prefix = url.substr(0, slash + 1);
+    const std::string leaf = url.substr(slash + 1);
+    const std::string decoded = urlDecodeSegment(leaf);
+    return prefix + urlEncodePathSegment(decoded) + query;
+}
+
+std::string TeleStreamRuntime::sanitizePlaylistDisplayName(const std::string& caption, const std::string& fallback_filename) {
+    auto clean_one = [](std::string s) -> std::string {
+        try {
+            static const std::regex tg_link_re(
+                R"((?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>()\[\]"']*)",
+                std::regex::icase);
+            s = std::regex_replace(s, tg_link_re, " ");
+            static const std::regex empty_parens_re(R"(\(\s*\)|\[\s*\])");
+            s = std::regex_replace(s, empty_parens_re, " ");
+        } catch (...) {}
+        for (char& c : s) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20 || uc == 0x7F) c = ' ';
+        }
+        std::string collapsed;
+        collapsed.reserve(s.size());
+        bool prev_space = true;
+        for (char c : s) {
+            if (c == ' ' || c == '\t') {
+                if (!prev_space) { collapsed.push_back(' '); prev_space = true; }
+            } else {
+                collapsed.push_back(c);
+                prev_space = false;
+            }
+        }
+        while (!collapsed.empty() && (collapsed.front() == ' ' || collapsed.front() == '|' || collapsed.front() == '-' || collapsed.front() == ':' || collapsed.front() == ','))
+            collapsed.erase(collapsed.begin());
+        while (!collapsed.empty() && (collapsed.back() == ' ' || collapsed.back() == '|' || collapsed.back() == '-' || collapsed.back() == ':' || collapsed.back() == ','))
+            collapsed.pop_back();
+        if (collapsed.size() > 220) collapsed.resize(220);
+        return collapsed;
+    };
+    std::string out = clean_one(caption);
+    if (out.empty()) out = clean_one(fallback_filename);
+    if (out.empty()) out = "Stream";
+    return out;
+}
+
+std::string TeleStreamRuntime::redactUrlToken(const std::string& url) {
+    const size_t pos = url.find("token=");
+    if (pos == std::string::npos) return url;
+    size_t end = url.find('&', pos);
+    if (end == std::string::npos) end = url.size();
+    return url.substr(0, pos + 6) + "<redacted>" + url.substr(end);
+}
+
 bool TeleStreamRuntime::applyNetworkRouting() {
     auto rs = cfg_.get_runtime();
     auto ifaces = tsb::scan_network_interfaces();
@@ -237,18 +367,62 @@ bool TeleStreamRuntime::applyNetworkRouting() {
 
     bool ok = true;
     auto log_cb = [this](const std::string& lv, const std::string& msg) {
-        hub_.log(lv, msg);
+        hub_.log_module(lv, "ADAPTER", msg);
     };
 
+    std::string resolved_up;
+    std::string resolved_dl;
     if (!rs.net_iface_upload.empty() && rs.net_iface_upload != "auto") {
         if (const auto* up = tsb::resolve_interface_for_direction(ifaces, rs.net_iface_upload)) {
-            ok = upload_proxy_.start(*up, log_cb) && ok;
+            if (upload_proxy_.start(*up, log_cb)) {
+                resolved_up = up->name + " (" + up->ipv4 + ") -> 127.0.0.1:" + std::to_string(upload_proxy_.port());
+            } else {
+                ok = false;
+                hub_.log_module("WARN", "ADAPTER", "Failed to start Upload SOCKS5 relay for adapter: " + rs.net_iface_upload);
+            }
+        } else {
+            ok = false;
+            hub_.log_module("WARN", "ADAPTER", "Configured Upload adapter not found/down: " + rs.net_iface_upload);
         }
     }
     if (!rs.net_iface_download.empty() && rs.net_iface_download != "auto") {
         if (const auto* dl = tsb::resolve_interface_for_direction(ifaces, rs.net_iface_download)) {
-            ok = download_proxy_.start(*dl, log_cb) && ok;
+            if (download_proxy_.start(*dl, log_cb)) {
+                resolved_dl = dl->name + " (" + dl->ipv4 + ") -> 127.0.0.1:" + std::to_string(download_proxy_.port());
+            } else {
+                ok = false;
+                hub_.log_module("WARN", "ADAPTER", "Failed to start Download SOCKS5 relay for adapter: " + rs.net_iface_download);
+            }
+        } else {
+            ok = false;
+            hub_.log_module("WARN", "ADAPTER", "Configured Download adapter not found/down: " + rs.net_iface_download);
         }
+    }
+
+    uint16_t chosen_port = 0;
+    std::string chosen_name = "auto";
+    if (download_proxy_.is_running()) {
+        chosen_port = download_proxy_.port();
+        chosen_name = rs.net_iface_download;
+    } else if (upload_proxy_.is_running()) {
+        chosen_port = upload_proxy_.port();
+        chosen_name = rs.net_iface_upload;
+    }
+
+    ProxyApplyCallback cb_copy;
+    {
+        std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+        active_adapter_port_ = chosen_port;
+        active_adapter_name_ = chosen_name;
+        cb_copy = proxy_apply_cb_;
+    }
+    if (chosen_port != 0) {
+        hub_.log_module("INFO", "ADAPTER", "Active Split-NIC MTProto SOCKS5 relay bound: 127.0.0.1:" + std::to_string(chosen_port) + " via " + chosen_name + " [up=" + (resolved_up.empty() ? "auto" : resolved_up) + ", dl=" + (resolved_dl.empty() ? "auto" : resolved_dl) + "]");
+    } else {
+        hub_.log_module("INFO", "ADAPTER", "Split-NIC routing set to System Default (auto) — no local SOCKS5 relay active.");
+    }
+    if (cb_copy) {
+        cb_copy(chosen_port != 0, chosen_port, chosen_name);
     }
     return ok;
 }
@@ -978,9 +1152,23 @@ size_t TeleStreamRuntime::evictExpiredStreamCaches() {
     auto rs = cfg_.get_runtime();
     int max_age_sec = std::clamp(rs.stream_max_cache_seconds, 60, 86400);
     std::error_code ec;
+    // v5.6.1 (#101): Evict idle in-memory stream_targets_ past TTL so map stays bounded
+    {
+        const int64_t now_ms = nowEpochMs();
+        const int64_t ttl_ms = static_cast<int64_t>(std::max(3600, max_age_sec)) * 1000LL;
+        std::lock_guard<std::mutex> lk(stream_mu_);
+        for (auto it = stream_targets_.begin(); it != stream_targets_.end(); ) {
+            if (it->second.last_access_ms > 0 && (now_ms - it->second.last_access_ms) > ttl_ms) {
+                it = stream_targets_.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+    }
     fs::path dir = fs::path("tsb_stream_cache");
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
-        return 0;
+        return removed;
     }
     auto now_ft = fs::file_time_type::clock::now();
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
@@ -1166,17 +1354,33 @@ std::string TeleStreamRuntime::registerStreamFile(const std::string& abs_path, c
         ? std::filesystem::file_size(tsb::utf8_to_fs_path(abs_path), ec)
         : 0;
     std::string mime = guessMimeType(abs_path.empty() ? display_name : abs_path);
+    const std::string dedup_key = "local:" + abs_path;
+    const int64_t now_ms = nowEpochMs();
     uint64_t id = 0;
+    bool reused = false;
     {
         std::lock_guard<std::mutex> lk(stream_mu_);
-        id = next_stream_id_++;
-        stream_targets_[id] = StreamTarget{id, abs_path, display_name, sz, mime, nullptr};
+        for (auto& [eid, tgt] : stream_targets_) {
+            if (!tgt.dedup_key.empty() && tgt.dedup_key == dedup_key) {
+                id = eid;
+                tgt.total_size = sz;
+                tgt.last_access_ms = now_ms;
+                reused = true;
+                break;
+            }
+        }
+        if (!reused) {
+            id = next_stream_id_++;
+            stream_targets_[id] = StreamTarget{id, abs_path, display_name, sz, mime, nullptr, dedup_key, now_ms};
+        }
     }
     int port = loopbackPort();
     std::string tok = sessionToken();
-    hub_.log_module("INFO", "STREAM", "Registered local loopback stream #" + std::to_string(id) + ": " + display_name);
-    hub_.io_trace("register", "loopback_stream", display_name, static_cast<int64_t>(sz), {{"id", id}, {"port", port}, {"mode", "local"}});
-    return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "/" + urlEncodeFilename(display_name) + "?token=" + tok;
+    if (!reused) {
+        hub_.log_module("INFO", "STREAM", "Registered local loopback stream #" + std::to_string(id) + ": " + display_name);
+        hub_.io_trace("register", "loopback_stream", display_name, static_cast<int64_t>(sz), {{"id", id}, {"port", port}, {"mode", "local"}});
+    }
+    return sanitizePlaylistStreamUrl("http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "/" + urlEncodePathSegment(display_name) + "?token=" + tok);
 }
 
 std::string TeleStreamRuntime::registerCloudStreamTarget(
@@ -1188,17 +1392,33 @@ std::string TeleStreamRuntime::registerCloudStreamTarget(
         startLoopbackServer();
     }
     std::string mime = mime_type.empty() ? guessMimeType(display_name) : mime_type;
+    const std::string dedup_key = "cloud:" + display_name + ":" + std::to_string(total_size);
+    const int64_t now_ms = nowEpochMs();
     uint64_t id = 0;
+    bool reused = false;
     {
         std::lock_guard<std::mutex> lk(stream_mu_);
-        id = next_stream_id_++;
-        stream_targets_[id] = StreamTarget{id, "", display_name, total_size, mime, std::move(fetcher)};
+        for (auto& [eid, tgt] : stream_targets_) {
+            if (!tgt.dedup_key.empty() && tgt.dedup_key == dedup_key) {
+                id = eid;
+                tgt.chunk_fetcher = std::move(fetcher);
+                tgt.last_access_ms = now_ms;
+                reused = true;
+                break;
+            }
+        }
+        if (!reused) {
+            id = next_stream_id_++;
+            stream_targets_[id] = StreamTarget{id, "", display_name, total_size, mime, std::move(fetcher), dedup_key, now_ms};
+        }
     }
     int port = loopbackPort();
     std::string tok = sessionToken();
-    hub_.log_module("INFO", "STREAM", "Registered on-demand cloud stream #" + std::to_string(id) + ": " + display_name + " (" + tsb::ConsoleHub::format_bytes(total_size) + ")");
-    hub_.io_trace("register", "cloud_stream", display_name, static_cast<int64_t>(total_size), {{"id", id}, {"port", port}, {"mode", "cloud"}});
-    return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "/" + urlEncodeFilename(display_name) + "?token=" + tok;
+    if (!reused) {
+        hub_.log_module("INFO", "STREAM", "Registered on-demand cloud stream #" + std::to_string(id) + ": " + display_name + " (" + tsb::ConsoleHub::format_bytes(total_size) + ")");
+        hub_.io_trace("register", "cloud_stream", display_name, static_cast<int64_t>(total_size), {{"id", id}, {"port", port}, {"mode", "cloud"}});
+    }
+    return sanitizePlaylistStreamUrl("http://127.0.0.1:" + std::to_string(port) + "/stream/" + std::to_string(id) + "/" + urlEncodePathSegment(display_name) + "?token=" + tok);
 }
 
 PlaylistResult TeleStreamRuntime::createLivestreamPlaylistFromUrls(
@@ -1219,7 +1439,9 @@ PlaylistResult TeleStreamRuntime::createLivestreamPlaylistFromUrls(
     ofs << "#EXTM3U\n";
     for (const auto& [url, raw_name] : url_and_names) {
         if (url.empty()) continue;
-        ofs << "#EXTINF:-1," << sanitizePlaylistDisplayName(raw_name) << "\n" << url << "\n";
+        const std::string safe_url = sanitizePlaylistStreamUrl(url);
+        const std::string safe_name = sanitizePlaylistDisplayName(raw_name);
+        ofs << "#EXTINF:-1," << safe_name << "\n" << safe_url << "\n";
         ++res.item_count;
     }
     ofs.flush();
@@ -1227,9 +1449,9 @@ PlaylistResult TeleStreamRuntime::createLivestreamPlaylistFromUrls(
     if (res.item_count == 0) return res;
 
     res.local_path = tsb::fs_path_to_utf8(pl_path);
-    res.playlist_url = "http://127.0.0.1:" + std::to_string(loopbackPort())
-        + "/playlist/" + pl_filename + "?token=" + sessionToken();
-    hub_.log_module("INFO", "PLAYLIST", "Created Livestream M3U8 playlist (" + std::to_string(res.item_count) + " items): " + res.playlist_url);
+    res.playlist_url = sanitizePlaylistStreamUrl("http://127.0.0.1:" + std::to_string(loopbackPort())
+        + "/playlist/" + pl_filename + "?token=" + sessionToken());
+    hub_.log_module("INFO", "PLAYLIST", "Created Livestream M3U8 playlist (" + std::to_string(res.item_count) + " items): " + redactUrlToken(res.playlist_url));
     return res;
 }
 
@@ -1456,6 +1678,7 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                 ::closesocket(cs);
                 return;
             }
+            it->second.last_access_ms = nowEpochMs();
             st = it->second;
         }
 

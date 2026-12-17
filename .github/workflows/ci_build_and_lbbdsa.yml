@@ -1,10 +1,8 @@
 name: Somethinggram CI, Security Audit & LBBDSA (Win64)
 
 on:
-  push:
-    branches: [Master]
-  pull_request:
-    branches: [Master]
+  # Dedicated Full Hardened Release + LBBDSA v2.21 workflow.
+  # Triggered ONLY after ci_fast_bugfix_gate.yml confirms 100% cl.exe + link.exe parity.
   workflow_dispatch:
     inputs:
       checkpoint_interval_minutes:
@@ -24,7 +22,7 @@ permissions:
   checks: read
 
 concurrency:
-  group: telestream-client-${{ github.ref }}
+  group: somethinggram-full-release-${{ github.ref }}
   cancel-in-progress: true
 
 env:

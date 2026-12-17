@@ -572,8 +572,10 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\t\t\t\tif (const auto doc = media->document()) {\n'
             '\t\t\t\t\t\t\tconst auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);\n'
             '\t\t\t\t\t\t\tif (!u.isEmpty()) {\n'
-            '\t\t\t\t\t\t\t\tconst auto nm = doc->filename().isEmpty() ? m->originalText().text.simplified().left(48) : doc->filename();\n'
-            '\t\t\t\t\t\t\t\tentries.emplace_back(u.toUtf8().toStdString(), (nm.isEmpty() ? u"Telegram Media"_q : nm).toUtf8().toStdString());\n'
+            '\t\t\t\t\t\t\t\tconst auto safeName = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(\n'
+            '\t\t\t\t\t\t\t\t\tm->originalText().text.toUtf8().toStdString(),\n'
+            '\t\t\t\t\t\t\t\t\tdoc->filename().toUtf8().toStdString());\n'
+            '\t\t\t\t\t\t\t\tentries.emplace_back(u.toUtf8().toStdString(), safeName);\n'
             '\t\t\t\t\t\t\t\tif (firstMediaId.msg == 0) firstMediaId = si.msgId;\n'
             '\t\t\t\t\t\t\t}\n'
             '\t\t\t\t\t\t}\n'
@@ -909,6 +911,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\t\tcontroller()->searchMessages(q, Dialogs::Key());\n'
             '\t\t\t\treturn;\n'
             '\t\t\t}\n'
+            '\t\t\tif (_inner) _inner->reapplyTsbSearchFilters();\n'
             '\t\t\tapplySearchUpdate();\n'
             '\t\t});\n'
             '\t\t_tsbSearchFilterStrip->show();\n'
@@ -958,17 +961,44 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         dw_cpp.write_text(dwctxt, encoding='utf-8')
         print('[OK] Wired native TSB Search Filter Strip + Special Messages Dock into dialogs_widget.cpp')
 
-    # 8b. Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp — enforce Aa (case-sensitive) & All/Media/Text/Other search filters
+    # 8b. Telegram/SourceFiles/dialogs/dialogs_inner_widget.h & .cpp — live Aa & All/Media/Text/Other search filtering + instant re-filter (#97)
+    di_h = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'dialogs' / 'dialogs_inner_widget.h'
+    dihtxt = di_h.read_text(encoding='utf-8')
+    if 'reapplyTsbSearchFilters' not in dihtxt:
+        dih_pub = '\tvoid clearSearchResults(bool alsoPeerSearchResults = true);'
+        dih_priv = '\tstd::vector<std::unique_ptr<FakeRow>> _searchResults;'
+        assert dih_pub in dihtxt and dih_priv in dihtxt, 'Missing anchors in dialogs_inner_widget.h'
+        dihtxt = dihtxt.replace(
+            dih_pub,
+            dih_pub + '\npublic:\n\tvoid reapplyTsbSearchFilters();\nprivate:', 1)
+        dihtxt = dihtxt.replace(
+            dih_priv,
+            dih_priv + '\n\tstd::vector<not_null<HistoryItem*>> _tsbRawSearchMessages;\n\tbool _tsbLastSearchToPreview = false;\n\tKey _tsbLastSearchKey;\n\tbool _tsbLastSearchUniquePeers = false;', 1)
+        di_h.write_text(dihtxt, encoding='utf-8')
+        print('[OK] Added reapplyTsbSearchFilters() to dialogs_inner_widget.h')
+
     di_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'dialogs' / 'dialogs_inner_widget.cpp'
     dictxt = di_cpp.read_text(encoding='utf-8')
     if 'TSB_SEARCH_FILTER_ENFORCE' not in dictxt:
         di_inc = '#include "dialogs/dialogs_inner_widget.h"'
+        di_clear = '\t_searchResults.clear();\n\t_searchedCount = _searchedMigratedCount = 0;'
         di_loop = '\tauto &results = toPreview ? _previewResults : _searchResults;\n\tfor (const auto &item : messages) {'
-        assert di_inc in dictxt and di_loop in dictxt, 'Missing anchors in dialogs_inner_widget.cpp'
+        assert di_inc in dictxt and di_clear in dictxt and di_loop in dictxt, 'Missing anchors in dialogs_inner_widget.cpp'
         dictxt = dictxt.replace(di_inc, di_inc + '\n#include "data/data_document.h"\n#include "telestream/tsb_runtime.hpp"', 1)
+        dictxt = dictxt.replace(
+            di_clear,
+            di_clear + '\n\t_tsbRawSearchMessages.clear();', 1)
         di_filter_code = (
             '\tauto &results = toPreview ? _previewResults : _searchResults;\n'
-            '\t// TSB_SEARCH_FILTER_ENFORCE: live Aa (case-sensitive) + All/Media/Text/Other filtering\n'
+            '\t// TSB_SEARCH_FILTER_ENFORCE: cache raw search items & enforce live Aa + All/Media/Text/Other filtering\n'
+            '\t_tsbLastSearchToPreview = toPreview;\n'
+            '\t_tsbLastSearchKey = key;\n'
+            '\t_tsbLastSearchUniquePeers = uniquePeers;\n'
+            '\tfor (const auto &rawItem : messages) {\n'
+            '\t\tif (std::find(_tsbRawSearchMessages.begin(), _tsbRawSearchMessages.end(), rawItem) == _tsbRawSearchMessages.end()) {\n'
+            '\t\t\t_tsbRawSearchMessages.push_back(rawItem);\n'
+            '\t\t}\n'
+            '\t}\n'
             '\tconst auto tsbFilter = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
             '\tconst auto tsbQueryTrim = _searchState.query.trimmed();\n'
             '\tfor (const auto &item : messages) {\n'
@@ -992,8 +1022,61 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t}'
         )
         dictxt = dictxt.replace(di_loop, di_filter_code, 1)
+        reapply_impl = (
+            'void InnerWidget::reapplyTsbSearchFilters() {\n'
+            '\tif (_tsbRawSearchMessages.empty()) {\n'
+            '\t\treturn;\n'
+            '\t}\n'
+            '\tconst bool toPreview = _tsbLastSearchToPreview;\n'
+            '\tconst auto key = _tsbLastSearchKey;\n'
+            '\tconst bool uniquePeers = _tsbLastSearchUniquePeers;\n'
+            '\tauto &results = toPreview ? _previewResults : _searchResults;\n'
+            '\tresults.clear();\n'
+            '\tconst auto tsbFilter = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
+            '\tconst auto tsbQueryTrim = _searchState.query.trimmed();\n'
+            '\tfor (const auto &item : _tsbRawSearchMessages) {\n'
+            '\t\tif (tsbFilter.type_filter == "Media") {\n'
+            '\t\t\tconst auto m = item->media();\n'
+            '\t\t\tif (!m || (!m->photo() && !m->document())) continue;\n'
+            '\t\t} else if (tsbFilter.type_filter == "Text") {\n'
+            '\t\t\tif (item->media() || item->originalText().text.trimmed().isEmpty()) continue;\n'
+            '\t\t} else if (tsbFilter.type_filter == "Other") {\n'
+            '\t\t\tconst auto m = item->media();\n'
+            '\t\t\tif (!m || m->photo() || m->document()) continue;\n'
+            '\t\t}\n'
+            '\t\tif (tsbFilter.case_sensitive && !tsbQueryTrim.isEmpty()) {\n'
+            '\t\t\tbool matchedCase = item->originalText().text.contains(tsbQueryTrim, Qt::CaseSensitive);\n'
+            '\t\t\tif (!matchedCase && item->media()) {\n'
+            '\t\t\t\tif (const auto doc = item->media()->document()) {\n'
+            '\t\t\t\t\tmatchedCase = doc->filename().contains(tsbQueryTrim, Qt::CaseSensitive);\n'
+            '\t\t\t\t}\n'
+            '\t\t\t}\n'
+            '\t\t\tif (!matchedCase) continue;\n'
+            '\t\t}\n'
+            '\t\tconst auto history = item->history();\n'
+            '\t\tif (toPreview || !uniquePeers || !hasHistoryInResults(history)) {\n'
+            '\t\t\tconst auto index = int(results.size());\n'
+            '\t\t\tconst auto repaint = toPreview\n'
+            '\t\t\t\t? Fn<void()>([=] { repaintPreviewResult(index); })\n'
+            '\t\t\t\t: [=] { repaintSearchResult(index); };\n'
+            '\t\t\tresults.push_back(std::make_unique<FakeRow>(key, item, repaint));\n'
+            '\t\t\ttrackResultsHistory(history);\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\tif (!toPreview) {\n'
+            '\t\t_searchedCount = int(results.size());\n'
+            '\t} else {\n'
+            '\t\t_previewCount = int(results.size());\n'
+            '\t}\n'
+            '\trefresh();\n'
+            '\tupdate();\n'
+            '}\n\n'
+            'void InnerWidget::peerSearchReceived('
+        )
+        assert 'void InnerWidget::peerSearchReceived(' in dictxt, 'Missing peerSearchReceived anchor'
+        dictxt = dictxt.replace('void InnerWidget::peerSearchReceived(', reapply_impl, 1)
         di_cpp.write_text(dictxt, encoding='utf-8')
-        print('[OK] Wired live Aa + All/Media/Text/Other search filtering into dialogs_inner_widget.cpp')
+        print('[OK] Wired live Aa + All/Media/Text/Other search filtering & instant reapplyTsbSearchFilters into dialogs_inner_widget.cpp')
 
     # 9. Telegram/SourceFiles/boxes/about_box.cpp — Somethinggram About Window + Dual Version + GitHub/Releases links
     ab_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'boxes' / 'about_box.cpp'
@@ -1137,6 +1220,18 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
             '#include <QtCore/QtMessageHandler>\n'
             'namespace {\n'
             'void SomethinggramQtLogBridge(QtMsgType type, const QMessageLogContext &ctx, const QString &msg) {\n'
+            '    // v5.6.1 (#99, #103): Rate-limit repetitive Win32 precise-timer downgrade & null-QWindow ANGLE fallback noise\n'
+            '    static std::atomic<uint64_t> s_preciseTimerSuppressed{0};\n'
+            '    if (msg.contains(u"Failed to create a precise timer"_q)) {\n'
+            '        const uint64_t n = s_preciseTimerSuppressed.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+            '        if (n > 1 && (n % 500) != 0) return;\n'
+            '        ::TeleStream::TeleStreamRuntime::instance().hub().log_module("WARN", "QT",\n'
+            '            msg.toUtf8().toStdString() + (n > 1 ? (" (suppressed " + std::to_string(n - 1) + " identical Win32 precise-timer warnings)") : ""));\n'
+            '        return;\n'
+            '    }\n'
+            '    if (msg.contains(u"QObject::connect(QWindow"_q) && msg.contains(u"invalid nullptr parameter"_q)) {\n'
+            '        return;\n'
+            '    }\n'
             '    const char *lv = "INFO";\n'
             '    switch (type) {\n'
             '    case QtDebugMsg: lv = "DEBUG"; break;\n'

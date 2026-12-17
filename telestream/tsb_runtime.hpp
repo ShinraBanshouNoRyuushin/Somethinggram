@@ -78,6 +78,8 @@ struct StreamTarget {
     uint64_t total_size = 0;
     std::string mime_type;
     std::function<std::string(uint64_t offset, size_t length)> chunk_fetcher;
+    std::string dedup_key;
+    int64_t last_access_ms = 0;
 };
 
 struct PlaylistResult {
@@ -139,12 +141,22 @@ public:
     bool isFairShare32MiBEnabled() const noexcept { return fair_share_32mb_.load(std::memory_order_relaxed); }
     void setFairShare32MiBEnabled(bool enabled) noexcept { fair_share_32mb_.store(enabled, std::memory_order_relaxed); }
 
-    // Split-NIC SOCKS5 Adapter Relays
+    // Split-NIC SOCKS5 Adapter Relays + Active MTProto Proxy Binding (#96)
+    using ProxyApplyCallback = std::function<void(bool enabled, uint16_t port, const std::string& iface_name)>;
+    void setProxyApplyCallback(ProxyApplyCallback cb);
     bool applyNetworkRouting();
     bool isUploadProxyRunning() const { return upload_proxy_.is_running(); }
     bool isDownloadProxyRunning() const { return download_proxy_.is_running(); }
     uint16_t uploadProxyPort() const { return upload_proxy_.port(); }
     uint16_t downloadProxyPort() const { return download_proxy_.port(); }
+    uint16_t activeAdapterProxyPort() const;
+    std::string activeAdapterName() const;
+
+    // Legacy v4.48.5 Issue #29 Playlist Sanitization (#98) & Token Redaction (#102)
+    static std::string urlEncodePathSegment(const std::string& seg);
+    static std::string sanitizePlaylistStreamUrl(const std::string& raw_url);
+    static std::string sanitizePlaylistDisplayName(const std::string& caption, const std::string& fallback_filename = "");
+    static std::string redactUrlToken(const std::string& url);
 
     // MTU Guard manual trigger
     tsb::MtuApplyResult applyMtuNow();
@@ -238,6 +250,10 @@ private:
     tsb::AppConfig cfg_;
     tsb::LocalAdapterSocks5Proxy upload_proxy_;
     tsb::LocalAdapterSocks5Proxy download_proxy_;
+    mutable std::mutex proxy_cb_mu_;
+    ProxyApplyCallback proxy_apply_cb_;
+    std::string active_adapter_name_ = "auto";
+    uint16_t active_adapter_port_ = 0;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> show_panel_on_start_{false};
