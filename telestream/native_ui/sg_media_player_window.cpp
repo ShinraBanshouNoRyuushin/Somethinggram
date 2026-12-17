@@ -1,16 +1,18 @@
 #include "settings/sections/sg_media_player_window.h"
 
 #include "core/file_utilities.h"
-#include "styles/style_core.h"
 #include "styles/palette.h"
+#include "styles/style_layers.h"
 #include "telestream/tsb_runtime.hpp"
 
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
+#include <QtGui/QAction>
 #include <QtGui/QCloseEvent>
 #include <QtGui/QColor>
+#include <QtGui/QFont>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QPalette>
 #include <QtWidgets/QApplication>
