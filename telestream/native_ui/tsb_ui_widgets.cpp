@@ -10,6 +10,7 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 - Somethinggram Version & Latest Releases Pop-Up Box
 */
 #include "settings/sections/tsb_ui_widgets.h"
+#include "settings/sections/sg_media_player_window.h"
 #include "settings/sections/settings_telestream.h"
 
 #include "base/weak_ptr.h"
@@ -752,6 +753,18 @@ void ShowLivestreamPlaylistBox(
 		Ui::AddSkip(box->verticalLayout());
 		Ui::AddDivider(box->verticalLayout());
 		Ui::AddSkip(box->verticalLayout());
+
+		AddButtonWithIcon(
+			box->verticalLayout(),
+			rpl::single(u"Open in Somethinggram Player (libmpv)"_q),
+			st::settingsButton,
+			{ &st::menuIconVideoChat }
+		)->setClickedCallback([=] {
+			box->closeBox();
+			const auto target = (!localPath.isEmpty() && QFileInfo::exists(localPath)) ? localPath : playlistUrl;
+			OpenPlaylistInInternalPlayer(target, QString("Livestream Playlist"));
+			controller->showToast(u"Opened playlist in Somethinggram Player (libmpv)"_q);
+		});
 
 		AddButtonWithIcon(
 			box->verticalLayout(),

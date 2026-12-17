@@ -323,7 +323,11 @@ def patch_msvc_hardening(tdesktop_dir: pathlib.Path) -> None:
             + '    settings/sections/tsb_ui_widgets.cpp\n'
             + '    settings/sections/tsb_ui_widgets.h\n'
             + '    settings/sections/sg_pseudo_session.cpp\n'
-            + '    settings/sections/sg_pseudo_session.h\n',
+            + '    settings/sections/sg_pseudo_session.h\n'
+            + '    settings/sections/sg_mpv_player.cpp\n'
+            + '    settings/sections/sg_mpv_player.h\n'
+            + '    settings/sections/sg_media_player_window.cpp\n'
+            + '    settings/sections/sg_media_player_window.h\n',
             1,
         )
         print('[OK] Registered settings/sections/settings_telestream.cpp/.h in Telegram/CMakeLists.txt')
@@ -363,6 +367,10 @@ def stage_telestream_module(tdesktop_dir: pathlib.Path) -> None:
     shutil.copy2(src / 'native_ui' / 'tsb_ui_widgets.cpp', sec_dst / 'tsb_ui_widgets.cpp')
     shutil.copy2(src / 'native_ui' / 'sg_pseudo_session.h', sec_dst / 'sg_pseudo_session.h')
     shutil.copy2(src / 'native_ui' / 'sg_pseudo_session.cpp', sec_dst / 'sg_pseudo_session.cpp')
+    shutil.copy2(src / 'native_ui' / 'sg_mpv_player.h', sec_dst / 'sg_mpv_player.h')
+    shutil.copy2(src / 'native_ui' / 'sg_mpv_player.cpp', sec_dst / 'sg_mpv_player.cpp')
+    shutil.copy2(src / 'native_ui' / 'sg_media_player_window.h', sec_dst / 'sg_media_player_window.h')
+    shutil.copy2(src / 'native_ui' / 'sg_media_player_window.cpp', sec_dst / 'sg_media_player_window.cpp')
 
     # Stage custom non-boxed die-cut Somethinggram icons (Explorer/Taskbar .ico + Qt art PNGs + Monochrome Tray SVGs)
     icons_src = src / 'assets' / 'icons'
@@ -539,11 +547,20 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         doc_anchor = '	const auto session = &document->session();'
         if inc_anchor not in cmtxt or doc_anchor not in cmtxt:
             raise RuntimeError('Could not locate expected anchors in history/view/history_view_context_menu.cpp')
-        cmtxt = cmtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_runtime.hpp"', 1)
+        cmtxt = cmtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "settings/sections/sg_media_player_window.h"\n#include "telestream/tsb_runtime.hpp"', 1)
         cmtxt = cmtxt.replace(
             doc_anchor,
             doc_anchor
             + """
+	menu->addAction(u"Play in Somethinggram Player (libmpv)"_q, [=] {
+		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
+		if (qurl.isEmpty()) {
+			controller->showToast(u"Unable to register stream target"_q);
+			return;
+		}
+		const auto title = document->filename();
+		Settings::OpenMediaInInternalPlayer(qurl, title);
+	}, &st::menuIconVideoChat);
 	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
 		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
 		if (qurl.isEmpty()) {
