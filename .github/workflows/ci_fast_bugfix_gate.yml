@@ -154,9 +154,59 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "[OK] Hydrated & configured for Ultrafast Bug-Fix Gate"
 
-      - name: Stage 1 (100% cl.exe -k 0) & Stage 2 (100% link.exe) Error-Catch Gate
+      - name: Restore Read-Only Upstream Codegen Cache (Zero Telegram .obj Caching)
+        id: codegen_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\codegen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\gen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_dictgen.exe
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_translit.exe
+          # Strict exact key: pinned to upstream CACHE_KEY + apply_patches.py (which touches lang.strings).
+          # Never caches Telegram .obj files -> 100% sccache content-hash purity & zero stale-obj risk.
+          key: upstream-codegen-v1-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('patches/apply_patches.py') }}
+
+      - name: Refresh Restored Codegen Timestamps (Exact-Key Hit Only)
+        if: steps.codegen_cache.outputs.cache-hit == 'true'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $now = Get-Date
+          $codegenPaths = @(
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\codegen'),
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\gen'),
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\Release\zxcvbn_dictgen.exe'),
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\Release\zxcvbn_translit.exe')
+          )
+          $touched = 0
+          foreach ($cp in $codegenPaths) {
+            if (Test-Path $cp) {
+              $item = Get-Item $cp
+              if ($item.PSIsContainer) {
+                Get-ChildItem -Path $cp -Recurse -File | ForEach-Object { $_.LastWriteTime = $now; $touched++ }
+              } else {
+                $item.LastWriteTime = $now; $touched++
+              }
+            }
+          }
+          Write-Host "[FAST] Read-only upstream codegen cache HIT — refreshed $touched generated/codegen files (zero Telegram .obj touched)"
+
+      - name: Stage 1 (100% cl.exe -k 0) & Stage 2 (100% link.exe) Error-Catch Gate
+        id: gate
+        shell: pwsh
+        run: |
+          function Emit-SccacheStats {
+            $stats = (& sccache --show-stats 2>&1) -join "`n"
+            Write-Host $stats
+            $misses = 9999
+            if ($stats -match '(?m)^Cache misses\s+(\d+)') {
+              $misses = [int]$Matches[1]
+            }
+            Write-Output "sccache_misses=$misses" >> $env:GITHUB_OUTPUT
+            Write-Host "[FAST] sccache_misses=$misses (Step 9 upload threshold: >= 50)" -ForegroundColor Cyan
+          }
+
           $outDir = Join-Path $env:TBUILD 'tdesktop\out'
           $ninjaFile = if (Test-Path (Join-Path $outDir 'build-Release.ninja')) { 'build-Release.ninja' } else { 'build.ninja' }
           $errLog = Join-Path $env:GITHUB_WORKSPACE 'ci_fast_error_report.log'
@@ -198,7 +248,7 @@ jobs:
           if ($s1Rc -ne 0) {
             Write-Host '=== [STAGE 1/2 FAILED] 100% of cl.exe compile errors captured below ===' -ForegroundColor Red
             Select-String -Path $errLog -Pattern 'error C|fatal error|FAILED:' | ForEach-Object { Write-Host $_.Line -ForegroundColor Red }
-            sccache --show-stats
+            Emit-SccacheStats
             exit $s1Rc
           }
           Write-Host '=== [STAGE 1/2 PASSED] 0 cl.exe errors across all modified/overlay targets! ===' -ForegroundColor Green
@@ -219,6 +269,7 @@ jobs:
             Remove-Item -Recurse -Force $probeDir -ErrorAction SilentlyContinue
             if ($probeRc -ne 0) {
               Write-Host '=== [STAGE 1.5 FAILED] lib_telestream ODR/CRT/Linker error detected! ===' -ForegroundColor Red
+              Emit-SccacheStats
               exit $probeRc
             }
             Write-Host '=== [STAGE 1.5 PASSED] 0 ODR/CRT/Linker errors in lib_telestream! ===' -ForegroundColor Green
@@ -226,14 +277,14 @@ jobs:
 
           if ('${{ inputs.skip_full_link }}' -eq 'true') {
             Write-Host '=== [FAST GATE PASS (Stage 1 only)] skip_full_link=true ===' -ForegroundColor Green
-            sccache --show-stats
+            Emit-SccacheStats
             exit 0
           }
 
           Write-Host '=== [FAST STAGE 2/2] 100% Full-Project cl.exe + Fast link.exe Verification (/OPT:NOREF /OPT:NOICF) ===' -ForegroundColor Cyan
           & ninja -C "$outDir" -f $ninjaFile -k 0 Telegram 2>&1 | Tee-Object -FilePath $errLog -Append
           $s2Rc = $LASTEXITCODE
-          sccache --show-stats
+          Emit-SccacheStats
           if ($s2Rc -ne 0) {
             Write-Host '=== [STAGE 2/2 FAILED] 100% of remaining cl.exe / link.exe errors captured below ===' -ForegroundColor Red
             Select-String -Path $errLog -Pattern 'error C|error LNK|fatal error|FAILED:' | ForEach-Object { Write-Host $_.Line -ForegroundColor Red }
@@ -241,8 +292,20 @@ jobs:
           }
           Write-Host '=== [100% BUG-FIX GATE PASSED] 0 cl.exe errors + 0 link.exe errors! Ready to trigger Full Release + LBBDSA workflow! ===' -ForegroundColor Green
 
-      - name: Save Warm sccache for Full Release Build (Always)
-        if: always()
+      - name: Save Read-Only Upstream Codegen Cache (First Seed Only)
+        if: steps.codegen_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\codegen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\gen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_dictgen.exe
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_translit.exe
+          key: upstream-codegen-v1-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('patches/apply_patches.py') }}
+
+      - name: Save Warm sccache for Full Release Build (Only When Misses >= 50)
+        if: always() && (steps.gate.outputs.sccache_misses == '' || fromJSON(steps.gate.outputs.sccache_misses) >= 50)
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
