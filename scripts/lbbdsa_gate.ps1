@@ -24,6 +24,20 @@ foreach ($c in $checks) {
 }
 
 $releaseDir = Split-Path -Parent $exe
+# v5.7.1: Auto-bundle official Win64 libmpv-2.dll beside Somethinggram.exe for out-of-the-box gpu-next + libass playback
+$mpvDllPath = Join-Path $releaseDir 'libmpv-2.dll'
+if (-not (Test-Path $mpvDllPath)) {
+    Write-Host '[MPV BUNDLE] Fetching official Win64 libmpv-2.dll from shinchiro/mpv-winbuild-cmake...'
+    $mpvRel = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
+    $mpvAsset = $mpvRel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-.*\.7z$' } | Select-Object -First 1
+    if (-not $mpvAsset) { throw 'Could not locate Win64 mpv-dev-x86_64-*.7z asset in shinchiro/mpv-winbuild-cmake latest release' }
+    $mpvArchive = Join-Path $env:RUNNER_TEMP 'mpv_dev_x86_64.7z'
+    Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvArchive
+    & 7z e -y "-o$releaseDir" $mpvArchive 'libmpv-2.dll' | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $mpvDllPath)) { throw 'Failed to extract libmpv-2.dll from mpv-dev-x86_64 archive' }
+    Remove-Item -Force $mpvArchive -ErrorAction SilentlyContinue
+    Write-Host "[MPV BUNDLE PASS] Bundled libmpv-2.dll ($([math]::Round((Get-Item $mpvDllPath).Length / 1MB, 1)) MB) from $($mpvAsset.name)" -ForegroundColor Green
+}
 $cleanDir = Join-Path $env:RUNNER_TEMP 'lbbdsa_clean_room'
 if (Test-Path $cleanDir) { Remove-Item -Recurse -Force $cleanDir }
 New-Item -ItemType Directory -Force -Path $cleanDir | Out-Null
@@ -245,7 +259,7 @@ if (-not (Test-Path $pseudoReceiptPath)) {
     throw "LBBDSA Pseudo-Session did not emit lbbdsa_pseudo_session_receipt.json within 35s"
 }
 $pseudoReceipt = Get-Content -Path $pseudoReceiptPath -Raw | ConvertFrom-Json
-$behChecksOk = ($pseudoReceipt.all_steps_passed -and ($pseudoReceipt.peers_seeded -ge 6) -and ($pseudoReceipt.messages_seeded -ge 14) -and $pseudoReceipt.behavioral_special_msg_content_verified -and $pseudoReceipt.behavioral_playlist_sanitization_verified -and $pseudoReceipt.behavioral_stream_dedup_verified -and $pseudoReceipt.behavioral_token_redaction_verified -and $pseudoReceipt.behavioral_adapter_routing_verified)
+$behChecksOk = ($pseudoReceipt.all_steps_passed -and ($pseudoReceipt.peers_seeded -ge 6) -and ($pseudoReceipt.messages_seeded -ge 14) -and $pseudoReceipt.behavioral_special_msg_content_verified -and $pseudoReceipt.behavioral_playlist_sanitization_verified -and $pseudoReceipt.behavioral_stream_dedup_verified -and $pseudoReceipt.behavioral_token_redaction_verified -and $pseudoReceipt.behavioral_adapter_routing_verified -and $pseudoReceipt.behavioral_mpv_playlist_parsed -and $pseudoReceipt.behavioral_mpv_library_available)
 if (-not $behChecksOk) {
     taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
     throw "LBBDSA v2.21 Behavioral-Assertion receipt failed: $(Get-Content $pseudoReceiptPath -Raw)"
