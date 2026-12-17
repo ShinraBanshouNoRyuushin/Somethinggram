@@ -1,0 +1,313 @@
+name: Somethinggram Ultrafast Bug-Fix Gate (100% cl.exe + link.exe)
+
+on:
+  push:
+    branches: [Master]
+  workflow_dispatch:
+    inputs:
+      skip_full_link:
+        description: 'Run Stage 1 (cl.exe -k 0) + lib_telestream ODR probe only (default: false = 100% cl.exe + link.exe)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+  checks: read
+
+concurrency:
+  group: somethinggram-fast-bugfix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
+jobs:
+  fast_bugfix_gate:
+    name: Ultrafast Bug-Fix Gate (100% cl.exe + link.exe)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Somethinggram
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Fast Disk Check, Metadata & Overlay/AST Validation
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 1. Quick C: free-space check (run disk guard only if < 35 GB)
+          $freeGb = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+          Write-Host "[FAST] C:\ free space: $freeGb GB"
+          if ($freeGb -lt 35) {
+            pwsh -NoProfile -File scripts/ci_win_disk_guard.ps1 -MinFreeGb 35 -CriticalMinGb 15
+          }
+
+          # 2. Resolve pinned upstream CACHE_KEY (identical to full Release workflow for 100% sccache sharing)
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
+          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
+          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
+          Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "windows_sdk=$($u.windows_sdk)" >> $env:GITHUB_OUTPUT
+          Write-Output "msvc_toolset=$($u.msvc_toolset)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
+
+          # 3. Validate Python patcher, shim, security header, and all PowerShell ASTs in 2 seconds
+          python -m py_compile patches/apply_patches.py scripts/sccache_checkpoint_daemon.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path patches/pch_to_fi_shim.cmake)) { throw 'Missing patches/pch_to_fi_shim.cmake' }
+          $hdr = Get-Content telestream/tsb_security.hpp -Raw
+          if ($hdr -notmatch 'kLoopbackBindAddress = "127\.0\.0\.1"' -or $hdr -notmatch 'kAllowNonLoopbackBind = false') {
+            throw 'Security invariant violation in telestream/tsb_security.hpp'
+          }
+          Get-ChildItem -Path scripts -Filter '*.ps1' | ForEach-Object {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) {
+              $msg = ($errs | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join '; '
+              throw "PowerShell syntax error in $($_.Name): $msg"
+            }
+          }
+          Write-Host "[OK] Fast preflight & AST validation passed | CACHE_KEY=$cacheKey"
+
+      - name: Restore sccache MSVC compiler cache (Actions Cache)
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\sccache_dir
+          key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
+          restore-keys: |
+            sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-
+            sccache-fi-${{ steps.meta.outputs.cache_key }}-
+
+      - name: Restore sccache Pre-Release Baseline & Install sccache + MSVC Env
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
+          $scDir = 'C:\sccache_bin'
+          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
+          $asset = $rel.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc\.zip$' } | Select-Object -First 1
+          $zipPath = Join-Path $env:RUNNER_TEMP 'sccache.zip'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $scDir -Force
+          $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.Directory.FullName
+          Write-Output 'SCCACHE_DIR=C:\sccache_dir' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_CACHE_SIZE=6G' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_IDLE_TIMEOUT=0' >> $env:GITHUB_ENV
+          pwsh -NoProfile -File scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.meta.outputs.windows_sdk }}" -Toolset "${{ steps.meta.outputs.msvc_toolset }}"
+          Write-Host "[OK] sccache & MSVC x64 environment ready"
+
+      - name: Hydrate tdesktop-libs-cache, Apply Overlay & Fast CMake Configure
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCCAPI_ID: ${{ secrets.SCCAPI_ID }}
+          SCCAPI_HASH: ${{ secrets.SCCAPI_HASH }}
+          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $key = '${{ steps.meta.outputs.cache_key }}'
+          gh release download '${{ steps.meta.outputs.cache_release_tag }}' --pattern "$key-final.*" --dir $dlDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $firstPart = Get-ChildItem $dlDir -Filter "$key-final.7z.001" | Select-Object -First 1
+          7z x -y "-o$tbuild" $firstPart.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $dlDir -Recurse -Force
+          git clone --depth 1 --branch '${{ steps.meta.outputs.upstream_tag }}' --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+
+          $apiId = if ($env:SCCAPI_ID) { $env:SCCAPI_ID } else { $env:TDESKTOP_API_ID }
+          $apiHash = if ($env:SCCAPI_HASH) { $env:SCCAPI_HASH } else { $env:TDESKTOP_API_HASH }
+          $apiFlags = if ($apiId -and $apiHash) { "-D TDESKTOP_API_ID=$apiId -D TDESKTOP_API_HASH=$apiHash" } else { "-D TDESKTOP_API_TEST=ON" }
+          # NOTE: Identical cl.exe flags as full Release build for 100% sccache hit sharing; ONLY fast-link flags (/OPT:NOREF /OPT:NOICF) differ!
+          $batPath = Join-Path $env:RUNNER_TEMP 'step_fast_configure.bat'
+          @"
+          @echo off
+          cd /d "$tbuild\tdesktop\Telegram" || exit /b 1
+          call configure.bat -G "Ninja Multi-Config" $apiFlags -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$($env:GITHUB_WORKSPACE)\patches\pch_to_fi_shim.cmake" -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          "@ | Set-Content -Path $batPath -Encoding ASCII
+          cmd /c $batPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "[OK] Hydrated & configured for Ultrafast Bug-Fix Gate"
+
+      - name: Restore Read-Only Upstream Codegen Cache (Zero Telegram .obj Caching)
+        id: codegen_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\codegen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\gen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_dictgen.exe
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_translit.exe
+          # Strict exact key: pinned to upstream CACHE_KEY + apply_patches.py (which touches lang.strings).
+          # Never caches Telegram .obj files -> 100% sccache content-hash purity & zero stale-obj risk.
+          key: upstream-codegen-v1-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('patches/apply_patches.py') }}
+
+      - name: Refresh Restored Codegen Timestamps (Exact-Key Hit Only)
+        if: steps.codegen_cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $now = Get-Date
+          $codegenPaths = @(
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\codegen'),
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\gen'),
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\Release\zxcvbn_dictgen.exe'),
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\Release\zxcvbn_translit.exe')
+          )
+          $touched = 0
+          foreach ($cp in $codegenPaths) {
+            if (Test-Path $cp) {
+              $item = Get-Item $cp
+              if ($item.PSIsContainer) {
+                Get-ChildItem -Path $cp -Recurse -File | ForEach-Object { $_.LastWriteTime = $now; $touched++ }
+              } else {
+                $item.LastWriteTime = $now; $touched++
+              }
+            }
+          }
+          Write-Host "[FAST] Read-only upstream codegen cache HIT — refreshed $touched generated/codegen files (zero Telegram .obj touched)"
+
+      - name: Stage 1 (100% cl.exe -k 0) & Stage 2 (100% link.exe) Error-Catch Gate
+        id: gate
+        shell: pwsh
+        run: |
+          function Emit-SccacheStats {
+            $stats = (& sccache --show-stats 2>&1) -join "`n"
+            Write-Host $stats
+            $misses = 9999
+            if ($stats -match '(?m)^Cache misses\s+(\d+)') {
+              $misses = [int]$Matches[1]
+            }
+            Write-Output "sccache_misses=$misses" >> $env:GITHUB_OUTPUT
+            Write-Host "[FAST] sccache_misses=$misses (Step 9 upload threshold: >= 50)" -ForegroundColor Cyan
+          }
+
+          $outDir = Join-Path $env:TBUILD 'tdesktop\out'
+          $ninjaFile = if (Test-Path (Join-Path $outDir 'build-Release.ninja')) { 'build-Release.ninja' } else { 'build.ninja' }
+          $errLog = Join-Path $env:GITHUB_WORKSPACE 'ci_fast_error_report.log'
+
+          Write-Host '=== [FAST STAGE 1/2] 100% cl.exe Error Catch on Modified/Overlay Targets (ninja -k 0) ===' -ForegroundColor Cyan
+          $modifiedPatterns = @(
+            'SourceFiles/telestream/',
+            'SourceFiles/main.cpp.obj',
+            'SourceFiles/logs.cpp.obj',
+            'SourceFiles/core/sandbox.cpp.obj',
+            'SourceFiles/settings/sections/settings_main.cpp.obj',
+            'SourceFiles/window/window_main_menu.cpp.obj',
+            'SourceFiles/history/view/history_view_context_menu.cpp.obj',
+            'SourceFiles/storage/file_upload.cpp.obj',
+            'SourceFiles/settings/sections/settings_telestream.cpp.obj',
+            'SourceFiles/settings/sections/tsb_ui_widgets.cpp.obj',
+            'SourceFiles/settings/sections/sg_pseudo_session.cpp.obj',
+            'SourceFiles/main/main_account.cpp.obj',
+            'SourceFiles/dialogs/dialogs_widget.cpp.obj',
+            'SourceFiles/dialogs/dialogs_inner_widget.cpp.obj',
+            'SourceFiles/boxes/about_box.cpp.obj',
+            'SourceFiles/lang/lang_instance.cpp.obj'
+          )
+          $allTargets = & ninja -C "$outDir" -f $ninjaFile -t targets all | ForEach-Object { ($_ -split ':')[0].Trim() }
+          $gateTargets = @()
+          foreach ($t in $allTargets) {
+            if ($t -eq 'lib_telestream') { $gateTargets += $t; continue }
+            foreach ($p in $modifiedPatterns) {
+              if ($t.EndsWith($p) -or ($p.EndsWith('/') -and $t.Contains($p) -and $t.EndsWith('.obj'))) {
+                $gateTargets += $t
+                break
+              }
+            }
+          }
+          $gateTargets = $gateTargets | Sort-Object -Unique
+          Write-Host "[STAGE 1/2] Compiling $($gateTargets.Count) modified/overlay targets with -k 0..." -ForegroundColor Cyan
+          & ninja -C "$outDir" -f $ninjaFile -k 0 @gateTargets 2>&1 | Tee-Object -FilePath $errLog
+          $s1Rc = $LASTEXITCODE
+          if ($s1Rc -ne 0) {
+            Write-Host '=== [STAGE 1/2 FAILED] 100% of cl.exe compile errors captured below ===' -ForegroundColor Red
+            Select-String -Path $errLog -Pattern 'error C|fatal error|FAILED:' | ForEach-Object { Write-Host $_.Line -ForegroundColor Red }
+            Emit-SccacheStats
+            exit $s1Rc
+          }
+          Write-Host '=== [STAGE 1/2 PASSED] 0 cl.exe errors across all modified/overlay targets! ===' -ForegroundColor Green
+
+          # Stage 1.5: 2-second lib_telestream Dual-TU ODR & CRT Parity Probe
+          $tsbLib = Get-ChildItem -Path $outDir -Recurse -Filter 'lib_telestream.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($tsbLib) {
+            $probeDir = Join-Path $env:TEMP "tsb_link_probe_$($env:GITHUB_RUN_ID)"
+            New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+            $tsbInc = Join-Path $env:TBUILD 'tdesktop\Telegram\SourceFiles\telestream'
+            $tsbThird = Join-Path $tsbInc 'third_party'
+            @('#include "tsb_runtime.hpp"', 'void tsb_odr_probe_a() { (void)::TeleStream::TeleStreamRuntime::instance(); }') | Set-Content (Join-Path $probeDir 'probe_a.cpp') -Encoding UTF8
+            @('#include "tsb_runtime.hpp"', 'extern void tsb_odr_probe_a();', 'int main() { tsb_odr_probe_a(); (void)::TeleStream::TeleStreamRuntime::instance(); return 0; }') | Set-Content (Join-Path $probeDir 'probe_b.cpp') -Encoding UTF8
+            $crtDirectives = & dumpbin /nologo /directives $tsbLib.FullName | Select-String 'DEFAULTLIB:' | Select-Object -First 6
+            $crtFlag = if (($crtDirectives -join ' ') -match 'LIBCMT') { '/MT' } else { '/MD' }
+            & cl /nologo /std:c++latest /EHsc $crtFlag /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I "$tsbInc" /I "$tsbThird" (Join-Path $probeDir 'probe_a.cpp') (Join-Path $probeDir 'probe_b.cpp') $tsbLib.FullName /Fe:"$(Join-Path $probeDir 'tsb_link_probe.exe')" /link ws2_32.lib iphlpapi.lib bcrypt.lib mfplat.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib ole32.lib shlwapi.lib crypt32.lib shell32.lib
+            $probeRc = $LASTEXITCODE
+            Remove-Item -Recurse -Force $probeDir -ErrorAction SilentlyContinue
+            if ($probeRc -ne 0) {
+              Write-Host '=== [STAGE 1.5 FAILED] lib_telestream ODR/CRT/Linker error detected! ===' -ForegroundColor Red
+              Emit-SccacheStats
+              exit $probeRc
+            }
+            Write-Host '=== [STAGE 1.5 PASSED] 0 ODR/CRT/Linker errors in lib_telestream! ===' -ForegroundColor Green
+          }
+
+          if ('${{ inputs.skip_full_link }}' -eq 'true') {
+            Write-Host '=== [FAST GATE PASS (Stage 1 only)] skip_full_link=true ===' -ForegroundColor Green
+            Emit-SccacheStats
+            exit 0
+          }
+
+          Write-Host '=== [FAST STAGE 2/2] 100% Full-Project cl.exe + Fast link.exe Verification (/OPT:NOREF /OPT:NOICF) ===' -ForegroundColor Cyan
+          & ninja -C "$outDir" -f $ninjaFile -k 0 Telegram 2>&1 | Tee-Object -FilePath $errLog -Append
+          $s2Rc = $LASTEXITCODE
+          Emit-SccacheStats
+          if ($s2Rc -ne 0) {
+            Write-Host '=== [STAGE 2/2 FAILED] 100% of remaining cl.exe / link.exe errors captured below ===' -ForegroundColor Red
+            Select-String -Path $errLog -Pattern 'error C|error LNK|fatal error|FAILED:' | ForEach-Object { Write-Host $_.Line -ForegroundColor Red }
+            exit $s2Rc
+          }
+          Write-Host '=== [100% BUG-FIX GATE PASSED] 0 cl.exe errors + 0 link.exe errors! Ready to trigger Full Release + LBBDSA workflow! ===' -ForegroundColor Green
+
+      - name: Save Read-Only Upstream Codegen Cache (First Seed Only)
+        if: steps.codegen_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\codegen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\gen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_dictgen.exe
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\Release\zxcvbn_translit.exe
+          key: upstream-codegen-v1-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('patches/apply_patches.py') }}
+
+      - name: Save Warm sccache for Full Release Build (Only When Misses >= 50)
+        if: always() && (steps.gate.outputs.sccache_misses == '' || fromJSON(steps.gate.outputs.sccache_misses) >= 50)
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: C:\sccache_dir
+          key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}

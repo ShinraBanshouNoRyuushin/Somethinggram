@@ -1,0 +1,43 @@
+# TeleStream Bot — Strict Secret, Runtime & Binary Exclusion .gitignore
+# NEVER commit credentials, sessions, settings, runtime logs, or compiled binaries!
+*.env
+telestreambot.env
+telestreambot.settings.json
+github_token.json
+token.json
+vault_config.json
+rclone.conf
+*.key
+*.pem
+client_secret*.json
+credentials*.json
+
+# Runtime databases, logs, and temporary caches
+tdlib_db/
+logs/
+*.log
+cache/uploads/
+cache/integrity.json
+.tsb_hl/
+
+# Compiled binaries & build scratch artifacts (built & cached automatically in GitHub Actions)
+build/
+tsb_linux
+tsb.exe
+tsb-cpp-.exe
+tdjson.dll
+tdjson.stock.dll.bak
+libcrypto-*.dll
+libssl-*.dll
+libz.dll
+zlib1.dll
+test_tsb_cpp
+*.o
+*.obj
+*.bak
+*.zip
+tests/mock_tdlib_dc/libmock_tdjson.so
+__pycache__/
+*.pyc
+ci_verification_ui.png
+lbbdsa_verification.log
