@@ -245,12 +245,8 @@ if (-not (Test-Path $pseudoReceiptPath)) {
     throw "LBBDSA Pseudo-Session did not emit lbbdsa_pseudo_session_receipt.json within 35s"
 }
 $pseudoReceipt = Get-Content -Path $pseudoReceiptPath -Raw | ConvertFrom-Json
-if (-not $pseudoReceipt.all_steps_passed -or $pseudoReceipt.peers_seeded -lt 6 -or $pseudoReceipt.messages_seeded -lt 14
-    -or -not $pseudoReceipt.behavioral_special_msg_content_verified
-    -or -not $pseudoReceipt.behavioral_playlist_sanitization_verified
-    -or -not $pseudoReceipt.behavioral_stream_dedup_verified
-    -or -not $pseudoReceipt.behavioral_token_redaction_verified
-    -or -not $pseudoReceipt.behavioral_adapter_routing_verified) {
+$behChecksOk = ($pseudoReceipt.all_steps_passed -and ($pseudoReceipt.peers_seeded -ge 6) -and ($pseudoReceipt.messages_seeded -ge 14) -and $pseudoReceipt.behavioral_special_msg_content_verified -and $pseudoReceipt.behavioral_playlist_sanitization_verified -and $pseudoReceipt.behavioral_stream_dedup_verified -and $pseudoReceipt.behavioral_token_redaction_verified -and $pseudoReceipt.behavioral_adapter_routing_verified)
+if (-not $behChecksOk) {
     taskkill /F /T /PID $pPseudo.Id 2>$null | Out-Null
     throw "LBBDSA v2.21 Behavioral-Assertion receipt failed: $(Get-Content $pseudoReceiptPath -Raw)"
 }
