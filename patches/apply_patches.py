@@ -1545,7 +1545,7 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
         hwtxt = hw_cpp.read_text(encoding='utf-8')
         if 'TSB_NAV_MSG_NOT_FOUND_DIAG' not in hwtxt:
             hw_inc = '#include "history/history_widget.h"'
-            hw_toast = '\t\tcontroller()->showToast(tr::lng_message_not_found(tr::now));'
+            hw_toast = '\t\t\t\t\ttr::lng_message_not_found(tr::now));'
             assert hw_inc in hwtxt and hw_toast in hwtxt, 'Missing lng_message_not_found anchor in history/history_widget.cpp'
             if True:
                 if '#include "telestream/tsb_runtime.hpp"' not in hwtxt:
@@ -1571,7 +1571,7 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
         mtxt = mtp_cpp.read_text(encoding='utf-8')
         if 'TSB_RPC_ERROR_DIAG' not in mtxt:
             m_inc = '#include "mtproto/mtp_instance.h"'
-            m_log = '\tLOG(("RPC Error: request %1 got fail with code %2, error %3%4")'
+            m_log = '\tLOG(("RPC Error: request %1 got fail with code %2, error %3%4").arg('
             assert m_inc in mtxt and m_log in mtxt, 'Missing RPC Error anchor in mtproto/mtp_instance.cpp'
             if True:
                 if '#include "telestream/tsb_runtime.hpp"' not in mtxt:
