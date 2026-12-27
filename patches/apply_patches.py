@@ -1545,20 +1545,19 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
         hwtxt = hw_cpp.read_text(encoding='utf-8')
         if 'TSB_NAV_MSG_NOT_FOUND_DIAG' not in hwtxt:
             hw_inc = '#include "history/history_widget.h"'
-            hw_toast = '\t\t\t\t\ttr::lng_message_not_found(tr::now));'
+            hw_toast = '\t\t\t\tcontroller()->showToast(\n\t\t\t\t\ttr::lng_message_not_found(tr::now));'
             assert hw_inc in hwtxt and hw_toast in hwtxt, 'Missing lng_message_not_found anchor in history/history_widget.cpp'
             if True:
                 if '#include "telestream/tsb_runtime.hpp"' not in hwtxt:
                     hwtxt = hwtxt.replace(hw_inc, hw_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
                 diag_block = (
-                    '\t\t// TSB_NAV_MSG_NOT_FOUND_DIAG: log exact peer/msgId context when lng_message_not_found fires\n'
-                    '\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
-                    '\t\t\t"WARN", "NAV",\n'
-                    '\t\t\t"lng_message_not_found triggered: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
-                    '\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
-                    '\t\t\t+ "\' isChannel=" + ((_peer && _peer->isChannel()) ? "true" : "false")\n'
-                    '\t\t\t+ " showAtMsgId=" + std::to_string(_showAtMsgId.bare)\n'
-                    '\t\t\t+ " itemTop=" + std::to_string(itemTop));\n'
+                    '\t\t\t\t// TSB_NAV_MSG_NOT_FOUND_DIAG: log exact peer/msgId context when lng_message_not_found fires\n'
+                    '\t\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                    '\t\t\t\t\t"WARN", "NAV",\n'
+                    '\t\t\t\t\t"lng_message_not_found triggered: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                    '\t\t\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
+                    '\t\t\t\t\t+ "\' isChannel=" + ((_peer && _peer->isChannel()) ? "true" : "false")\n'
+                    '\t\t\t\t\t+ " showAtMsgId=" + std::to_string(_showAtMsgId.bare));\n'
                     + hw_toast
                 )
                 hwtxt = hwtxt.replace(hw_toast, diag_block, 1)
