@@ -1,8 +1,6 @@
 name: Somethinggram Ultrafast Bug-Fix Gate (100% cl.exe + link.exe)
 
 on:
-  push:
-    branches: [Master]
   workflow_dispatch:
     inputs:
       skip_full_link:

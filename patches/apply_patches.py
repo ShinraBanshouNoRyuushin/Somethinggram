@@ -1486,13 +1486,14 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
             sp_inc = '#include "mtproto/session_private.h"'
             sp_create = (
                 'AbstractConnection::Create(\n'
-                '\t\t_instance,\n'
-                '\t\tprotocol,\n'
-                '\t\tthread(),\n'
-                '\t\tprotocolSecret,\n'
-                '\t\t_options->proxy)'
+                '\t\t\t_instance,\n'
+                '\t\t\tprotocol,\n'
+                '\t\t\tthread(),\n'
+                '\t\t\tprotocolSecret,\n'
+                '\t\t\t_options->proxy)'
             )
-            if sp_inc in sptxt and sp_create in sptxt:
+            assert sp_inc in sptxt and sp_create in sptxt, 'Missing AbstractConnection::Create anchor in mtproto/session_private.cpp'
+            if True:
                 sptxt = sptxt.replace(
                     sp_inc,
                     sp_inc + '\n#include "mtproto/facade.h"\n#include "telestream/tsb_runtime.hpp"',
@@ -1545,7 +1546,8 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
         if 'TSB_NAV_MSG_NOT_FOUND_DIAG' not in hwtxt:
             hw_inc = '#include "history/history_widget.h"'
             hw_toast = '\t\tcontroller()->showToast(tr::lng_message_not_found(tr::now));'
-            if hw_inc in hwtxt and hw_toast in hwtxt:
+            assert hw_inc in hwtxt and hw_toast in hwtxt, 'Missing lng_message_not_found anchor in history/history_widget.cpp'
+            if True:
                 if '#include "telestream/tsb_runtime.hpp"' not in hwtxt:
                     hwtxt = hwtxt.replace(hw_inc, hw_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
                 diag_block = (
@@ -1570,7 +1572,8 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
         if 'TSB_RPC_ERROR_DIAG' not in mtxt:
             m_inc = '#include "mtproto/mtp_instance.h"'
             m_log = '\tLOG(("RPC Error: request %1 got fail with code %2, error %3%4")'
-            if m_inc in mtxt and m_log in mtxt:
+            assert m_inc in mtxt and m_log in mtxt, 'Missing RPC Error anchor in mtproto/mtp_instance.cpp'
+            if True:
                 if '#include "telestream/tsb_runtime.hpp"' not in mtxt:
                     mtxt = mtxt.replace(m_inc, m_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
                 rpc_diag = (
