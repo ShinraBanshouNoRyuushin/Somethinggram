@@ -12,6 +12,9 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "mtproto/mtproto_proxy_data.h"
+#include "mtproto/mtp_instance.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
 #include "settings/sections/settings_main.h"
 #include "settings/settings_common.h"
 #include "settings/settings_common_session.h"
@@ -897,15 +900,27 @@ void FillTeleStreamContent(
 				.callback = [=](int idx) {
 					const auto chosen = ids[std::clamp(idx, 0, int(ids.size()) - 1)];
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					const auto prev = isUpload ? next.net_iface_upload : next.net_iface_download;
 					if (isUpload) { next.net_iface_upload = chosen; *upNicLabel = ToQ(chosen); }
 					else { next.net_iface_download = chosen; *dlNicLabel = ToQ(chosen); }
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "ADAPTER",
+						std::string("UI Adapter Selection changed [") + (isUpload ? "UPLOAD" : "DOWNLOAD")
+						+ "]: '" + prev + "' -> '" + chosen + "'");
 					tsb::RuntimeSettings savedRt{};
 					std::string saveErr;
 					::TeleStream::TeleStreamRuntime::instance().config().save_runtime(next, savedRt, saveErr);
 					const bool routed = ::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
-					const auto relayPort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
-					const auto toastMsg = (relayPort != 0)
-						? QString("%1: %2 (Active SOCKS5 Relay 127.0.0.1:%3)").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen)).arg(relayPort)
+					const auto dirPort = isUpload
+						? ::TeleStream::TeleStreamRuntime::instance().uploadAdapterProxyPort()
+						: ::TeleStream::TeleStreamRuntime::instance().downloadAdapterProxyPort();
+					window->session().account().mtp().restart();
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "ADAPTER",
+						std::string("Restarted MTProto sessions after Split-NIC change [")
+						+ (isUpload ? "UPLOAD" : "DOWNLOAD") + "] port=" + std::to_string(dirPort));
+					const auto toastMsg = (dirPort != 0)
+						? QString("%1: %2 (Dedicated Relay 127.0.0.1:%3)").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen)).arg(dirPort)
 						: QString("%1: %2%3").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen), routed ? u" (System Default)"_q : u" (Adapter bind failed)"_q);
 					window->showToast(toastMsg);
 				},

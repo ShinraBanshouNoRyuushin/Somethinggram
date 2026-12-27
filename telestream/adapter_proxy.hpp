@@ -77,6 +77,11 @@ public:
         trace_cb_ = std::move(cb);
     }
 
+    void set_direction_tag(std::string tag) {
+        std::lock_guard<std::mutex> lk(mu_);
+        direction_tag_ = std::move(tag);
+    }
+
     bool start(const NetworkInterfaceInfo& iface, LogFn logger = nullptr) {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -298,11 +303,13 @@ private:
         NetworkInterfaceInfo iface_copy;
         LogFn log_cb;
         TraceFn trace_cb;
+        std::string dir_tag;
         {
             std::lock_guard<std::mutex> lk(mu_);
             iface_copy = iface_;
             log_cb = logger_;
             trace_cb = trace_cb_;
+            dir_tag = direction_tag_;
         }
 
         const std::string target_ep = target_host + ":" + std::to_string(target_port);
@@ -320,11 +327,28 @@ private:
         }
 
         // Explicitly bind outbound TCP socket to the chosen OS Network Adapter!
-        bool bound = bind_outbound_socket_to_interface(rfd, &iface_copy);
+        SocketBindDiagnostics bdiag{};
+        bool bound = bind_outbound_socket_to_interface(rfd, &iface_copy, &bdiag);
+        const std::string bind_meta = "dir=" + dir_tag
+            + " if_index=" + std::to_string(bdiag.if_index)
+            + " unicast_if_rc=" + std::to_string(bdiag.unicast_if_rc)
+            + " bind_rc=" + std::to_string(bdiag.bind_rc)
+            + " os_err=" + std::to_string(bdiag.os_err)
+            + " local=" + (bdiag.local_ip.empty() ? iface_copy.ipv4 : bdiag.local_ip) + ":" + std::to_string(bdiag.local_port);
 
         if (::connect(rfd, reinterpret_cast<sockaddr*>(&dest4), sizeof(dest4)) != 0) {
+#ifdef _WIN32
+            const int conn_err = static_cast<int>(::WSAGetLastError());
+#else
+            const int conn_err = errno;
+#endif
+            if (log_cb) {
+                log_cb("WARN", "SOCKS5 CONNECT_ERR [" + dir_tag + "] target=" + target_ep
+                               + " adapter='" + iface_copy.name + "' " + bind_meta
+                               + " conn_err=" + std::to_string(conn_err));
+            }
             if (trace_cb) trace_cb("CONNECT_ERR", target_ep, 0, iface_copy.name, iface_copy.ipv4, 0, 0,
-                                   bound ? "connect_failed_bound" : "connect_failed_unbound");
+                                   (bound ? "connect_failed_bound " : "connect_failed_unbound ") + bind_meta + " conn_err=" + std::to_string(conn_err));
             uint8_t fail[10] = {0x05, 0x05, 0x00, 0x01, 0,0,0,0, 0,0};
             send_all(cfd, fail, 10);
             close_sock(rfd);
@@ -340,12 +364,13 @@ private:
             if (recent_targets_.size() > 12) recent_targets_.erase(recent_targets_.begin());
         }
         if (log_cb) {
-            log_cb("TRACE", "[adapter_proxy] Routed TCP -> " + target_ep +
-                            " via adapter '" + iface_copy.name + "' (" + iface_copy.ipv4 + ", bound=" + (bound ? "true" : "false") + ")");
+            log_cb("INFO", "SOCKS5 CONNECT_OK [" + dir_tag + "] target=" + target_ep
+                           + " adapter='" + iface_copy.name + "' bound=" + (bound ? "true" : "false")
+                           + " " + bind_meta);
         }
         if (trace_cb) {
             trace_cb("CONNECT_OK", target_ep, 0, iface_copy.name, iface_copy.ipv4, 0, 0,
-                     bound ? "bound_ok" : "unbound_fallback");
+                     (bound ? "bound_ok " : "unbound_fallback ") + bind_meta);
         }
 
         // Buffers (4 MB SO_SNDBUF & SO_RCVBUF) and TCP_NODELAY already configured pre-connect above.
@@ -377,6 +402,7 @@ private:
     NetworkInterfaceInfo iface_;
     LogFn logger_;
     TraceFn trace_cb_;
+    std::string direction_tag_ = "AUTO";
     std::atomic<sock_t> listen_fd_{kInvalidSock};
     std::atomic<uint16_t> port_{0};
     std::atomic<bool> running_{false};

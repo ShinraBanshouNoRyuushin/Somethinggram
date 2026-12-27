@@ -399,7 +399,12 @@ void SgMediaPlayerWindow::connectPlayerSignals() {
 		_speedBtn->setText(QString("%1x").arg(spd, 0, 'f', 2));
 	});
 	connect(_player, &SgMpvPlayer::mediaTitleChanged, this, [this](const QString &title) {
-		const auto disp = title.isEmpty() ? u"Somethinggram Media Player"_q : title;
+		QString clean = title;
+		const int qIdx = clean.indexOf(u"?token="_q);
+		if (qIdx >= 0) {
+			clean = clean.left(qIdx);
+		}
+		const auto disp = clean.isEmpty() ? u"Somethinggram Media Player"_q : clean;
 		_titleLabel->setText(disp);
 		setWindowTitle(disp + u" — Somethinggram Player"_q);
 	});

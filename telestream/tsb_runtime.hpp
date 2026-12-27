@@ -151,6 +151,10 @@ public:
     uint16_t downloadProxyPort() const { return download_proxy_.port(); }
     uint16_t activeAdapterProxyPort() const;
     std::string activeAdapterName() const;
+    uint16_t uploadAdapterProxyPort() const;
+    uint16_t downloadAdapterProxyPort() const;
+    std::string uploadAdapterName() const;
+    std::string downloadAdapterName() const;
 
     // Legacy v4.48.5 Issue #29 Playlist Sanitization (#98) & Token Redaction (#102)
     static std::string urlEncodePathSegment(const std::string& seg);
@@ -254,6 +258,10 @@ private:
     ProxyApplyCallback proxy_apply_cb_;
     std::string active_adapter_name_ = "auto";
     uint16_t active_adapter_port_ = 0;
+    std::string upload_adapter_name_ = "auto";
+    uint16_t upload_adapter_port_ = 0;
+    std::string download_adapter_name_ = "auto";
+    uint16_t download_adapter_port_ = 0;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> show_panel_on_start_{false};

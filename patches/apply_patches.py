@@ -993,7 +993,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             dih_pub + '\npublic:\n\tvoid reapplyTsbSearchFilters();\nprivate:', 1)
         dihtxt = dihtxt.replace(
             dih_priv,
-            dih_priv + '\n\tstd::vector<not_null<HistoryItem*>> _tsbRawSearchMessages;\n\tbool _tsbLastSearchToPreview = false;\n\tKey _tsbLastSearchKey;\n\tbool _tsbLastSearchUniquePeers = false;', 1)
+            dih_priv + '\n\tstd::vector<FullMsgId> _tsbRawSearchMsgIds;\n\tbool _tsbLastSearchToPreview = false;\n\tKey _tsbLastSearchKey;\n\tbool _tsbLastSearchUniquePeers = false;', 1)
         di_h.write_text(dihtxt, encoding='utf-8')
         print('[OK] Added reapplyTsbSearchFilters() to dialogs_inner_widget.h')
 
@@ -1007,20 +1007,29 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         dictxt = dictxt.replace(di_inc, di_inc + '\n#include "data/data_document.h"\n#include "telestream/tsb_runtime.hpp"', 1)
         dictxt = dictxt.replace(
             di_clear,
-            di_clear + '\n\t_tsbRawSearchMessages.clear();', 1)
+            di_clear + '\n\t_tsbRawSearchMsgIds.clear();', 1)
         di_filter_code = (
             '\tauto &results = toPreview ? _previewResults : _searchResults;\n'
-            '\t// TSB_SEARCH_FILTER_ENFORCE: cache raw search items & enforce live Aa + All/Media/Text/Other filtering\n'
+            '\t// TSB_SEARCH_FILTER_ENFORCE: cache safe FullMsgId search items & enforce live Aa + All/Media/Text/Other filtering\n'
             '\t_tsbLastSearchToPreview = toPreview;\n'
             '\t_tsbLastSearchKey = key;\n'
             '\t_tsbLastSearchUniquePeers = uniquePeers;\n'
             '\tfor (const auto &rawItem : messages) {\n'
-            '\t\tif (std::find(_tsbRawSearchMessages.begin(), _tsbRawSearchMessages.end(), rawItem) == _tsbRawSearchMessages.end()) {\n'
-            '\t\t\t_tsbRawSearchMessages.push_back(rawItem);\n'
+            '\t\tconst auto fid = rawItem->fullId();\n'
+            '\t\tif (std::find(_tsbRawSearchMsgIds.begin(), _tsbRawSearchMsgIds.end(), fid) == _tsbRawSearchMsgIds.end()) {\n'
+            '\t\t\t_tsbRawSearchMsgIds.push_back(fid);\n'
             '\t\t}\n'
             '\t}\n'
             '\tconst auto tsbFilter = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
             '\tconst auto tsbQueryTrim = _searchState.query.trimmed();\n'
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+            '\t\t"INFO", "SEARCH",\n'
+            '\t\t"Search batch received: query=\'" + tsbQueryTrim.toUtf8().toStdString()\n'
+            '\t\t+ "\' incoming=" + std::to_string(messages.size())\n'
+            '\t\t+ " cachedIds=" + std::to_string(_tsbRawSearchMsgIds.size())\n'
+            '\t\t+ " type=" + tsbFilter.type_filter\n'
+            '\t\t+ " case=" + (tsbFilter.case_sensitive ? "Aa" : "any")\n'
+            '\t\t+ " scope=" + tsbFilter.scope_filter);\n'
             '\tfor (const auto &item : messages) {\n'
             '\t\tif (tsbFilter.type_filter == "Media") {\n'
             '\t\t\tconst auto m = item->media();\n'
@@ -1044,7 +1053,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         dictxt = dictxt.replace(di_loop, di_filter_code, 1)
         reapply_impl = (
             'void InnerWidget::reapplyTsbSearchFilters() {\n'
-            '\tif (_tsbRawSearchMessages.empty()) {\n'
+            '\tif (_tsbRawSearchMsgIds.empty()) {\n'
             '\t\treturn;\n'
             '\t}\n'
             '\tconst bool toPreview = _tsbLastSearchToPreview;\n'
@@ -1054,7 +1063,10 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\tresults.clear();\n'
             '\tconst auto tsbFilter = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
             '\tconst auto tsbQueryTrim = _searchState.query.trimmed();\n'
-            '\tfor (const auto &item : _tsbRawSearchMessages) {\n'
+            '\tint skippedDeleted = 0;\n'
+            '\tfor (const auto &fid : _tsbRawSearchMsgIds) {\n'
+            '\t\tconst auto item = session().data().message(fid);\n'
+            '\t\tif (!item) { ++skippedDeleted; continue; }\n'
             '\t\tif (tsbFilter.type_filter == "Media") {\n'
             '\t\t\tconst auto m = item->media();\n'
             '\t\t\tif (!m || (!m->photo() && !m->document())) continue;\n'
@@ -1074,15 +1086,24 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\tif (!matchedCase) continue;\n'
             '\t\t}\n'
             '\t\tconst auto history = item->history();\n'
+            '\t\tconst auto rowKey = key ? key : Dialogs::Key(history);\n'
             '\t\tif (toPreview || !uniquePeers || !hasHistoryInResults(history)) {\n'
             '\t\t\tconst auto index = int(results.size());\n'
             '\t\t\tconst auto repaint = toPreview\n'
             '\t\t\t\t? Fn<void()>([=] { repaintPreviewResult(index); })\n'
             '\t\t\t\t: [=] { repaintSearchResult(index); };\n'
-            '\t\t\tresults.push_back(std::make_unique<FakeRow>(key, item, repaint));\n'
+            '\t\t\tresults.push_back(std::make_unique<FakeRow>(rowKey, item, repaint));\n'
             '\t\t\ttrackResultsHistory(history);\n'
             '\t\t}\n'
             '\t}\n'
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+            '\t\t"INFO", "SEARCH",\n'
+            '\t\t"Reapplied search filters: query=\'" + tsbQueryTrim.toUtf8().toStdString()\n'
+            '\t\t+ "\' cached=" + std::to_string(_tsbRawSearchMsgIds.size())\n'
+            '\t\t+ " shown=" + std::to_string(results.size())\n'
+            '\t\t+ " skippedDeleted=" + std::to_string(skippedDeleted)\n'
+            '\t\t+ " type=" + tsbFilter.type_filter\n'
+            '\t\t+ " case=" + (tsbFilter.case_sensitive ? "Aa" : "any"));\n'
             '\tif (!toPreview) {\n'
             '\t\t_searchedCount = int(results.size());\n'
             '\t} else {\n'
@@ -1455,6 +1476,117 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         print(f'[OK] Renamed {replaced_cnt} UI strings Telegram -> Somethinggram in lang.strings')
 
 
+def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
+    """v5.7.3 (#112, #113, #114): Per-direction Split-NIC MTProto routing + [NAV]/[RPC] diagnostics."""
+    # 1. mtproto/session_private.cpp — True Per-Direction Split-NIC MTProto Routing (#112)
+    sp_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'mtproto' / 'session_private.cpp'
+    if sp_cpp.exists():
+        sptxt = sp_cpp.read_text(encoding='utf-8')
+        if 'TSB_SPLIT_NIC_MTPROTO_ROUTING' not in sptxt:
+            sp_inc = '#include "mtproto/session_private.h"'
+            sp_create = (
+                'AbstractConnection::Create(\n'
+                '\t\t_instance,\n'
+                '\t\tprotocol,\n'
+                '\t\tthread(),\n'
+                '\t\tprotocolSecret,\n'
+                '\t\t_options->proxy)'
+            )
+            if sp_inc in sptxt and sp_create in sptxt:
+                sptxt = sptxt.replace(
+                    sp_inc,
+                    sp_inc + '\n#include "mtproto/facade.h"\n#include "telestream/tsb_runtime.hpp"',
+                    1)
+                replacement = (
+                    'AbstractConnection::Create(\n'
+                    '\t\t_instance,\n'
+                    '\t\tprotocol,\n'
+                    '\t\tthread(),\n'
+                    '\t\tprotocolSecret,\n'
+                    '\t\t[&]() -> MTP::ProxyData {\n'
+                    '\t\t\t// TSB_SPLIT_NIC_MTPROTO_ROUTING: route upload vs download DCs through dedicated Split-NIC SOCKS5 relays\n'
+                    '\t\t\tauto &rt = ::TeleStream::TeleStreamRuntime::instance();\n'
+                    '\t\t\tif (MTP::isUploadDcId(_shiftedDcId)) {\n'
+                    '\t\t\t\tif (const uint16_t upPort = rt.uploadAdapterProxyPort(); upPort != 0) {\n'
+                    '\t\t\t\t\tMTP::ProxyData p;\n'
+                    '\t\t\t\t\tp.type = MTP::ProxyData::Type::Socks5;\n'
+                    '\t\t\t\t\tp.host = u"127.0.0.1"_q;\n'
+                    '\t\t\t\t\tp.port = static_cast<uint32>(upPort);\n'
+                    '\t\t\t\t\trt.hub().log_module("INFO", "ADAPTER",\n'
+                    '\t\t\t\t\t\t"MTProto UPLOAD session shiftedDcId=" + std::to_string(_shiftedDcId)\n'
+                    '\t\t\t\t\t\t+ " -> 127.0.0.1:" + std::to_string(upPort) + " (" + rt.uploadAdapterName() + ")");\n'
+                    '\t\t\t\t\treturn p;\n'
+                    '\t\t\t\t}\n'
+                    '\t\t\t} else if (MTP::isDownloadDcId(_shiftedDcId) || MTP::isMediaClusterDcId(_shiftedDcId)) {\n'
+                    '\t\t\t\tif (const uint16_t dlPort = rt.downloadAdapterProxyPort(); dlPort != 0) {\n'
+                    '\t\t\t\t\tMTP::ProxyData p;\n'
+                    '\t\t\t\t\tp.type = MTP::ProxyData::Type::Socks5;\n'
+                    '\t\t\t\t\tp.host = u"127.0.0.1"_q;\n'
+                    '\t\t\t\t\tp.port = static_cast<uint32>(dlPort);\n'
+                    '\t\t\t\t\trt.hub().log_module("INFO", "ADAPTER",\n'
+                    '\t\t\t\t\t\t"MTProto DOWNLOAD session shiftedDcId=" + std::to_string(_shiftedDcId)\n'
+                    '\t\t\t\t\t\t+ " -> 127.0.0.1:" + std::to_string(dlPort) + " (" + rt.downloadAdapterName() + ")");\n'
+                    '\t\t\t\t\treturn p;\n'
+                    '\t\t\t\t}\n'
+                    '\t\t\t}\n'
+                    '\t\t\treturn _options->proxy;\n'
+                    '\t\t}())'
+                )
+                sptxt = sptxt.replace(sp_create, replacement, 1)
+                sp_cpp.write_text(sptxt, encoding='utf-8')
+                print('[OK] Wired per-direction Split-NIC MTProto routing into mtproto/session_private.cpp')
+            else:
+                print('[WARN] Could not find AbstractConnection::Create anchor in mtproto/session_private.cpp')
+
+    # 2. history/history_widget.cpp — [NAV] diagnostics before lng_message_not_found (#113, #114)
+    hw_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'history_widget.cpp'
+    if hw_cpp.exists():
+        hwtxt = hw_cpp.read_text(encoding='utf-8')
+        if 'TSB_NAV_MSG_NOT_FOUND_DIAG' not in hwtxt:
+            hw_inc = '#include "history/history_widget.h"'
+            hw_toast = '\t\tcontroller()->showToast(tr::lng_message_not_found(tr::now));'
+            if hw_inc in hwtxt and hw_toast in hwtxt:
+                if '#include "telestream/tsb_runtime.hpp"' not in hwtxt:
+                    hwtxt = hwtxt.replace(hw_inc, hw_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
+                diag_block = (
+                    '\t\t// TSB_NAV_MSG_NOT_FOUND_DIAG: log exact peer/msgId context when lng_message_not_found fires\n'
+                    '\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                    '\t\t\t"WARN", "NAV",\n'
+                    '\t\t\t"lng_message_not_found triggered: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                    '\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
+                    '\t\t\t+ "\' isChannel=" + ((_peer && _peer->isChannel()) ? "true" : "false")\n'
+                    '\t\t\t+ " showAtMsgId=" + std::to_string(_showAtMsgId.bare)\n'
+                    '\t\t\t+ " itemTop=" + std::to_string(itemTop));\n'
+                    + hw_toast
+                )
+                hwtxt = hwtxt.replace(hw_toast, diag_block, 1)
+                hw_cpp.write_text(hwtxt, encoding='utf-8')
+                print('[OK] Wired [NAV] lng_message_not_found diagnostics into history/history_widget.cpp')
+
+    # 3. mtproto/mtp_instance.cpp — [RPC] structured error diagnostics (#114)
+    mtp_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'mtproto' / 'mtp_instance.cpp'
+    if mtp_cpp.exists():
+        mtxt = mtp_cpp.read_text(encoding='utf-8')
+        if 'TSB_RPC_ERROR_DIAG' not in mtxt:
+            m_inc = '#include "mtproto/mtp_instance.h"'
+            m_log = '\tLOG(("RPC Error: request %1 got fail with code %2, error %3%4")'
+            if m_inc in mtxt and m_log in mtxt:
+                if '#include "telestream/tsb_runtime.hpp"' not in mtxt:
+                    mtxt = mtxt.replace(m_inc, m_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
+                rpc_diag = (
+                    '\t// TSB_RPC_ERROR_DIAG: mirror structured RPC errors to Somethinggram [RPC] log channel\n'
+                    '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                    '\t\t"WARN", "RPC",\n'
+                    '\t\t"RPC Error reqId=" + std::to_string(response.requestId)\n'
+                    '\t\t+ " code=" + std::to_string(error.code())\n'
+                    '\t\t+ " type=" + error.type().toUtf8().toStdString());\n'
+                    + m_log
+                )
+                mtxt = mtxt.replace(m_log, rpc_diag, 1)
+                mtp_cpp.write_text(mtxt, encoding='utf-8')
+                print('[OK] Wired [RPC] structured diagnostics into mtproto/mtp_instance.cpp')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--tdesktop', required=True, help='Path to cloned tdesktop directory')
@@ -1467,6 +1599,7 @@ def main() -> int:
     patch_msvc_hardening(td)
     stage_telestream_module(td)
     patch_tsb_native_hooks(td)
+    patch_v573_split_nic_and_diagnostics(td)
     patch_unified_logging_and_brand(td)
     return 0
 

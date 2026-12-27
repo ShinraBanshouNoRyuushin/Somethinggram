@@ -148,6 +148,7 @@ private:
 	QRect rectResizer() const;
 	QRect rectAddBtn() const;
 	QRect rectCollapseBtn() const;
+	void computeContentHeight();
 	void updateDockHeight();
 	void notifyParentRelayout();
 	void pollSpecialMessages();

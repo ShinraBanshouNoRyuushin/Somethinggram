@@ -108,7 +108,7 @@ namespace {
 constexpr int kResizerH = 6;
 constexpr int kHeaderH = 30;
 constexpr int kMinExpandedH = 110;
-constexpr int kDefaultAutoMaxH = 260;
+constexpr int kDefaultAutoMaxH = 360;
 
 // ============================================================================
 // On-Demand Cloud Stream Bridge (0% Download Required via Media::Streaming::Loader)
@@ -1240,6 +1240,17 @@ TsbSpecialMessagesDock::TsbSpecialMessagesDock(
 	});
 	_pollTimer.setTimerType(Qt::CoarseTimer);
 	_pollTimer.start(500);
+	const auto weakBoot = base::make_weak(this);
+	QTimer::singleShot(2500, this, [weakBoot] {
+		if (const auto dock = weakBoot.get()) {
+			dock->refreshEntries();
+		}
+	});
+	QTimer::singleShot(6000, this, [weakBoot] {
+		if (const auto dock = weakBoot.get()) {
+			dock->refreshEntries();
+		}
+	});
 }
 
 void TsbSpecialMessagesDock::pollSpecialMessages() {
@@ -1337,39 +1348,57 @@ void TsbSpecialMessagesDock::refreshEntries() {
 		} catch (...) {
 			r.chatId = 0;
 		}
-		const bool needsHydrate = (r.chatId != 0 && r.messageId > 0) && (
-			r.fullText.isEmpty()
-			|| r.fullText == r.title
-			|| r.fullText.size() <= r.title.size()
-			|| (r.fullText.size() < 48 && !r.fullText.contains(QChar('#'))));
-		if (needsHydrate) {
+		if (r.chatId != 0 && r.messageId > 0) {
 			const FullMsgId fid(PeerId(r.chatId), MsgId(r.messageId));
 			if (const auto liveMsg = session.data().message(fid)) {
 				const QString extracted = ExtractSpecialMessageText(liveMsg);
-				if (!extracted.isEmpty() && extracted.size() > r.fullText.size()) {
+				const bool betterText = !extracted.isEmpty() && (
+					extracted.size() > r.fullText.size()
+					|| (!r.fullText.contains(QChar('\n')) && extracted.contains(QChar('\n'))));
+				if (betterText) {
 					r.fullText = extracted;
 					const QString liveChat = liveMsg->history()->peer->name();
 					if (r.chatTitle.isEmpty()) r.chatTitle = liveChat;
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "SPECIAL",
+						"Hydrated special pin #" + std::to_string(idx)
+						+ " in-memory: chars=" + std::to_string(extracted.size())
+						+ " lines=" + std::to_string(extracted.count(QChar('\n')) + 1));
 					::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
 						idx, extracted.toUtf8().toStdString(), liveChat.toUtf8().toStdString());
 				}
 			} else {
+				const bool wantsRemoteHydrate = r.fullText.isEmpty()
+					|| r.fullText == r.title
+					|| !r.fullText.contains(QChar('\n'));
 				const uint64_t reqKey = (r.chatId << 24) ^ uint64_t(r.messageId);
-				if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
-					if (_hydrateRequested.insert(reqKey).second) {
-						const auto weakDock = base::make_weak(this);
-						session.api().requestMessageData(peer, MsgId(r.messageId), [weakDock, idx, fid] {
-							if (const auto dock = weakDock.get()) {
-								if (const auto loaded = dock->_controller->session().data().message(fid)) {
-									const QString extracted = ExtractSpecialMessageText(loaded);
-									if (!extracted.isEmpty()) {
-										::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
-											idx, extracted.toUtf8().toStdString(),
-											loaded->history()->peer->name().toUtf8().toStdString());
+				if (wantsRemoteHydrate) {
+					if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
+						if (_hydrateRequested.insert(reqKey).second) {
+							::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+								"INFO", "SPECIAL",
+								"Requesting remote hydration for special pin #" + std::to_string(idx)
+								+ " peer=" + std::to_string(r.chatId)
+								+ " msgId=" + std::to_string(r.messageId));
+							const auto weakDock = base::make_weak(this);
+							session.api().requestMessageData(peer, MsgId(r.messageId), [weakDock, idx, fid] {
+								if (const auto dock = weakDock.get()) {
+									if (const auto loaded = dock->_controller->session().data().message(fid)) {
+										const QString extracted = ExtractSpecialMessageText(loaded);
+										if (!extracted.isEmpty()) {
+											::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+												"INFO", "SPECIAL",
+												"Remote hydration completed for pin #" + std::to_string(idx)
+												+ ": chars=" + std::to_string(extracted.size())
+												+ " lines=" + std::to_string(extracted.count(QChar('\n')) + 1));
+											::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
+												idx, extracted.toUtf8().toStdString(),
+												loaded->history()->peer->name().toUtf8().toStdString());
+										}
 									}
 								}
-							}
-						});
+							});
+						}
 					}
 				}
 			}
@@ -1377,8 +1406,77 @@ void TsbSpecialMessagesDock::refreshEntries() {
 		if (r.fullText.isEmpty()) r.fullText = r.title;
 		_rows.push_back(std::move(r));
 	}
+	computeContentHeight();
 	updateDockHeight();
+	notifyParentRelayout();
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "SPECIAL",
+		"Refreshed Special Messages dock: rows=" + std::to_string(_rows.size())
+		+ " contentH=" + std::to_string(_contentHeight)
+		+ " dockH=" + std::to_string(height())
+		+ " customH=" + std::to_string(_customHeight));
 	update();
+}
+
+void TsbSpecialMessagesDock::computeContentHeight() {
+	if (_rows.empty()) {
+		_contentHeight = 0;
+		return;
+	}
+	QFont fBody = font();
+	fBody.setPointSizeF(std::max(8.5, fBody.pointSizeF() > 0 ? fBody.pointSizeF() - 0.5 : 9.0));
+	QFont fTag = fBody;
+	fTag.setBold(true);
+	const QFontMetrics fmBody(fBody);
+	const QFontMetrics fmTag(fTag);
+	const int lineH = std::max(16, fmBody.height() + 2);
+	const int effW = (width() > 80) ? width() : 260;
+	const int cardW = std::max(120, effW - 18);
+	const int maxTextW = std::max(60, cardW - 20);
+	static const QRegularExpression kHashtagRe(u"(#[\\p{L}\\p{N}_]+)"_q);
+
+	int totalY = 6;
+	for (const auto &row : _rows) {
+		int curLine = 0;
+		int curX = 0;
+		const QStringList paragraphs = row.fullText.split(QChar('\n'));
+		for (int pi = 0; pi < paragraphs.size(); ++pi) {
+			if (pi > 0) { ++curLine; curX = 0; }
+			const QString &para = paragraphs[pi];
+			if (para.isEmpty()) continue;
+			int pos = 0;
+			while (pos < para.size()) {
+				const bool isSpace = para[pos].isSpace();
+				int end = pos + 1;
+				while (end < para.size() && (para[end].isSpace() == isSpace)) ++end;
+				const QString chunk = para.mid(pos, end - pos);
+				pos = end;
+				if (isSpace) {
+					const int sw = fmBody.horizontalAdvance(QChar(' '));
+					if (curX > 0 && curX + sw <= maxTextW) curX += sw;
+					continue;
+				}
+				const auto m = kHashtagRe.match(chunk);
+				auto advanceSub = [&](const QString &sub, bool isTag) {
+					if (sub.isEmpty()) return;
+					const int w = isTag ? (fmTag.horizontalAdvance(sub) + 6) : fmBody.horizontalAdvance(sub);
+					if (curX > 0 && curX + w > maxTextW) { ++curLine; curX = 0; }
+					curX += w;
+				};
+				if (m.hasMatch()) {
+					if (m.capturedStart() > 0) advanceSub(chunk.left(m.capturedStart()), false);
+					advanceSub(m.captured(1), true);
+					if (m.capturedEnd() < chunk.size()) advanceSub(chunk.mid(m.capturedEnd()), false);
+				} else {
+					advanceSub(chunk, false);
+				}
+			}
+		}
+		const int numLines = std::max(1, curLine + 1);
+		const int cardH = 22 + numLines * lineH + 10;
+		totalY += cardH + 6;
+	}
+	_contentHeight = totalY + 6;
 }
 
 int TsbSpecialMessagesDock::preferredHeight() const {
@@ -1448,6 +1546,19 @@ void TsbSpecialMessagesDock::triggerPerChatTagSearch(uint64 chatId, const QStrin
 
 void TsbSpecialMessagesDock::resizeEvent(QResizeEvent *e) {
 	Ui::RpWidget::resizeEvent(e);
+	computeContentHeight();
+	if (!_resizing && _customHeight == 0) {
+		const int targetH = preferredHeight();
+		if (height() != targetH) {
+			const auto weakSelf = base::make_weak(this);
+			QTimer::singleShot(0, this, [weakSelf] {
+				if (const auto dock = weakSelf.get()) {
+					dock->updateDockHeight();
+					dock->notifyParentRelayout();
+				}
+			});
+		}
+	}
 	update();
 }
 
@@ -1888,7 +1999,17 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 		y += cardH + 6;
 	}
 
+	const int prevContentH = _contentHeight;
 	_contentHeight = (y + _scrollOffset) - listArea.top() + 6;
+	if (_contentHeight != prevContentH && !_resizing && _customHeight == 0) {
+		const auto weakSelf = base::make_weak(this);
+		QTimer::singleShot(0, this, [weakSelf] {
+			if (const auto dock = weakSelf.get()) {
+				dock->updateDockHeight();
+				dock->notifyParentRelayout();
+			}
+		});
+	}
 	const int maxScroll = std::max(0, _contentHeight - listArea.height());
 	if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
 

@@ -262,6 +262,15 @@ inline const NetworkInterfaceInfo* resolve_interface_for_direction(
     return ordered.empty() ? nullptr : &ordered.front();
 }
 
+struct SocketBindDiagnostics {
+    uint32_t if_index = 0;
+    int unicast_if_rc = 0;
+    int bind_rc = -1;
+    int os_err = 0;
+    std::string local_ip;
+    uint16_t local_port = 0;
+};
+
 // Binds an outbound TCP/UDP socket to the chosen direction's local interface IPv4 / IfIndex
 inline bool bind_outbound_socket_to_interface(
 #ifdef _WIN32
@@ -269,24 +278,48 @@ inline bool bind_outbound_socket_to_interface(
 #else
     int sock,
 #endif
-    const NetworkInterfaceInfo* iface
+    const NetworkInterfaceInfo* iface,
+    SocketBindDiagnostics* diag = nullptr
 ) {
     if (!iface || iface->ipv4.empty()) return false;
+    if (diag) diag->if_index = iface->if_index;
 #ifdef _WIN32
     if (iface->if_index > 0) {
         DWORD idx_net = htonl(iface->if_index);
-        setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&idx_net), sizeof(idx_net));
+        int urc = setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&idx_net), sizeof(idx_net));
+        if (diag) diag->unicast_if_rc = urc;
     }
 #else
     if (!iface->name.empty()) {
-        setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, iface->name.c_str(), static_cast<socklen_t>(iface->name.size() + 1));
+        int urc = setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, iface->name.c_str(), static_cast<socklen_t>(iface->name.size() + 1));
+        if (diag) diag->unicast_if_rc = urc;
     }
 #endif
     sockaddr_in local_addr{};
     local_addr.sin_family = AF_INET;
     local_addr.sin_port = 0;
     if (inet_pton(AF_INET, iface->ipv4.c_str(), &local_addr.sin_addr) == 1) {
-        return ::bind(sock, reinterpret_cast<sockaddr*>(&local_addr), sizeof(local_addr)) == 0;
+        int brc = ::bind(sock, reinterpret_cast<sockaddr*>(&local_addr), sizeof(local_addr));
+        if (diag) {
+            diag->bind_rc = brc;
+#ifdef _WIN32
+            diag->os_err = (brc == 0) ? 0 : static_cast<int>(::WSAGetLastError());
+#else
+            diag->os_err = (brc == 0) ? 0 : errno;
+#endif
+            if (brc == 0) {
+                sockaddr_in bound_addr{};
+                socklen_t blen = sizeof(bound_addr);
+                if (::getsockname(sock, reinterpret_cast<sockaddr*>(&bound_addr), &blen) == 0) {
+                    char ipb[INET_ADDRSTRLEN] = {};
+                    if (inet_ntop(AF_INET, &bound_addr.sin_addr, ipb, sizeof(ipb))) {
+                        diag->local_ip = ipb;
+                    }
+                    diag->local_port = ntohs(bound_addr.sin_port);
+                }
+            }
+        }
+        return brc == 0;
     }
     return false;
 }
