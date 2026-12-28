@@ -150,6 +150,7 @@ def upload_snapshot(
     tick_label: str,
     last_uploaded_count: int,
     min_delta: int = 1,
+    mirror_repo: Optional[str] = None,
 ) -> Tuple[bool, int]:
     count, total_bytes = scan_cache_dir(cache_dir)
     if count == 0:
@@ -258,6 +259,31 @@ def upload_snapshot(
             refresh_master_vault_body(release_tag, repo)
         except Exception as _exc:
             print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: refresh_master_vault_body failed: {_exc}", flush=True)
+
+        # 1:1 Bidirectional Master Cache Vault Mirroring (Dev Lab <-> Somethinggram)
+        if mirror_repo and mirror_repo != repo:
+            try:
+                if ensure_release(release_tag, mirror_repo):
+                    m_cmd = ["gh", "release", "upload", release_tag, "--clobber", "--repo", mirror_repo]
+                    m_cmd.extend(parts)
+                    m_cmd.append(manifest_path)
+                    rm = subprocess.run(m_cmd, capture_output=True, text=True)
+                    if rm.returncode == 0:
+                        print(
+                            f"[CHECKPOINT {tick_label} @ {fmt_ist()}] MIRRORED 1:1 ({count} objects, {len(parts)} part(s)) -> {mirror_repo}/{release_tag}.",
+                            flush=True,
+                        )
+                        try:
+                            refresh_master_vault_body(release_tag, mirror_repo)
+                        except Exception as _mexc:
+                            print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: mirror body refresh failed: {_mexc}", flush=True)
+                    else:
+                        print(
+                            f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: mirror upload to {mirror_repo} failed (rc={rm.returncode}): {rm.stderr[-300:]}",
+                            flush=True,
+                        )
+            except Exception as _merr:
+                print(f"[CHECKPOINT {tick_label} @ {fmt_ist()}] WARN: mirror exception for {mirror_repo}: {_merr}", flush=True)
         return True, count
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -365,28 +391,33 @@ def resolve_best_prefix(prefix: str, release_tag: str, repo: Optional[str]) -> s
     return best_pref
 
 
-def do_promote(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str]) -> int:
-    """Promote verified final cache to permanent `<prefix>` and prune all `tmp-run-*-<prefix>-*` assets."""
-    ok, cnt = upload_snapshot(cache_dir, prefix, release_tag, repo, "PROMOTE-PERMANENT", -1, min_delta=1)
+def do_promote(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str], mirror_repo: Optional[str] = None) -> int:
+    """Promote verified final cache to permanent `<prefix>` and prune all `tmp-run-*-<prefix>-*` assets (1:1 mirrored)."""
+    ok, cnt = upload_snapshot(cache_dir, prefix, release_tag, repo, "PROMOTE-PERMANENT", -1, min_delta=1, mirror_repo=mirror_repo)
     if not ok:
         print(f"[CHECKPOINT PROMOTE @ {fmt_ist()}] WARN: Promote upload did not complete cleanly; preserving temporary run caches.", flush=True)
         return 1
-    assets = list_release_assets(release_tag, repo)
-    tmp_to_delete = [
-        a["name"] for a in assets
-        if a.get("name", "").startswith("tmp-run-") and f"-{prefix}-" in a.get("name", "")
-    ]
-    pruned = delete_release_assets(release_tag, tmp_to_delete, repo)
-    refresh_master_vault_body(release_tag, repo)
-    print(
-        f"[CHECKPOINT PROMOTE @ {fmt_ist()}] Promoted '{prefix}' ({cnt} objects) to permanent slot in '{release_tag}' "
-        f"and pruned {pruned}/{len(tmp_to_delete)} temporary run cache asset(s).",
-        flush=True,
-    )
+    targets = []
+    for r in (repo, mirror_repo):
+        if r not in targets and (r is not None or not targets):
+            targets.append(r)
+    for target_r in targets:
+        assets = list_release_assets(release_tag, target_r)
+        tmp_to_delete = [
+            a["name"] for a in assets
+            if a.get("name", "").startswith("tmp-run-") and f"-{prefix}-" in a.get("name", "")
+        ]
+        pruned = delete_release_assets(release_tag, tmp_to_delete, target_r)
+        refresh_master_vault_body(release_tag, target_r)
+        print(
+            f"[CHECKPOINT PROMOTE @ {fmt_ist()}] Promoted '{prefix}' ({cnt} objects) to permanent slot in '{target_r or 'current-repo'}/{release_tag}' "
+            f"and pruned {pruned}/{len(tmp_to_delete)} temporary run cache asset(s).",
+            flush=True,
+        )
     return 0
 
 
-def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str], fallback_prefix: Optional[str] = None) -> int:
+def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str], fallback_prefix: Optional[str] = None, mirror_repo: Optional[str] = None) -> int:
     os.makedirs(cache_dir, exist_ok=True)
     local_count, local_bytes = scan_cache_dir(cache_dir)
     prefix = resolve_best_prefix(prefix, release_tag, repo)
@@ -403,12 +434,18 @@ def do_restore(cache_dir: str, prefix: str, release_tag: str, repo: Optional[str
                 f"(local cache has {local_count} files, {local_bytes/1048576:.2f} MB).",
                 flush=True,
             )
+            if mirror_repo and mirror_repo != repo:
+                print(
+                    f"[CHECKPOINT RESTORE @ {fmt_ist()}] Checking mirror/master vault '{mirror_repo}/{release_tag}' for '{prefix}'...",
+                    flush=True,
+                )
+                return do_restore(cache_dir, prefix, release_tag, mirror_repo, fallback_prefix=fallback_prefix, mirror_repo=None)
             if fallback_prefix and fallback_prefix != prefix:
                 print(
                     f"[CHECKPOINT RESTORE @ {fmt_ist()}] Bootstrapping from clean baseline fallback prefix '{fallback_prefix}'...",
                     flush=True,
                 )
-                return do_restore(cache_dir, fallback_prefix, release_tag, repo, fallback_prefix=None)
+                return do_restore(cache_dir, fallback_prefix, release_tag, repo, fallback_prefix=None, mirror_repo=mirror_repo)
             return 0
 
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -628,6 +665,7 @@ def do_run(args: argparse.Namespace) -> int:
                     tick_label=f"TICK #{tick_num} ({args.interval_minutes}m)",
                     last_uploaded_count=prev,
                     min_delta=1,
+                    mirror_repo=args.mirror_repo,
                 )
             with lock:
                 state["last_uploaded"] = new_cnt
@@ -717,6 +755,7 @@ def do_run(args: argparse.Namespace) -> int:
             tick_label="FINAL-FLUSH",
             last_uploaded_count=prev_up,
             min_delta=1,
+            mirror_repo=args.mirror_repo,
         )
 
     total_backups = ticks_saved + (1 if ok_final else 0)
@@ -741,6 +780,7 @@ def main() -> int:
         sp.add_argument("--prefix", required=True, help="Checkpoint asset prefix (e.g. sccache-fi-<key>)")
         sp.add_argument("--release-tag", default="master-cache-vault", help="GitHub Pre-Release tag")
         sp.add_argument("--repo", default=None, help="Optional owner/repo override")
+        sp.add_argument("--mirror-repo", default=None, help="Optional second owner/repo to keep master-cache-vault 100% 1:1 mirrored")
         if name == "restore":
             sp.add_argument("--fallback-prefix", default=None, help="Optional baseline prefix to bootstrap from if primary is absent")
         if name == "run":
@@ -755,13 +795,13 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.mode == "restore":
-        return do_restore(args.cache_dir, args.prefix, args.release_tag, args.repo, args.fallback_prefix)
+        return do_restore(args.cache_dir, args.prefix, args.release_tag, args.repo, args.fallback_prefix, mirror_repo=args.mirror_repo)
     if args.mode == "flush":
-        upload_snapshot(args.cache_dir, args.prefix, args.release_tag, args.repo, "MANUAL-FLUSH", -1, min_delta=1)
+        upload_snapshot(args.cache_dir, args.prefix, args.release_tag, args.repo, "MANUAL-FLUSH", -1, min_delta=1, mirror_repo=args.mirror_repo)
         refresh_master_vault_body(args.release_tag, args.repo)
         return 0
     if args.mode == "promote":
-        return do_promote(args.cache_dir, args.prefix, args.release_tag, args.repo)
+        return do_promote(args.cache_dir, args.prefix, args.release_tag, args.repo, mirror_repo=args.mirror_repo)
     return do_run(args)
 
 
