@@ -728,6 +728,7 @@ struct SeededPseudoContext {
 		rich->blocks.push_back(std::move(tbl));
 		const FullMsgId fid(ctx.mediaVaultPeer->id, MsgId(101));
 		if (const auto liveItem = data.message(fid)) {
+			liveItem->setRichPage(rich);
 			liveItem->setFullRichPage(rich);
 			extractedAnimeTableText = Settings::ExtractSpecialMessageText(liveItem).toUtf8().toStdString();
 			rt.hub().log_module("INFO", "SPECIAL",
