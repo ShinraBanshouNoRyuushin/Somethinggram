@@ -1526,15 +1526,15 @@ public:
 		HistoryView::StateRequest req;
 		req.flags = Ui::Text::StateRequest::Flag::LookupSymbol
 			| Ui::Text::StateRequest::Flag::LookupLink;
+		if (_selRowIdx != idx || !_selection.empty()) {
+			clearSelection();
+		}
 		_dragAnchor = v.view->textState(localPt, req);
 		_pressedLink = _dragAnchor.link;
 		_mouseDown = true;
 		_dragging = false;
 		_pressPos = pt;
 		_pressRowIdx = idx;
-		if (_selRowIdx != idx || !_selection.empty()) {
-			clearSelection();
-		}
 		(void)ClickHandler::pressed();
 		v.view->updatePressed(localPt);
 		_dock->update();
