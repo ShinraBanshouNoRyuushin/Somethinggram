@@ -709,6 +709,22 @@ struct SeededPseudoContext {
 		tbl.tableRows.push_back(makeRow(u"8"_q, u"HOTEL INHUMANS Season 2"_q, u"#F2026AL__08"_q, false));
 		tbl.tableRows.push_back(makeRow(u"9"_q, u"I'm Dating a Dark Summoner"_q, u"#F2026AL__09"_q, false));
 		tbl.tableRows.push_back(makeRow(u"10"_q, u"Magic Repo Man: Dumped by My Party, I'll Cash In With a Cute Support Fairy!"_q, u"#F2026AL__10"_q, false));
+		{
+			Iv::RichPage::TableRow amendRow;
+			Iv::RichPage::TableCell ac;
+			ac.header = true;
+			ac.colspan = 3;
+			ac.alignment = Iv::RichPage::TableAlignment::Center;
+			const QString aStr = u"Later Amendments"_q;
+			ac.text.text = TextWithEntities{ aStr, {
+				EntityInText(EntityType::Bold, 0, aStr.size()),
+				EntityInText(EntityType::Underline, 0, aStr.size()),
+			} };
+			amendRow.cells.push_back(std::move(ac));
+			tbl.tableRows.push_back(std::move(amendRow));
+		}
+		tbl.tableRows.push_back(makeRow(u"11"_q, u"Magical Explorer"_q, u"#F2026AL__11"_q, false));
+		tbl.tableRows.push_back(makeRow(u"12"_q, u"Devils' Crest"_q, u"#F2026AL__12"_q, false));
 		rich->blocks.push_back(std::move(tbl));
 		const FullMsgId fid(ctx.mediaVaultPeer->id, MsgId(101));
 		if (const auto liveItem = data.message(fid)) {
