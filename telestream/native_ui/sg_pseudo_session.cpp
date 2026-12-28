@@ -668,14 +668,33 @@ struct SeededPseudoContext {
 		tbl.kind = Iv::RichPage::BlockKind::Table;
 		tbl.bordered = true;
 		tbl.striped = true;
-		tbl.text.text = TextWithEntities{ u"Fall 2026 Anime List"_q };
+		{
+			const QString tStr = u"Fall 2026 Anime List"_q;
+			tbl.text.text = TextWithEntities{ tStr, {
+				EntityInText(EntityType::Bold, 0, tStr.size()),
+				EntityInText(EntityType::Underline, 0, tStr.size()),
+			} };
+		}
 		auto makeRow = [](const QString &c1, const QString &c2, const QString &c3, bool hdr) {
 			Iv::RichPage::TableRow r;
-			for (const auto &s : { c1, c2, c3 }) {
+			auto makeCell = [&](const QString &s, Iv::RichPage::TableAlignment al, EntityType et1, EntityType et2) {
 				Iv::RichPage::TableCell cell;
 				cell.header = hdr;
-				cell.text.text = TextWithEntities{ s };
-				r.cells.push_back(std::move(cell));
+				cell.alignment = al;
+				EntitiesInText ents;
+				if (et1 != EntityType::Invalid) ents.push_back(EntityInText(et1, 0, s.size()));
+				if (et2 != EntityType::Invalid) ents.push_back(EntityInText(et2, 0, s.size()));
+				cell.text.text = TextWithEntities{ s, std::move(ents) };
+				return cell;
+			};
+			if (hdr) {
+				r.cells.push_back(makeCell(c1, Iv::RichPage::TableAlignment::Center, EntityType::Bold, EntityType::Underline));
+				r.cells.push_back(makeCell(c2, Iv::RichPage::TableAlignment::Center, EntityType::Bold, EntityType::Underline));
+				r.cells.push_back(makeCell(c3, Iv::RichPage::TableAlignment::Center, EntityType::Bold, EntityType::Underline));
+			} else {
+				r.cells.push_back(makeCell(c1, Iv::RichPage::TableAlignment::Center, EntityType::Italic, EntityType::Invalid));
+				r.cells.push_back(makeCell(c2, Iv::RichPage::TableAlignment::Left, EntityType::Code, EntityType::Invalid));
+				r.cells.push_back(makeCell(c3, Iv::RichPage::TableAlignment::Center, EntityType::Hashtag, EntityType::Invalid));
 			}
 			return r;
 		};
