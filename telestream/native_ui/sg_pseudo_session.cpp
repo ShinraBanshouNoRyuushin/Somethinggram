@@ -30,6 +30,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include "dialogs/dialogs_main_list.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "iv/iv_rich_page.h"
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
@@ -658,13 +659,54 @@ struct SeededPseudoContext {
 	while (!rt.snapshotSpecialMessages().empty()) {
 		rt.removeSpecialMessage(0);
 	}
+	// Build a REAL Iv::RichPage with BlockKind::Table matching user's "Fall 2026 Anime List"
+	// and run the exact production ExtractSpecialMessageText(item) code path!
+	std::string extractedAnimeTableText;
+	{
+		auto rich = std::make_shared<Iv::RichPage>();
+		Iv::RichPage::Block tbl;
+		tbl.kind = Iv::RichPage::BlockKind::Table;
+		tbl.bordered = true;
+		tbl.striped = true;
+		tbl.text.text = TextWithEntities{ u"Fall 2026 Anime List"_q };
+		auto makeRow = [](const QString &c1, const QString &c2, const QString &c3, bool hdr) {
+			Iv::RichPage::TableRow r;
+			for (const auto &s : { c1, c2, c3 }) {
+				Iv::RichPage::TableCell cell;
+				cell.header = hdr;
+				cell.text.text = TextWithEntities{ s };
+				r.cells.push_back(std::move(cell));
+			}
+			return r;
+		};
+		tbl.tableRows.push_back(makeRow(u"Serial"_q, u"Anime Title (English)"_q, u"Identifier"_q, true));
+		tbl.tableRows.push_back(makeRow(u"1"_q, u"#I'm Looking For a Zombie"_q, u"#F2026AL__01"_q, false));
+		tbl.tableRows.push_back(makeRow(u"2"_q, u"A Returner's Magic Should be Special Season 2"_q, u"#F2026AL__02"_q, false));
+		tbl.tableRows.push_back(makeRow(u"3"_q, u"Blue Box Season 2"_q, u"#F2026AL__03"_q, false));
+		tbl.tableRows.push_back(makeRow(u"4"_q, u"Even the Student Council Has Its Holes!"_q, u"#F2026AL__04"_q, false));
+		tbl.tableRows.push_back(makeRow(u"5"_q, u"Full Clearing Another World under a Goddess with Zero Believers"_q, u"#F2026AL__05"_q, false));
+		tbl.tableRows.push_back(makeRow(u"6"_q, u"Hello, I am a Witch and my Crush Wants me to Make a Love Potion!"_q, u"#F2026AL__06"_q, false));
+		tbl.tableRows.push_back(makeRow(u"7"_q, u"HORROR COLLECTOR"_q, u"#F2026AL__07"_q, false));
+		tbl.tableRows.push_back(makeRow(u"8"_q, u"HOTEL INHUMANS Season 2"_q, u"#F2026AL__08"_q, false));
+		tbl.tableRows.push_back(makeRow(u"9"_q, u"I'm Dating a Dark Summoner"_q, u"#F2026AL__09"_q, false));
+		tbl.tableRows.push_back(makeRow(u"10"_q, u"Magic Repo Man: Dumped by My Party, I'll Cash In With a Cute Support Fairy!"_q, u"#F2026AL__10"_q, false));
+		rich->blocks.push_back(std::move(tbl));
+		const FullMsgId fid(ctx.mediaVaultPeer->id, MsgId(101));
+		if (const auto liveItem = data.message(fid)) {
+			liveItem->setFullRichPage(rich);
+			extractedAnimeTableText = Settings::ExtractSpecialMessageText(liveItem).toUtf8().toStdString();
+			rt.hub().log_module("INFO", "SPECIAL",
+				"Pseudo-Session RichPage Table attached to msg=101: extracted_bytes="
+				+ std::to_string(extractedAnimeTableText.size()));
+		}
+	}
 	rt.addSpecialMessage(
-		"4K Stream Master",
-		"#STREAM",
+		"Fall 2026 Anime List Table",
+		"",
 		std::to_string(ctx.mediaVaultPeer->id.value),
-		102,
-		"Somethinggram Media Vault",
-		"Fall 2026 Anime Index — Multi-Line Table\n#1 Blue Box Season 2 #F2026AL_01\n#2 4K Streamable Master Clip (127.0.0.1 Zero-Download Range Streaming Ready) #STREAM #4K #LBBDSA");
+		101,
+		"Anime Abode",
+		extractedAnimeTableText.empty() ? std::string("Fall 2026 Anime List Table") : extractedAnimeTableText);
 	rt.addSpecialMessage(
 		"Audit Bookmark",
 		"#AUDIT",
