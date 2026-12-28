@@ -665,7 +665,7 @@ def do_run(args: argparse.Namespace) -> int:
                     tick_label=f"TICK #{tick_num} ({args.interval_minutes}m)",
                     last_uploaded_count=prev,
                     min_delta=1,
-                    mirror_repo=args.mirror_repo,
+                    mirror_repo=None if args.mirror_on_final_only else args.mirror_repo,
                 )
             with lock:
                 state["last_uploaded"] = new_cnt
@@ -785,7 +785,8 @@ def main() -> int:
             sp.add_argument("--fallback-prefix", default=None, help="Optional baseline prefix to bootstrap from if primary is absent")
         if name == "run":
             sp.add_argument("--step", required=True, help="Step label for ETA logs")
-            sp.add_argument("--interval-minutes", type=float, default=1.0, help="Backup interval in minutes (default 1)")
+            sp.add_argument("--interval-minutes", type=float, default=15.0, help="Backup interval in minutes (default 15)")
+            sp.add_argument("--mirror-on-final-only", action="store_true", help="Skip mid-build cross-repo mirror uploads; mirror 1:1 on FINAL-FLUSH/promote only")
             sp.add_argument("--eta-interval-sec", type=int, default=60, help="ETA heartbeat interval in seconds (default 60)")
             sp.add_argument("--est-sec", type=int, default=600, help="Baseline ETA in seconds")
             sp.add_argument("--link-est-sec", type=int, default=1020, help="Empirical Win64 LTCG linker baseline in seconds (default 1020 = 17m)")
