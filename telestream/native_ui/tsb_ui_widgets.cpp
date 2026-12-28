@@ -58,7 +58,11 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include <QtCore/QRegularExpression>
 #include <QtCore/QUrl>
 #include <QtGui/QClipboard>
+#include <QtCore/QJsonArray>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
 #include <QtGui/QFont>
+#include <QtGui/QFontDatabase>
 #include <QtGui/QFontMetrics>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QLinearGradient>
@@ -1240,18 +1244,17 @@ TsbSpecialMessagesDock::TsbSpecialMessagesDock(
 		pollSpecialMessages();
 	});
 	_pollTimer.setTimerType(Qt::CoarseTimer);
-	_pollTimer.start(500);
+	_pollTimer.start(250);
+	// Fast progressive hydration probes (150ms, 450ms, 1000ms, 2000ms, 4000ms) so newly-opened
+	// sessions hydrate any un-cached RichPage pin near-instantaneously once peer data loads.
 	const auto weakBoot = base::make_weak(this);
-	QTimer::singleShot(2500, this, [weakBoot] {
-		if (const auto dock = weakBoot.get()) {
-			dock->refreshEntries();
-		}
-	});
-	QTimer::singleShot(6000, this, [weakBoot] {
-		if (const auto dock = weakBoot.get()) {
-			dock->refreshEntries();
-		}
-	});
+	for (const int delayMs : { 150, 450, 1000, 2000, 4000 }) {
+		QTimer::singleShot(delayMs, this, [weakBoot] {
+			if (const auto dock = weakBoot.get()) {
+				dock->refreshEntries();
+			}
+		});
+	}
 }
 
 void TsbSpecialMessagesDock::pollSpecialMessages() {
@@ -1263,45 +1266,170 @@ void TsbSpecialMessagesDock::pollSpecialMessages() {
 	}
 }
 
+static constexpr auto kSgRichMarker = "\n[[SG_RICH_V1]]";
+
 static QString SanitizeTableCell(const QString &raw) {
 	QString s = raw;
 	s.replace(QChar('\r'), QChar(' '));
 	s.replace(QChar('\n'), QChar(' '));
-	s.replace(QChar('|'), QChar(0x00A6)); // broken bar so '|' strictly delimits columns
+	s.replace(QChar('|'), QChar(0x00A6));
 	return s.simplified();
+}
+
+enum SgStyleBit : uint32_t {
+	kStyleNone      = 0,
+	kStyleBold      = 1u << 0,
+	kStyleItalic    = 1u << 1,
+	kStyleUnderline = 1u << 2,
+	kStyleStrike    = 1u << 3,
+	kStyleCode      = 1u << 4,
+	kStyleHashtag   = 1u << 5,
+	kStyleLink      = 1u << 6,
+};
+
+struct SgStyleSpan {
+	int offset = 0;
+	int length = 0;
+	uint32_t bits = 0;
+};
+
+struct SgRichRun {
+	QString text;
+	std::vector<SgStyleSpan> spans;
+	bool hasExplicitEntities = false;
+};
+
+static QJsonObject SerializeTextWithEntities(const TextWithEntities &twe) {
+	QJsonObject obj;
+	obj[u"t"_q] = twe.text;
+	QJsonArray ents;
+	for (const auto &ent : twe.entities) {
+		uint32_t bit = 0;
+		switch (ent.type()) {
+		case EntityType::Bold:      bit = kStyleBold; break;
+		case EntityType::Italic:    bit = kStyleItalic; break;
+		case EntityType::Underline: bit = kStyleUnderline; break;
+		case EntityType::StrikeOut: bit = kStyleStrike; break;
+		case EntityType::Code:
+		case EntityType::Pre:       bit = kStyleCode; break;
+		case EntityType::Hashtag:   bit = kStyleHashtag; break;
+		case EntityType::Url:
+		case EntityType::CustomUrl:
+		case EntityType::Mention:   bit = kStyleLink; break;
+		default: break;
+		}
+		if (bit != 0 && ent.length() > 0) {
+			QJsonArray a;
+			a.append(ent.offset());
+			a.append(ent.length());
+			a.append(int(bit));
+			ents.append(a);
+		}
+	}
+	if (!ents.isEmpty()) {
+		obj[u"e"_q] = ents;
+	}
+	return obj;
+}
+
+static SgRichRun DeserializeRichRun(const QJsonObject &obj) {
+	SgRichRun run;
+	run.text = obj.value(u"t"_q).toString();
+	const auto ents = obj.value(u"e"_q).toArray();
+	if (!ents.isEmpty()) {
+		run.hasExplicitEntities = true;
+		for (const auto &v : ents) {
+			const auto a = v.toArray();
+			if (a.size() >= 3) {
+				run.spans.push_back({ a[0].toInt(), a[1].toInt(), uint32_t(a[2].toInt()) });
+			}
+		}
+	}
+	return run;
+}
+
+static int AlignToInt(Iv::RichPage::TableAlignment a) {
+	switch (a) {
+	case Iv::RichPage::TableAlignment::Center: return 1;
+	case Iv::RichPage::TableAlignment::Right:  return 2;
+	default: return 0;
+	}
 }
 
 static void AppendRichPageBlocks(
 		const std::vector<Iv::RichPage::Block> &blocks,
-		QStringList &outLines) {
+		QStringList &plainLines,
+		QJsonArray &jsonBlocks) {
 	using Kind = Iv::RichPage::BlockKind;
 	for (const auto &b : blocks) {
 		switch (b.kind) {
 		case Kind::Table: {
-			const QString tblTitle = b.text.text.text.trimmed();
-			if (!tblTitle.isEmpty()) {
-				outLines.push_back(tblTitle);
+			if (!b.text.text.text.trimmed().isEmpty()) {
+				plainLines.push_back(b.text.text.text.trimmed());
+				QJsonObject titleBlk;
+				titleBlk[u"k"_q] = u"title"_q;
+				titleBlk[u"a"_q] = 1; // Centered above table (1:1 with Telegram Iv table title)
+				titleBlk[u"r"_q] = SerializeTextWithEntities(b.text.text);
+				jsonBlocks.append(titleBlk);
 			}
+			QJsonObject tblBlk;
+			tblBlk[u"k"_q] = u"table"_q;
+			tblBlk[u"bd"_q] = b.bordered;
+			tblBlk[u"st"_q] = b.striped;
+			tblBlk[u"cp"_q] = b.compact;
+			QJsonArray rowsArr;
 			bool emittedHeaderSep = false;
 			for (size_t ri = 0; ri < b.tableRows.size(); ++ri) {
 				const auto &tr = b.tableRows[ri];
 				QStringList cellTexts;
 				bool rowIsHeader = false;
+				QJsonArray cellsArr;
 				for (const auto &cell : tr.cells) {
 					cellTexts.push_back(SanitizeTableCell(cell.text.text.text));
 					if (cell.header) rowIsHeader = true;
+					QJsonObject co;
+					co[u"r"_q] = SerializeTextWithEntities(cell.text.text);
+					co[u"h"_q] = cell.header;
+					co[u"a"_q] = AlignToInt(cell.alignment);
+					cellsArr.append(co);
 				}
 				if (cellTexts.isEmpty()) continue;
-				outLines.push_back(u"| "_q + cellTexts.join(u" | "_q) + u" |"_q);
+				QJsonObject ro;
+				ro[u"h"_q] = rowIsHeader || (ri == 0 && b.tableRows.size() > 1);
+				ro[u"c"_q] = cellsArr;
+				rowsArr.append(ro);
+
+				plainLines.push_back(u"| "_q + cellTexts.join(u" | "_q) + u" |"_q);
 				if (!emittedHeaderSep && (rowIsHeader || ri == 0) && b.tableRows.size() > 1) {
 					QStringList seps;
 					for (int ci = 0; ci < cellTexts.size(); ++ci) seps.push_back(u"---"_q);
-					outLines.push_back(u"| "_q + seps.join(u" | "_q) + u" |"_q);
+					plainLines.push_back(u"| "_q + seps.join(u" | "_q) + u" |"_q);
 					emittedHeaderSep = true;
 				}
 			}
+			if (!rowsArr.isEmpty()) {
+				tblBlk[u"rows"_q] = rowsArr;
+				jsonBlocks.append(tblBlk);
+			}
 			if (!b.caption.text.text.trimmed().isEmpty()) {
-				outLines.push_back(b.caption.text.text.trimmed());
+				plainLines.push_back(b.caption.text.text.trimmed());
+				QJsonObject capBlk;
+				capBlk[u"k"_q] = u"para"_q;
+				capBlk[u"a"_q] = 0;
+				capBlk[u"r"_q] = SerializeTextWithEntities(b.caption.text);
+				jsonBlocks.append(capBlk);
+			}
+			break;
+		}
+		case Kind::Heading: {
+			const QString txt = b.text.text.text.trimmed();
+			if (!txt.isEmpty()) {
+				plainLines.push_back(txt);
+				QJsonObject hb;
+				hb[u"k"_q] = u"title"_q;
+				hb[u"a"_q] = 1;
+				hb[u"r"_q] = SerializeTextWithEntities(b.text.text);
+				jsonBlocks.append(hb);
 			}
 			break;
 		}
@@ -1314,31 +1442,67 @@ static void AppendRichPageBlocks(
 				else if (b.listKind == Iv::RichPage::ListKind::Ordered) prefix = QString::number(ord++) + u". "_q;
 				else prefix = u"• "_q;
 				const QString txt = li.text.text.text.trimmed();
-				if (!txt.isEmpty()) outLines.push_back(prefix + txt);
-				if (!li.blocks.empty()) AppendRichPageBlocks(li.blocks, outLines);
+				if (!txt.isEmpty()) {
+					plainLines.push_back(prefix + txt);
+					TextWithEntities prefixed = li.text.text;
+					prefixed.text = prefix + prefixed.text;
+					for (auto &ent : prefixed.entities) {
+						ent.shiftRight(prefix.size());
+					}
+					QJsonObject pb;
+					pb[u"k"_q] = u"para"_q;
+					pb[u"a"_q] = 0;
+					pb[u"r"_q] = SerializeTextWithEntities(prefixed);
+					jsonBlocks.append(pb);
+				}
+				if (!li.blocks.empty()) AppendRichPageBlocks(li.blocks, plainLines, jsonBlocks);
 			}
 			break;
 		}
 		default: {
 			const QString txt = b.text.text.text.trimmed();
-			if (!txt.isEmpty()) outLines.push_back(txt);
-			if (!b.blocks.empty()) AppendRichPageBlocks(b.blocks, outLines);
+			if (!txt.isEmpty()) {
+				plainLines.push_back(txt);
+				QJsonObject pb;
+				pb[u"k"_q] = u"para"_q;
+				pb[u"a"_q] = 0;
+				pb[u"r"_q] = SerializeTextWithEntities(b.text.text);
+				jsonBlocks.append(pb);
+			}
+			if (!b.blocks.empty()) AppendRichPageBlocks(b.blocks, plainLines, jsonBlocks);
 			const QString cap = b.caption.text.text.trimmed();
-			if (!cap.isEmpty() && cap != txt) outLines.push_back(cap);
+			if (!cap.isEmpty() && cap != txt) {
+				plainLines.push_back(cap);
+				QJsonObject cb;
+				cb[u"k"_q] = u"para"_q;
+				cb[u"a"_q] = 0;
+				cb[u"r"_q] = SerializeTextWithEntities(b.caption.text);
+				jsonBlocks.append(cb);
+			}
 			break;
 		}
 		}
 	}
 }
 
+struct DockTableCell {
+	SgRichRun run;
+	bool isHeader = false;
+	int align = 0; // 0=Left, 1=Center, 2=Right
+};
+
 struct DockParsedTableRow {
-	QStringList cells;
+	std::vector<DockTableCell> cells;
 	bool isHeader = false;
 };
 
 struct DockContentBlock {
 	bool isTable = false;
-	QString text; // non-table paragraph
+	bool isTitle = false;
+	bool bordered = true;
+	bool striped = true;
+	int align = 0; // 0=Left, 1=Center, 2=Right
+	SgRichRun run;
 	std::vector<DockParsedTableRow> rows;
 	int colCount = 0;
 };
@@ -1373,7 +1537,61 @@ static QStringList SplitPipeTableCells(const QString &line) {
 
 static std::vector<DockContentBlock> ParseSpecialCardBlocks(const QString &fullText) {
 	std::vector<DockContentBlock> blocks;
-	const QStringList lines = fullText.split(QChar('\n'));
+	const QString marker = QString::fromLatin1(kSgRichMarker);
+	const int mPos = fullText.indexOf(marker);
+	if (mPos >= 0) {
+		const QByteArray rawJson = fullText.mid(mPos + marker.size()).trimmed().toUtf8();
+		const auto doc = QJsonDocument::fromJson(rawJson);
+		if (doc.isArray()) {
+			for (const auto &v : doc.array()) {
+				const auto obj = v.toObject();
+				const QString kind = obj.value(u"k"_q).toString();
+				if (kind == u"table"_q) {
+					DockContentBlock tbl;
+					tbl.isTable = true;
+					tbl.bordered = obj.value(u"bd"_q).toBool(true);
+					tbl.striped = obj.value(u"st"_q).toBool(true);
+					for (const auto &rv : obj.value(u"rows"_q).toArray()) {
+						const auto ro = rv.toObject();
+						DockParsedTableRow r;
+						r.isHeader = ro.value(u"h"_q).toBool(false);
+						for (const auto &cv : ro.value(u"c"_q).toArray()) {
+							const auto co = cv.toObject();
+							DockTableCell c;
+							c.run = DeserializeRichRun(co.value(u"r"_q).toObject());
+							c.isHeader = co.value(u"h"_q).toBool(r.isHeader);
+							c.align = co.value(u"a"_q).toInt(c.isHeader ? 1 : 0);
+							r.cells.push_back(std::move(c));
+						}
+						tbl.colCount = std::max(tbl.colCount, int(r.cells.size()));
+						tbl.rows.push_back(std::move(r));
+					}
+					if (!tbl.rows.empty() && tbl.colCount > 0) {
+						for (auto &r : tbl.rows) {
+							while (int(r.cells.size()) < tbl.colCount) {
+								r.cells.push_back(DockTableCell{});
+							}
+						}
+						blocks.push_back(std::move(tbl));
+					}
+				} else {
+					DockContentBlock pb;
+					pb.isTable = false;
+					pb.isTitle = (kind == u"title"_q);
+					pb.align = obj.value(u"a"_q).toInt(pb.isTitle ? 1 : 0);
+					pb.run = DeserializeRichRun(obj.value(u"r"_q).toObject());
+					blocks.push_back(std::move(pb));
+				}
+			}
+			if (!blocks.empty()) {
+				return blocks;
+			}
+		}
+	}
+
+	// Fallback plain-text / Markdown pipe-table parser for legacy or manual pins
+	const QString plain = (mPos >= 0) ? fullText.left(mPos) : fullText;
+	const QStringList lines = plain.split(QChar('\n'));
 	int i = 0;
 	while (i < lines.size()) {
 		if (IsPipeTableLine(lines[i])) {
@@ -1388,23 +1606,29 @@ static std::vector<DockContentBlock> ParseSpecialCardBlocks(const QString &fullT
 					continue;
 				}
 				DockParsedTableRow r;
-				r.cells = cells;
 				r.isHeader = (dataIdx == 0);
-				tbl.colCount = std::max(tbl.colCount, int(cells.size()));
+				for (const auto &cs : cells) {
+					DockTableCell c;
+					c.run.text = cs;
+					c.isHeader = r.isHeader;
+					c.align = r.isHeader ? 1 : 0;
+					r.cells.push_back(std::move(c));
+				}
+				tbl.colCount = std::max(tbl.colCount, int(r.cells.size()));
 				tbl.rows.push_back(std::move(r));
 				++dataIdx;
 				++i;
 			}
 			if (!tbl.rows.empty() && tbl.colCount > 0) {
 				for (auto &r : tbl.rows) {
-					while (r.cells.size() < tbl.colCount) r.cells.push_back(QString());
+					while (int(r.cells.size()) < tbl.colCount) r.cells.push_back(DockTableCell{});
 				}
 				blocks.push_back(std::move(tbl));
 			}
 		} else {
 			DockContentBlock para;
 			para.isTable = false;
-			para.text = lines[i];
+			para.run.text = lines[i];
 			blocks.push_back(std::move(para));
 			++i;
 		}
@@ -1412,26 +1636,117 @@ static std::vector<DockContentBlock> ParseSpecialCardBlocks(const QString &fullT
 	return blocks;
 }
 
+static QFont MakeSgFont(const QFont &base, uint32_t bits) {
+	QFont f = (bits & kStyleCode)
+		? QFontDatabase::systemFont(QFontDatabase::FixedFont)
+		: base;
+	f.setPixelSize(std::max(10, base.pixelSize() > 0 ? base.pixelSize() : 11));
+	if (bits & kStyleBold) f.setBold(true);
+	if (bits & kStyleItalic) f.setItalic(true);
+	if (bits & kStyleUnderline) f.setUnderline(true);
+	if (bits & kStyleStrike) f.setStrikeOut(true);
+	return f;
+}
+
+static uint32_t StyleBitsAt(const SgRichRun &run, int charIdx, uint32_t baseBits) {
+	uint32_t b = baseBits;
+	for (const auto &sp : run.spans) {
+		if (charIdx >= sp.offset && charIdx < sp.offset + sp.length) {
+			b |= sp.bits;
+		}
+	}
+	return b;
+}
+
+struct SgStyledWord {
+	QString text;
+	uint32_t bits = 0;
+	bool isSpace = false;
+};
+
+static std::vector<SgStyledWord> TokenizeRichRun(const SgRichRun &run, uint32_t baseBits) {
+	std::vector<SgStyledWord> out;
+	const QString &s = run.text;
+	if (s.isEmpty()) return out;
+
+	// Build per-char style mask; if no explicit hashtag entities exist, detect plain hashtags
+	// ONLY outside Code/Pre spans and NEVER splitting contractions like "#I'm".
+	std::vector<uint32_t> masks(size_t(s.size()), baseBits);
+	bool anyCode = false;
+	bool anyExplicitHashtag = false;
+	for (const auto &sp : run.spans) {
+		if (sp.bits & kStyleCode) anyCode = true;
+		if (sp.bits & kStyleHashtag) anyExplicitHashtag = true;
+		const int a = std::clamp(sp.offset, 0, int(s.size()));
+		const int b = std::clamp(sp.offset + sp.length, a, int(s.size()));
+		for (int i = a; i < b; ++i) masks[size_t(i)] |= sp.bits;
+	}
+	if (!anyExplicitHashtag) {
+		static const QRegularExpression kSafeHashtagRe(u"(?:^|\\s)(#[\\p{L}\\p{N}_]{2,})(?=$|[\\s,.;:!?()\\[\\]])"_q);
+		auto it = kSafeHashtagRe.globalMatch(s);
+		while (it.hasNext()) {
+			const auto m = it.next();
+			const int st = m.capturedStart(1);
+			const int en = m.capturedEnd(1);
+			bool inCode = false;
+			for (int i = st; i < en; ++i) {
+				if (masks[size_t(i)] & kStyleCode) { inCode = true; break; }
+			}
+			if (!inCode) {
+				for (int i = st; i < en; ++i) masks[size_t(i)] |= kStyleHashtag;
+			}
+		}
+	}
+	(void)anyCode;
+
+	int pos = 0;
+	while (pos < s.size()) {
+		const bool sp = s[pos].isSpace();
+		const uint32_t b = masks[size_t(pos)];
+		int end = pos + 1;
+		while (end < s.size() && (s[end].isSpace() == sp) && (sp || masks[size_t(end)] == b)) {
+			++end;
+		}
+		out.push_back({ s.mid(pos, end - pos), b, sp });
+		pos = end;
+	}
+	return out;
+}
+
 static std::vector<int> ComputeTableColumnWidths(
 		const DockContentBlock &tbl,
 		int totalW,
-		const QFontMetrics &fmBody,
-		const QFontMetrics &fmHdr) {
+		const QFont &fBody) {
 	const int cols = std::max(1, tbl.colCount);
-	std::vector<int> maxNatural(cols, 28);
+	std::vector<int> maxNatural(cols, 34);
+	std::vector<int> minRequired(cols, 34);
 	for (const auto &r : tbl.rows) {
-		const QFontMetrics &fm = r.isHeader ? fmHdr : fmBody;
 		for (int c = 0; c < cols; ++c) {
-			const QString &txt = r.cells[c];
-			// Measure longest word or full short label
-			const int fullW = fm.horizontalAdvance(txt) + 10;
-			int minW = 28;
-			for (const QString &w : txt.split(QChar(' '), Qt::SkipEmptyParts)) {
-				minW = std::max(minW, fm.horizontalAdvance(w) + 8);
+			const auto &cell = r.cells[c];
+			const uint32_t baseB = cell.isHeader ? kStyleBold : kStyleNone;
+			const auto words = TokenizeRichRun(cell.run, baseB);
+			int fullW = 12;
+			int longestWord = 30;
+			for (const auto &w : words) {
+				const QFontMetrics fm(MakeSgFont(fBody, w.bits));
+				const int ww = fm.horizontalAdvance(w.isSpace ? u" "_q : w.text);
+				fullW += ww;
+				if (!w.isSpace) {
+					longestWord = std::max(longestWord, ww + 12);
+				}
 			}
-			const int cap = (cols >= 3) ? std::max(minW, std::min(fullW, int(totalW * 0.52))) : fullW;
+			minRequired[c] = std::max(minRequired[c], std::min(longestWord, int(totalW * 0.42)));
+			const int cap = (cols >= 3) ? std::max(minRequired[c], std::min(fullW, int(totalW * 0.56))) : fullW;
 			maxNatural[c] = std::max(maxNatural[c], cap);
 		}
+	}
+	// For 3-column tables where col 0 is narrow (e.g. Serial) and col 2 is medium (e.g. #F2026AL__01),
+	// keep col 0 & col 2 tight to their natural width so col 1 (Title) gets maximum readable width!
+	if (cols == 3 && (maxNatural[0] + maxNatural[2] < int(totalW * 0.55))) {
+		const int w0 = std::clamp(maxNatural[0], 36, int(totalW * 0.16));
+		const int w2 = std::clamp(maxNatural[2], 78, int(totalW * 0.34));
+		const int w1 = std::max(60, totalW - w0 - w2);
+		return { w0, w1, w2 };
 	}
 	int sum = 0;
 	for (int w : maxNatural) sum += w;
@@ -1440,9 +1755,9 @@ static std::vector<int> ComputeTableColumnWidths(
 	int used = 0;
 	for (int c = 0; c < cols; ++c) {
 		if (c == cols - 1) {
-			widths[c] = std::max(28, totalW - used);
+			widths[c] = std::max(30, totalW - used);
 		} else {
-			const int w = std::clamp(int((double(maxNatural[c]) / double(sum)) * totalW), 28, std::max(28, totalW - (cols - 1 - c) * 28));
+			const int w = std::clamp(int((double(maxNatural[c]) / double(sum)) * totalW), 30, std::max(30, totalW - (cols - 1 - c) * 30));
 			widths[c] = w;
 			used += w;
 		}
@@ -1451,21 +1766,26 @@ static std::vector<int> ComputeTableColumnWidths(
 }
 
 QString ExtractSpecialMessageText(not_null<HistoryItem*> item) {
-	QString out = item->originalText().text.trimmed();
-	// Primary fix (#111): Extract full Iv::RichPage content including BlockKind::Table rows & cells!
+	// Primary fix (#111): When a message has an Iv::RichPage (e.g., native Telegram Table/Article),
+	// use ONLY the canonical Iv::RichPage content — NEVER prepend item->originalText(), because
+	// Telegram stores a foreign legacy fallback ("Fall 2026 Anime List Table") in originalText().
 	const auto rich = item->fullRichPage() ? item->fullRichPage() : item->richPage();
 	if (rich && !rich->blocks.empty()) {
-		QStringList richLines;
-		AppendRichPageBlocks(rich->blocks, richLines);
-		const QString richJoined = richLines.join(u"\n"_q).trimmed();
-		if (!richJoined.isEmpty()) {
-			if (out.isEmpty()) {
-				out = richJoined;
-			} else if (!out.contains(richJoined)) {
-				out += u"\n"_q + richJoined;
+		QStringList plainLines;
+		QJsonArray jsonBlocks;
+		AppendRichPageBlocks(rich->blocks, plainLines, jsonBlocks);
+		const QString plainJoined = plainLines.join(u"\n"_q).trimmed();
+		if (!plainJoined.isEmpty()) {
+			if (!jsonBlocks.isEmpty()) {
+				const QString jsonStr = QString::fromUtf8(
+					QJsonDocument(jsonBlocks).toJson(QJsonDocument::Compact));
+				return plainJoined + QString::fromLatin1(kSgRichMarker) + jsonStr;
 			}
+			return plainJoined;
 		}
 	}
+
+	QString out = item->originalText().text.trimmed();
 	if (const auto media = item->media()) {
 		if (const auto tl = media->todolist()) {
 			QStringList parts;
@@ -1554,8 +1874,10 @@ void TsbSpecialMessagesDock::refreshEntries() {
 			const FullMsgId fid(PeerId(r.chatId), MsgId(r.messageId));
 			if (const auto liveMsg = session.data().message(fid)) {
 				const QString extracted = ExtractSpecialMessageText(liveMsg);
-				const bool betterText = !extracted.isEmpty() && (
-					extracted.size() > r.fullText.size()
+				const QString richMark = QString::fromLatin1(kSgRichMarker);
+				const bool betterText = !extracted.isEmpty() && extracted != r.fullText && (
+					(extracted.contains(richMark) && !r.fullText.contains(richMark))
+					|| extracted.size() > r.fullText.size()
 					|| (!r.fullText.contains(QChar('\n')) && extracted.contains(QChar('\n'))));
 				if (betterText) {
 					r.fullText = extracted;
@@ -1570,9 +1892,11 @@ void TsbSpecialMessagesDock::refreshEntries() {
 						idx, extracted.toUtf8().toStdString(), liveChat.toUtf8().toStdString());
 				}
 			} else {
+				const QString richMark = QString::fromLatin1(kSgRichMarker);
 				const bool wantsRemoteHydrate = r.fullText.isEmpty()
 					|| r.fullText == r.title
-					|| !r.fullText.contains(QChar('\n'));
+					|| !r.fullText.contains(QChar('\n'))
+					|| (r.fullText.contains(u"| "_q) && !r.fullText.contains(richMark));
 				const uint64_t reqKey = (r.chatId << 24) ^ uint64_t(r.messageId);
 				if (wantsRemoteHydrate) {
 					if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
@@ -1596,6 +1920,7 @@ void TsbSpecialMessagesDock::refreshEntries() {
 											::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
 												idx, extracted.toUtf8().toStdString(),
 												loaded->history()->peer->name().toUtf8().toStdString());
+											dock->refreshEntries();
 										}
 									}
 								}
@@ -1626,28 +1951,27 @@ void TsbSpecialMessagesDock::computeContentHeight() {
 		return;
 	}
 	QFont fBody = font();
-	fBody.setPointSizeF(std::max(8.5, fBody.pointSizeF() > 0 ? fBody.pointSizeF() - 0.5 : 9.0));
-	QFont fTag = fBody;
-	fTag.setBold(true);
+	fBody.setPixelSize(11);
 	const QFontMetrics fmBody(fBody);
-	const QFontMetrics fmTag(fTag);
-	const int lineH = std::max(16, fmBody.height() + 2);
+	const int lineH = std::max(17, fmBody.height() + 3);
 	const int effW = (width() > 80) ? width() : 260;
 	const int cardW = std::max(120, effW - 18);
 	const int maxTextW = std::max(60, cardW - 20);
-	static const QRegularExpression kHashtagRe(u"(#[\\p{L}\\p{N}_]+)"_q);
 
-	auto countWrappedLines = [&](const QString &text, int maxW, bool isHdr) {
-		const QFontMetrics &fm = isHdr ? fmTag : fmBody;
+	auto countRunLines = [&](const SgRichRun &run, int maxW, uint32_t baseBits) {
+		const auto words = TokenizeRichRun(run, baseBits);
+		if (words.empty()) return 1;
 		int l = 0, cx = 0;
-		const QStringList words = text.split(QChar(' '), Qt::SkipEmptyParts);
-		if (words.isEmpty()) return 1;
-		for (int wi = 0; wi < words.size(); ++wi) {
-			const QString &w = words[wi];
-			const int ww = fm.horizontalAdvance(w) + (w.contains(QChar('#')) ? 4 : 0);
-			const int sp = (cx > 0) ? fm.horizontalAdvance(QChar(' ')) : 0;
-			if (cx > 0 && cx + sp + ww > maxW) { ++l; cx = ww; }
-			else { cx += sp + ww; }
+		for (const auto &w : words) {
+			const QFontMetrics fm(MakeSgFont(fBody, w.bits));
+			if (w.isSpace) {
+				const int sw = fm.horizontalAdvance(QChar(' '));
+				if (cx > 0 && cx + sw <= maxW) cx += sw;
+				continue;
+			}
+			const int ww = fm.horizontalAdvance(w.text);
+			if (cx > 0 && cx + ww > maxW) { ++l; cx = ww; }
+			else { cx += ww; }
 		}
 		return std::max(1, l + 1);
 	};
@@ -1658,25 +1982,26 @@ void TsbSpecialMessagesDock::computeContentHeight() {
 		int bodyH = 0;
 		for (const auto &blk : blocks) {
 			if (blk.isTable) {
-				const auto colW = ComputeTableColumnWidths(blk, maxTextW, fmBody, fmTag);
+				const auto colW = ComputeTableColumnWidths(blk, maxTextW, fBody);
 				for (const auto &tr : blk.rows) {
 					int maxCellLines = 1;
 					for (int ci = 0; ci < blk.colCount; ++ci) {
-						const int cw = std::max(18, colW[ci] - 8);
-						maxCellLines = std::max(maxCellLines, countWrappedLines(tr.cells[ci], cw, tr.isHeader));
+						const auto &cell = tr.cells[ci];
+						const int cw = std::max(20, colW[ci] - 12);
+						const uint32_t bb = cell.isHeader ? kStyleBold : kStyleNone;
+						maxCellLines = std::max(maxCellLines, countRunLines(cell.run, cw, bb));
 					}
-					bodyH += maxCellLines * lineH + 6;
+					bodyH += maxCellLines * lineH + 10;
 				}
-				bodyH += 4;
+				bodyH += 6;
+			} else if (blk.run.text.trimmed().isEmpty()) {
+				bodyH += lineH / 2;
 			} else {
-				if (blk.text.trimmed().isEmpty()) {
-					bodyH += lineH / 2;
-				} else {
-					bodyH += countWrappedLines(blk.text, maxTextW, false) * lineH;
-				}
+				const uint32_t bb = blk.isTitle ? kStyleBold : kStyleNone;
+				bodyH += countRunLines(blk.run, maxTextW, bb) * lineH + (blk.isTitle ? 4 : 0);
 			}
 		}
-		const int cardH = 22 + std::max(lineH, bodyH) + 10;
+		const int cardH = 22 + std::max(lineH, bodyH) + 12;
 		totalY += cardH + 6;
 	}
 	_contentHeight = totalY + 6;
@@ -2064,117 +2389,161 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 
 	struct TokenDraw {
 		QString text;
-		bool isTag = false;
+		uint32_t bits = 0;
 		int x = 0;
 		int lineIdx = 0;
 		int w = 0;
 	};
+	struct LineMeta {
+		int width = 0;
+	};
 
-	auto layoutWrappedTokens = [&](const QString &para, int maxW, bool boldBase, std::vector<TokenDraw> &outTokens) -> int {
-		const QFontMetrics &fmBase = boldBase ? fmTag : fmBody;
+	const int cellPadX = 6;
+	const int cellPadY = 5;
+	const int rowLineH = std::max(17, fmBody.height() + 3);
+
+	auto layoutRichRun = [&](const SgRichRun &run, int maxW, uint32_t baseBits, std::vector<TokenDraw> &outTokens, std::vector<LineMeta> &outLines) -> int {
+		const auto words = TokenizeRichRun(run, baseBits);
 		int curLine = 0, curX = 0;
-		int pos = 0;
-		while (pos < para.size()) {
-			const bool isSpace = para[pos].isSpace();
-			int end = pos + 1;
-			while (end < para.size() && (para[end].isSpace() == isSpace)) ++end;
-			const QString chunk = para.mid(pos, end - pos);
-			pos = end;
-			if (isSpace) {
-				const int sw = fmBase.horizontalAdvance(QChar(' '));
-				if (curX > 0 && curX + sw <= maxW) curX += sw;
+		outLines.clear();
+		outLines.push_back({ 0 });
+		for (const auto &w : words) {
+			const QFontMetrics fm(MakeSgFont(fBody, w.bits));
+			if (w.isSpace) {
+				const int sw = fm.horizontalAdvance(QChar(' '));
+				if (curX > 0 && curX + sw <= maxW) {
+					curX += sw;
+				}
 				continue;
 			}
-			const auto m = kHashtagRe.match(chunk);
-			auto emitSub = [&](const QString &sub, bool isTag) {
-				if (sub.isEmpty()) return;
-				const int w = isTag ? (fmTag.horizontalAdvance(sub) + 6) : fmBase.horizontalAdvance(sub);
-				if (curX > 0 && curX + w > maxW) { ++curLine; curX = 0; }
-				outTokens.push_back({ sub, isTag, curX, curLine, w });
-				curX += w;
-			};
-			if (m.hasMatch()) {
-				if (m.capturedStart() > 0) emitSub(chunk.left(m.capturedStart()), false);
-				emitSub(m.captured(1), true);
-				if (m.capturedEnd() < chunk.size()) emitSub(chunk.mid(m.capturedEnd()), false);
-			} else {
-				emitSub(chunk, false);
+			const int ww = fm.horizontalAdvance(w.text);
+			if (curX > 0 && curX + ww > maxW) {
+				++curLine;
+				curX = 0;
+				outLines.push_back({ 0 });
 			}
+			outTokens.push_back({ w.text, w.bits, curX, curLine, ww });
+			curX += ww;
+			outLines[size_t(curLine)].width = curX;
 		}
-		return std::max(1, curLine + 1);
+		return std::max(1, int(outLines.size()));
 	};
 
-	auto drawTokens = [&](const std::vector<TokenDraw> &tokens, int originX, int originY, uint64 chatId, bool boldBase) {
+	auto drawAlignedTokens = [&](
+			const std::vector<TokenDraw> &tokens,
+			const std::vector<LineMeta> &lines,
+			int boxX,
+			int boxY,
+			int boxW,
+			int boxH,
+			int align,
+			bool vCenter,
+			uint64 chatId) {
+		const int totalTextH = int(lines.size()) * rowLineH;
+		const int startY = vCenter ? (boxY + std::max(0, (boxH - totalTextH) / 2)) : boxY;
 		for (const auto &tk : tokens) {
-			const QRect tr(originX + tk.x, originY + tk.lineIdx * lineH, tk.w, lineH);
-			if (tk.isTag) {
-				const bool tHov = tr.contains(_hoverPos);
+			const int lw = (tk.lineIdx < int(lines.size())) ? lines[size_t(tk.lineIdx)].width : 0;
+			int dx = 0;
+			if (align == 1) dx = std::max(0, (boxW - lw) / 2);
+			else if (align == 2) dx = std::max(0, boxW - lw);
+			const QRect tr(boxX + dx + tk.x, startY + tk.lineIdx * rowLineH, tk.w, rowLineH);
+			const bool isTag = (tk.bits & kStyleHashtag) != 0;
+			const bool isLink = (tk.bits & kStyleLink) != 0;
+			const bool tHov = isTag && tr.contains(_hoverPos);
+			if (tHov) {
 				QPainterPath tp;
-				tp.addRoundedRect(QRectF(tr.adjusted(0, 1, 0, -1)), 3.0, 3.0);
-				p.fillPath(tp, WithAlpha(accent, tHov ? 85 : 35));
-				p.setFont(fTag);
-				p.setPen(accentTxt);
-				p.drawText(tr, Qt::AlignCenter, tk.text);
-				_tagHits.push_back({ tr, tk.text, chatId });
-			} else {
-				p.setFont(boldBase ? fTag : fBody);
-				p.setPen(boldBase ? accentTxt : fgMain);
-				p.drawText(tr, Qt::AlignLeft | Qt::AlignVCenter, tk.text);
+				tp.addRoundedRect(QRectF(tr.adjusted(-2, 1, 2, -1)), 3.0, 3.0);
+				p.fillPath(tp, WithAlpha(accent, 45));
+			}
+			QFont f = MakeSgFont(fBody, tk.bits);
+			if (tHov) f.setUnderline(true);
+			p.setFont(f);
+			p.setPen((isTag || isLink) ? accentTxt : fgMain);
+			p.drawText(tr, Qt::AlignLeft | Qt::AlignVCenter, tk.text);
+			if (isTag) {
+				_tagHits.push_back({ tr.adjusted(-2, 0, 2, 0), tk.text, chatId });
 			}
 		}
 	};
+
+	const QColor gridBorderCol = WithAlpha(fgSub, 78);
+	const QColor gridInnerCol  = WithAlpha(fgSub, 52);
+	const QColor tblBgBase     = WithAlpha(bgHead, 155);
+	const QColor tblHdrBg      = WithAlpha(bgMain, 130);
+	const QColor tblStripeBg   = WithAlpha(bgMain, 60);
 
 	for (int i = 0; i < int(_rows.size()); ++i) {
 		const auto &row = _rows[i];
 		const auto blocks = ParseSpecialCardBlocks(row.fullText);
 
+		struct LaidOutCell {
+			std::vector<TokenDraw> tokens;
+			std::vector<LineMeta> lines;
+			int align = 0;
+			bool isHeader = false;
+		};
 		struct LaidOutBlock {
 			bool isTable = false;
+			bool isTitle = false;
+			bool bordered = true;
+			bool striped = true;
+			int align = 0;
 			int height = 0;
 			std::vector<TokenDraw> paraTokens;
+			std::vector<LineMeta> paraLines;
 			std::vector<int> colWidths;
 			std::vector<int> rowHeights;
 			std::vector<bool> rowIsHeader;
-			std::vector<std::vector<std::vector<TokenDraw>>> cellTokens;
+			std::vector<std::vector<LaidOutCell>> cells;
 		};
 		std::vector<LaidOutBlock> laidOut;
 		int totalBodyH = 0;
 		for (const auto &blk : blocks) {
 			LaidOutBlock lb;
 			lb.isTable = blk.isTable;
+			lb.isTitle = blk.isTitle;
+			lb.bordered = blk.bordered;
+			lb.striped = blk.striped;
+			lb.align = blk.align;
 			if (blk.isTable) {
-				lb.colWidths = ComputeTableColumnWidths(blk, maxTextW, fmBody, fmTag);
+				lb.colWidths = ComputeTableColumnWidths(blk, maxTextW, fBody);
 				lb.rowHeights.reserve(blk.rows.size());
 				lb.rowIsHeader.reserve(blk.rows.size());
-				lb.cellTokens.resize(blk.rows.size());
+				lb.cells.resize(blk.rows.size());
 				int tblH = 0;
 				for (size_t ri = 0; ri < blk.rows.size(); ++ri) {
 					const auto &tr = blk.rows[ri];
 					lb.rowIsHeader.push_back(tr.isHeader);
-					lb.cellTokens[ri].resize(blk.colCount);
+					lb.cells[ri].resize(size_t(blk.colCount));
 					int maxLines = 1;
 					for (int ci = 0; ci < blk.colCount; ++ci) {
-						const int cw = std::max(18, lb.colWidths[ci] - 8);
-						const int nl = layoutWrappedTokens(tr.cells[ci], cw, tr.isHeader, lb.cellTokens[ri][ci]);
+						const auto &cell = tr.cells[ci];
+						const int cw = std::max(20, lb.colWidths[ci] - cellPadX * 2);
+						const uint32_t bb = cell.isHeader ? kStyleBold : kStyleNone;
+						auto &lc = lb.cells[ri][ci];
+						lc.align = cell.align;
+						lc.isHeader = cell.isHeader;
+						const int nl = layoutRichRun(cell.run, cw, bb, lc.tokens, lc.lines);
 						maxLines = std::max(maxLines, nl);
 					}
-					const int rh = maxLines * lineH + 6;
+					const int rh = maxLines * rowLineH + cellPadY * 2;
 					lb.rowHeights.push_back(rh);
 					tblH += rh;
 				}
-				lb.height = tblH + 4;
-			} else if (blk.text.trimmed().isEmpty()) {
-				lb.height = lineH / 2;
+				lb.height = tblH + 6;
+			} else if (blk.run.text.trimmed().isEmpty()) {
+				lb.height = rowLineH / 2;
 			} else {
-				const int nl = layoutWrappedTokens(blk.text, maxTextW, false, lb.paraTokens);
-				lb.height = nl * lineH;
+				const uint32_t bb = blk.isTitle ? kStyleBold : kStyleNone;
+				const int nl = layoutRichRun(blk.run, maxTextW, bb, lb.paraTokens, lb.paraLines);
+				lb.height = nl * rowLineH + (blk.isTitle ? 4 : 0);
 			}
 			totalBodyH += lb.height;
 			laidOut.push_back(std::move(lb));
 		}
 
 		const int cardHeaderH = 22;
-		const int cardH = cardHeaderH + std::max(lineH, totalBodyH) + 10;
+		const int cardH = cardHeaderH + std::max(rowLineH, totalBodyH) + 12;
 		const QRect cardR(cardX, y, cardW, cardH);
 
 		if (cardR.bottom() >= listArea.top() && cardR.top() <= listArea.bottom()) {
@@ -2226,51 +2595,65 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 				Qt::AlignLeft | Qt::AlignVCenter,
 				fmHdr.elidedText(hdrLabel, Qt::ElideRight, hdrW));
 
-			// Card body: render paragraphs AND native bordered tables with clickable #hashtag spans
+			// Card body: 1:1 RichPage paragraphs, centered titles & native bordered tables
 			int curBodyY = cardR.top() + cardHeaderH + 2;
 			const int originX = cardR.left() + textPadX;
 			for (const auto &lb : laidOut) {
 				if (!lb.isTable) {
 					if (!lb.paraTokens.empty()) {
-						drawTokens(lb.paraTokens, originX, curBodyY, row.chatId, false);
+						drawAlignedTokens(
+							lb.paraTokens, lb.paraLines,
+							originX, curBodyY, maxTextW, lb.height,
+							lb.align, lb.isTitle, row.chatId);
 					}
 					curBodyY += lb.height;
 					continue;
 				}
-				const int tblY = curBodyY + 2;
-				const int tblH = lb.height - 4;
+				const int tblY = curBodyY + 3;
+				const int tblH = lb.height - 6;
 				const QRect tblRect(originX, tblY, maxTextW, tblH);
 				QPainterPath tpBorder;
-				tpBorder.addRoundedRect(QRectF(tblRect), 4.0, 4.0);
-				p.fillPath(tpBorder, WithAlpha(bgHead, 165));
+				tpBorder.addRoundedRect(QRectF(tblRect), 6.0, 6.0);
+				p.save();
+				p.setClipPath(tpBorder);
+				p.fillPath(tpBorder, tblBgBase);
 
 				int ry = tblY;
 				for (size_t ri = 0; ri < lb.rowHeights.size(); ++ri) {
 					const int rh = lb.rowHeights[ri];
 					const bool isHdr = lb.rowIsHeader[ri];
 					if (isHdr) {
-						p.fillRect(QRect(originX, ry, maxTextW, rh), WithAlpha(accent, 45));
-					} else if (ri % 2 == 0) {
-						p.fillRect(QRect(originX, ry, maxTextW, rh), WithAlpha(bgMain, 90));
+						p.fillRect(QRect(originX, ry, maxTextW, rh), tblHdrBg);
+					} else if (lb.striped && (ri % 2 == 1)) {
+						p.fillRect(QRect(originX, ry, maxTextW, rh), tblStripeBg);
 					}
 					int cx = originX;
 					for (size_t ci = 0; ci < lb.colWidths.size(); ++ci) {
 						const int cw = lb.colWidths[ci];
-						drawTokens(lb.cellTokens[ri][ci], cx + 4, ry + 3, row.chatId, isHdr);
-						if (ci + 1 < lb.colWidths.size()) {
-							p.setPen(QPen(WithAlpha(borderCol, 120), 1.0));
+						const auto &lc = lb.cells[ri][ci];
+						drawAlignedTokens(
+							lc.tokens, lc.lines,
+							cx + cellPadX, ry + cellPadY,
+							std::max(10, cw - cellPadX * 2),
+							std::max(rowLineH, rh - cellPadY * 2),
+							lc.align, true, row.chatId);
+						if (lb.bordered && (ci + 1 < lb.colWidths.size())) {
+							p.setPen(QPen(gridInnerCol, 1.0));
 							p.drawLine(cx + cw, ry, cx + cw, ry + rh);
 						}
 						cx += cw;
 					}
-					if (ri + 1 < lb.rowHeights.size()) {
-						p.setPen(QPen(WithAlpha(borderCol, 120), 1.0));
+					if (lb.bordered && (ri + 1 < lb.rowHeights.size())) {
+						p.setPen(QPen(isHdr ? gridBorderCol : gridInnerCol, 1.0));
 						p.drawLine(originX, ry + rh, originX + maxTextW, ry + rh);
 					}
 					ry += rh;
 				}
-				p.setPen(QPen(WithAlpha(borderCol, 190), 1.0));
-				p.drawPath(tpBorder);
+				p.restore();
+				if (lb.bordered) {
+					p.setPen(QPen(gridBorderCol, 1.0));
+					p.drawPath(tpBorder);
+				}
 				curBodyY += lb.height;
 			}
 		}
