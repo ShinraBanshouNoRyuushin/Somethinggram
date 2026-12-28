@@ -1535,7 +1535,7 @@ public:
 		if (_selRowIdx != idx || !_selection.empty()) {
 			clearSelection();
 		}
-		ClickHandler::pressed();
+		(void)ClickHandler::pressed();
 		v.view->updatePressed(localPt);
 		_dock->update();
 		return true;
@@ -1732,7 +1732,7 @@ private:
 };
 
 static SpecialDockNativeState *GetNativeState(const TsbSpecialMessagesDock *dock) {
-	return dock->findChild<SpecialDockNativeState*>(u"sg_special_dock_native_state"_q);
+	return static_cast<SpecialDockNativeState*>(dock->findChild<QObject*>(u"sg_special_dock_native_state"_q, Qt::FindDirectChildrenOnly));
 }
 
 } // namespace
