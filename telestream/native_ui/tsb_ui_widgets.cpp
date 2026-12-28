@@ -27,6 +27,7 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "dialogs/dialogs_key.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "iv/iv_rich_page.h"
 #include "main/main_session.h"
 #include "media/streaming/media_streaming_loader.h"
 #include "settings/settings_common.h"
@@ -1262,8 +1263,209 @@ void TsbSpecialMessagesDock::pollSpecialMessages() {
 	}
 }
 
+static QString SanitizeTableCell(const QString &raw) {
+	QString s = raw;
+	s.replace(QChar('\r'), QChar(' '));
+	s.replace(QChar('\n'), QChar(' '));
+	s.replace(QChar('|'), QChar(0x00A6)); // broken bar so '|' strictly delimits columns
+	return s.simplified();
+}
+
+static void AppendRichPageBlocks(
+		const std::vector<Iv::RichPage::Block> &blocks,
+		QStringList &outLines) {
+	using Kind = Iv::RichPage::BlockKind;
+	for (const auto &b : blocks) {
+		switch (b.kind) {
+		case Kind::Table: {
+			const QString tblTitle = b.text.text.text.trimmed();
+			if (!tblTitle.isEmpty()) {
+				outLines.push_back(tblTitle);
+			}
+			bool emittedHeaderSep = false;
+			for (size_t ri = 0; ri < b.tableRows.size(); ++ri) {
+				const auto &tr = b.tableRows[ri];
+				QStringList cellTexts;
+				bool rowIsHeader = false;
+				for (const auto &cell : tr.cells) {
+					cellTexts.push_back(SanitizeTableCell(cell.text.text.text));
+					if (cell.header) rowIsHeader = true;
+				}
+				if (cellTexts.isEmpty()) continue;
+				outLines.push_back(u"| "_q + cellTexts.join(u" | "_q) + u" |"_q);
+				if (!emittedHeaderSep && (rowIsHeader || ri == 0) && b.tableRows.size() > 1) {
+					QStringList seps;
+					for (int ci = 0; ci < cellTexts.size(); ++ci) seps.push_back(u"---"_q);
+					outLines.push_back(u"| "_q + seps.join(u" | "_q) + u" |"_q);
+					emittedHeaderSep = true;
+				}
+			}
+			if (!b.caption.text.text.trimmed().isEmpty()) {
+				outLines.push_back(b.caption.text.text.trimmed());
+			}
+			break;
+		}
+		case Kind::List: {
+			int ord = 1;
+			for (const auto &li : b.listItems) {
+				QString prefix;
+				if (li.taskState == Iv::RichPage::TaskState::Checked) prefix = u"[x] "_q;
+				else if (li.taskState == Iv::RichPage::TaskState::Unchecked) prefix = u"[ ] "_q;
+				else if (b.listKind == Iv::RichPage::ListKind::Ordered) prefix = QString::number(ord++) + u". "_q;
+				else prefix = u"• "_q;
+				const QString txt = li.text.text.text.trimmed();
+				if (!txt.isEmpty()) outLines.push_back(prefix + txt);
+				if (!li.blocks.empty()) AppendRichPageBlocks(li.blocks, outLines);
+			}
+			break;
+		}
+		default: {
+			const QString txt = b.text.text.text.trimmed();
+			if (!txt.isEmpty()) outLines.push_back(txt);
+			if (!b.blocks.empty()) AppendRichPageBlocks(b.blocks, outLines);
+			const QString cap = b.caption.text.text.trimmed();
+			if (!cap.isEmpty() && cap != txt) outLines.push_back(cap);
+			break;
+		}
+		}
+	}
+}
+
+struct DockParsedTableRow {
+	QStringList cells;
+	bool isHeader = false;
+};
+
+struct DockContentBlock {
+	bool isTable = false;
+	QString text; // non-table paragraph
+	std::vector<DockParsedTableRow> rows;
+	int colCount = 0;
+};
+
+static bool IsPipeTableLine(const QString &line) {
+	const QString t = line.trimmed();
+	return t.size() >= 3 && t.startsWith(QChar('|')) && t.endsWith(QChar('|'));
+}
+
+static bool IsTableSeparatorRow(const QStringList &cells) {
+	if (cells.isEmpty()) return false;
+	for (const auto &c : cells) {
+		const QString t = c.trimmed();
+		if (t.isEmpty()) return false;
+		for (QChar ch : t) {
+			if (ch != QChar('-') && ch != QChar(':')) return false;
+		}
+	}
+	return true;
+}
+
+static QStringList SplitPipeTableCells(const QString &line) {
+	QString t = line.trimmed();
+	if (t.startsWith(QChar('|'))) t = t.mid(1);
+	if (t.endsWith(QChar('|'))) t.chop(1);
+	QStringList parts = t.split(QChar('|'));
+	for (auto &p : parts) {
+		p = p.trimmed();
+	}
+	return parts;
+}
+
+static std::vector<DockContentBlock> ParseSpecialCardBlocks(const QString &fullText) {
+	std::vector<DockContentBlock> blocks;
+	const QStringList lines = fullText.split(QChar('\n'));
+	int i = 0;
+	while (i < lines.size()) {
+		if (IsPipeTableLine(lines[i])) {
+			DockContentBlock tbl;
+			tbl.isTable = true;
+			int dataIdx = 0;
+			while (i < lines.size() && IsPipeTableLine(lines[i])) {
+				const QStringList cells = SplitPipeTableCells(lines[i]);
+				if (IsTableSeparatorRow(cells)) {
+					if (!tbl.rows.empty()) tbl.rows.front().isHeader = true;
+					++i;
+					continue;
+				}
+				DockParsedTableRow r;
+				r.cells = cells;
+				r.isHeader = (dataIdx == 0);
+				tbl.colCount = std::max(tbl.colCount, int(cells.size()));
+				tbl.rows.push_back(std::move(r));
+				++dataIdx;
+				++i;
+			}
+			if (!tbl.rows.empty() && tbl.colCount > 0) {
+				for (auto &r : tbl.rows) {
+					while (r.cells.size() < tbl.colCount) r.cells.push_back(QString());
+				}
+				blocks.push_back(std::move(tbl));
+			}
+		} else {
+			DockContentBlock para;
+			para.isTable = false;
+			para.text = lines[i];
+			blocks.push_back(std::move(para));
+			++i;
+		}
+	}
+	return blocks;
+}
+
+static std::vector<int> ComputeTableColumnWidths(
+		const DockContentBlock &tbl,
+		int totalW,
+		const QFontMetrics &fmBody,
+		const QFontMetrics &fmHdr) {
+	const int cols = std::max(1, tbl.colCount);
+	std::vector<int> maxNatural(cols, 28);
+	for (const auto &r : tbl.rows) {
+		const QFontMetrics &fm = r.isHeader ? fmHdr : fmBody;
+		for (int c = 0; c < cols; ++c) {
+			const QString &txt = r.cells[c];
+			// Measure longest word or full short label
+			const int fullW = fm.horizontalAdvance(txt) + 10;
+			int minW = 28;
+			for (const QString &w : txt.split(QChar(' '), Qt::SkipEmptyParts)) {
+				minW = std::max(minW, fm.horizontalAdvance(w) + 8);
+			}
+			const int cap = (cols >= 3) ? std::max(minW, std::min(fullW, int(totalW * 0.52))) : fullW;
+			maxNatural[c] = std::max(maxNatural[c], cap);
+		}
+	}
+	int sum = 0;
+	for (int w : maxNatural) sum += w;
+	std::vector<int> widths(cols, totalW / cols);
+	if (sum <= 0) return widths;
+	int used = 0;
+	for (int c = 0; c < cols; ++c) {
+		if (c == cols - 1) {
+			widths[c] = std::max(28, totalW - used);
+		} else {
+			const int w = std::clamp(int((double(maxNatural[c]) / double(sum)) * totalW), 28, std::max(28, totalW - (cols - 1 - c) * 28));
+			widths[c] = w;
+			used += w;
+		}
+	}
+	return widths;
+}
+
 QString ExtractSpecialMessageText(not_null<HistoryItem*> item) {
 	QString out = item->originalText().text.trimmed();
+	// Primary fix (#111): Extract full Iv::RichPage content including BlockKind::Table rows & cells!
+	const auto rich = item->fullRichPage() ? item->fullRichPage() : item->richPage();
+	if (rich && !rich->blocks.empty()) {
+		QStringList richLines;
+		AppendRichPageBlocks(rich->blocks, richLines);
+		const QString richJoined = richLines.join(u"\n"_q).trimmed();
+		if (!richJoined.isEmpty()) {
+			if (out.isEmpty()) {
+				out = richJoined;
+			} else if (!out.contains(richJoined)) {
+				out += u"\n"_q + richJoined;
+			}
+		}
+	}
 	if (const auto media = item->media()) {
 		if (const auto tl = media->todolist()) {
 			QStringList parts;
@@ -1435,45 +1637,46 @@ void TsbSpecialMessagesDock::computeContentHeight() {
 	const int maxTextW = std::max(60, cardW - 20);
 	static const QRegularExpression kHashtagRe(u"(#[\\p{L}\\p{N}_]+)"_q);
 
+	auto countWrappedLines = [&](const QString &text, int maxW, bool isHdr) {
+		const QFontMetrics &fm = isHdr ? fmTag : fmBody;
+		int l = 0, cx = 0;
+		const QStringList words = text.split(QChar(' '), Qt::SkipEmptyParts);
+		if (words.isEmpty()) return 1;
+		for (int wi = 0; wi < words.size(); ++wi) {
+			const QString &w = words[wi];
+			const int ww = fm.horizontalAdvance(w) + (w.contains(QChar('#')) ? 4 : 0);
+			const int sp = (cx > 0) ? fm.horizontalAdvance(QChar(' ')) : 0;
+			if (cx > 0 && cx + sp + ww > maxW) { ++l; cx = ww; }
+			else { cx += sp + ww; }
+		}
+		return std::max(1, l + 1);
+	};
+
 	int totalY = 6;
 	for (const auto &row : _rows) {
-		int curLine = 0;
-		int curX = 0;
-		const QStringList paragraphs = row.fullText.split(QChar('\n'));
-		for (int pi = 0; pi < paragraphs.size(); ++pi) {
-			if (pi > 0) { ++curLine; curX = 0; }
-			const QString &para = paragraphs[pi];
-			if (para.isEmpty()) continue;
-			int pos = 0;
-			while (pos < para.size()) {
-				const bool isSpace = para[pos].isSpace();
-				int end = pos + 1;
-				while (end < para.size() && (para[end].isSpace() == isSpace)) ++end;
-				const QString chunk = para.mid(pos, end - pos);
-				pos = end;
-				if (isSpace) {
-					const int sw = fmBody.horizontalAdvance(QChar(' '));
-					if (curX > 0 && curX + sw <= maxTextW) curX += sw;
-					continue;
+		const auto blocks = ParseSpecialCardBlocks(row.fullText);
+		int bodyH = 0;
+		for (const auto &blk : blocks) {
+			if (blk.isTable) {
+				const auto colW = ComputeTableColumnWidths(blk, maxTextW, fmBody, fmTag);
+				for (const auto &tr : blk.rows) {
+					int maxCellLines = 1;
+					for (int ci = 0; ci < blk.colCount; ++ci) {
+						const int cw = std::max(18, colW[ci] - 8);
+						maxCellLines = std::max(maxCellLines, countWrappedLines(tr.cells[ci], cw, tr.isHeader));
+					}
+					bodyH += maxCellLines * lineH + 6;
 				}
-				const auto m = kHashtagRe.match(chunk);
-				auto advanceSub = [&](const QString &sub, bool isTag) {
-					if (sub.isEmpty()) return;
-					const int w = isTag ? (fmTag.horizontalAdvance(sub) + 6) : fmBody.horizontalAdvance(sub);
-					if (curX > 0 && curX + w > maxTextW) { ++curLine; curX = 0; }
-					curX += w;
-				};
-				if (m.hasMatch()) {
-					if (m.capturedStart() > 0) advanceSub(chunk.left(m.capturedStart()), false);
-					advanceSub(m.captured(1), true);
-					if (m.capturedEnd() < chunk.size()) advanceSub(chunk.mid(m.capturedEnd()), false);
+				bodyH += 4;
+			} else {
+				if (blk.text.trimmed().isEmpty()) {
+					bodyH += lineH / 2;
 				} else {
-					advanceSub(chunk, false);
+					bodyH += countWrappedLines(blk.text, maxTextW, false) * lineH;
 				}
 			}
 		}
-		const int numLines = std::max(1, curLine + 1);
-		const int cardH = 22 + numLines * lineH + 10;
+		const int cardH = 22 + std::max(lineH, bodyH) + 10;
 		totalY += cardH + 6;
 	}
 	_contentHeight = totalY + 6;
@@ -1859,73 +2062,119 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 
 	int y = listArea.top() + 6 - _scrollOffset;
 
-	for (int i = 0; i < int(_rows.size()); ++i) {
-		const auto &row = _rows[i];
+	struct TokenDraw {
+		QString text;
+		bool isTag = false;
+		int x = 0;
+		int lineIdx = 0;
+		int w = 0;
+	};
 
-		// Pre-layout wrapped lines & clickable #tag spans for this card
-		struct TokenDraw {
-			QString text;
-			bool isTag = false;
-			int x = 0;
-			int lineIdx = 0;
-			int w = 0;
-		};
-		std::vector<TokenDraw> tokens;
-		int curLine = 0;
-		int curX = 0;
-
-		const QStringList paragraphs = row.fullText.split(QChar('\n'));
-		for (int pi = 0; pi < paragraphs.size(); ++pi) {
-			if (pi > 0) {
-				++curLine;
-				curX = 0;
+	auto layoutWrappedTokens = [&](const QString &para, int maxW, bool boldBase, std::vector<TokenDraw> &outTokens) -> int {
+		const QFontMetrics &fmBase = boldBase ? fmTag : fmBody;
+		int curLine = 0, curX = 0;
+		int pos = 0;
+		while (pos < para.size()) {
+			const bool isSpace = para[pos].isSpace();
+			int end = pos + 1;
+			while (end < para.size() && (para[end].isSpace() == isSpace)) ++end;
+			const QString chunk = para.mid(pos, end - pos);
+			pos = end;
+			if (isSpace) {
+				const int sw = fmBase.horizontalAdvance(QChar(' '));
+				if (curX > 0 && curX + sw <= maxW) curX += sw;
+				continue;
 			}
-			const QString &para = paragraphs[pi];
-			if (para.isEmpty()) continue;
-
-			// Split paragraph into words preserving spaces, and detect #tags
-			int pos = 0;
-			while (pos < para.size()) {
-				const bool isSpace = para[pos].isSpace();
-				int end = pos + 1;
-				while (end < para.size() && (para[end].isSpace() == isSpace)) ++end;
-				const QString chunk = para.mid(pos, end - pos);
-				pos = end;
-
-				if (isSpace) {
-					const int sw = fmBody.horizontalAdvance(QChar(' '));
-					if (curX > 0 && curX + sw <= maxTextW) {
-						curX += sw;
-					}
-					continue;
-				}
-
-				// Check if chunk contains a #hashtag
-				const auto m = kHashtagRe.match(chunk);
-				auto emitSub = [&](const QString &sub, bool isTag) {
-					if (sub.isEmpty()) return;
-					const int w = isTag ? (fmTag.horizontalAdvance(sub) + 6) : fmBody.horizontalAdvance(sub);
-					if (curX > 0 && curX + w > maxTextW) {
-						++curLine;
-						curX = 0;
-					}
-					tokens.push_back({ sub, isTag, curX, curLine, w });
-					curX += w;
-				};
-
-				if (m.hasMatch()) {
-					if (m.capturedStart() > 0) emitSub(chunk.left(m.capturedStart()), false);
-					emitSub(m.captured(1), true);
-					if (m.capturedEnd() < chunk.size()) emitSub(chunk.mid(m.capturedEnd()), false);
-				} else {
-					emitSub(chunk, false);
-				}
+			const auto m = kHashtagRe.match(chunk);
+			auto emitSub = [&](const QString &sub, bool isTag) {
+				if (sub.isEmpty()) return;
+				const int w = isTag ? (fmTag.horizontalAdvance(sub) + 6) : fmBase.horizontalAdvance(sub);
+				if (curX > 0 && curX + w > maxW) { ++curLine; curX = 0; }
+				outTokens.push_back({ sub, isTag, curX, curLine, w });
+				curX += w;
+			};
+			if (m.hasMatch()) {
+				if (m.capturedStart() > 0) emitSub(chunk.left(m.capturedStart()), false);
+				emitSub(m.captured(1), true);
+				if (m.capturedEnd() < chunk.size()) emitSub(chunk.mid(m.capturedEnd()), false);
+			} else {
+				emitSub(chunk, false);
 			}
 		}
+		return std::max(1, curLine + 1);
+	};
 
-		const int numLines = std::max(1, curLine + 1);
+	auto drawTokens = [&](const std::vector<TokenDraw> &tokens, int originX, int originY, uint64 chatId, bool boldBase) {
+		for (const auto &tk : tokens) {
+			const QRect tr(originX + tk.x, originY + tk.lineIdx * lineH, tk.w, lineH);
+			if (tk.isTag) {
+				const bool tHov = tr.contains(_hoverPos);
+				QPainterPath tp;
+				tp.addRoundedRect(QRectF(tr.adjusted(0, 1, 0, -1)), 3.0, 3.0);
+				p.fillPath(tp, WithAlpha(accent, tHov ? 85 : 35));
+				p.setFont(fTag);
+				p.setPen(accentTxt);
+				p.drawText(tr, Qt::AlignCenter, tk.text);
+				_tagHits.push_back({ tr, tk.text, chatId });
+			} else {
+				p.setFont(boldBase ? fTag : fBody);
+				p.setPen(boldBase ? accentTxt : fgMain);
+				p.drawText(tr, Qt::AlignLeft | Qt::AlignVCenter, tk.text);
+			}
+		}
+	};
+
+	for (int i = 0; i < int(_rows.size()); ++i) {
+		const auto &row = _rows[i];
+		const auto blocks = ParseSpecialCardBlocks(row.fullText);
+
+		struct LaidOutBlock {
+			bool isTable = false;
+			int height = 0;
+			std::vector<TokenDraw> paraTokens;
+			std::vector<int> colWidths;
+			std::vector<int> rowHeights;
+			std::vector<bool> rowIsHeader;
+			std::vector<std::vector<std::vector<TokenDraw>>> cellTokens;
+		};
+		std::vector<LaidOutBlock> laidOut;
+		int totalBodyH = 0;
+		for (const auto &blk : blocks) {
+			LaidOutBlock lb;
+			lb.isTable = blk.isTable;
+			if (blk.isTable) {
+				lb.colWidths = ComputeTableColumnWidths(blk, maxTextW, fmBody, fmTag);
+				lb.rowHeights.reserve(blk.rows.size());
+				lb.rowIsHeader.reserve(blk.rows.size());
+				lb.cellTokens.resize(blk.rows.size());
+				int tblH = 0;
+				for (size_t ri = 0; ri < blk.rows.size(); ++ri) {
+					const auto &tr = blk.rows[ri];
+					lb.rowIsHeader.push_back(tr.isHeader);
+					lb.cellTokens[ri].resize(blk.colCount);
+					int maxLines = 1;
+					for (int ci = 0; ci < blk.colCount; ++ci) {
+						const int cw = std::max(18, lb.colWidths[ci] - 8);
+						const int nl = layoutWrappedTokens(tr.cells[ci], cw, tr.isHeader, lb.cellTokens[ri][ci]);
+						maxLines = std::max(maxLines, nl);
+					}
+					const int rh = maxLines * lineH + 6;
+					lb.rowHeights.push_back(rh);
+					tblH += rh;
+				}
+				lb.height = tblH + 4;
+			} else if (blk.text.trimmed().isEmpty()) {
+				lb.height = lineH / 2;
+			} else {
+				const int nl = layoutWrappedTokens(blk.text, maxTextW, false, lb.paraTokens);
+				lb.height = nl * lineH;
+			}
+			totalBodyH += lb.height;
+			laidOut.push_back(std::move(lb));
+		}
+
 		const int cardHeaderH = 22;
-		const int cardH = cardHeaderH + numLines * lineH + 10;
+		const int cardH = cardHeaderH + std::max(lineH, totalBodyH) + 10;
 		const QRect cardR(cardX, y, cardW, cardH);
 
 		if (cardR.bottom() >= listArea.top() && cardR.top() <= listArea.bottom()) {
@@ -1977,24 +2226,52 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 				Qt::AlignLeft | Qt::AlignVCenter,
 				fmHdr.elidedText(hdrLabel, Qt::ElideRight, hdrW));
 
-			// Card body: full wrapped text with clickable #hashtag spans
-			const int bodyTop = cardR.top() + cardHeaderH + 2;
-			for (const auto &tk : tokens) {
-				const QRect tr(cardR.left() + textPadX + tk.x, bodyTop + tk.lineIdx * lineH, tk.w, lineH);
-				if (tk.isTag) {
-					const bool tHov = tr.contains(_hoverPos);
-					QPainterPath tp;
-					tp.addRoundedRect(QRectF(tr.adjusted(0, 1, 0, -1)), 3.0, 3.0);
-					p.fillPath(tp, WithAlpha(accent, tHov ? 85 : 35));
-					p.setFont(fTag);
-					p.setPen(accentTxt);
-					p.drawText(tr, Qt::AlignCenter, tk.text);
-					_tagHits.push_back({ tr, tk.text, row.chatId });
-				} else {
-					p.setFont(fBody);
-					p.setPen(fgMain);
-					p.drawText(tr, Qt::AlignLeft | Qt::AlignVCenter, tk.text);
+			// Card body: render paragraphs AND native bordered tables with clickable #hashtag spans
+			int curBodyY = cardR.top() + cardHeaderH + 2;
+			const int originX = cardR.left() + textPadX;
+			for (const auto &lb : laidOut) {
+				if (!lb.isTable) {
+					if (!lb.paraTokens.empty()) {
+						drawTokens(lb.paraTokens, originX, curBodyY, row.chatId, false);
+					}
+					curBodyY += lb.height;
+					continue;
 				}
+				const int tblY = curBodyY + 2;
+				const int tblH = lb.height - 4;
+				const QRect tblRect(originX, tblY, maxTextW, tblH);
+				QPainterPath tpBorder;
+				tpBorder.addRoundedRect(QRectF(tblRect), 4.0, 4.0);
+				p.fillPath(tpBorder, WithAlpha(bgHead, 165));
+
+				int ry = tblY;
+				for (size_t ri = 0; ri < lb.rowHeights.size(); ++ri) {
+					const int rh = lb.rowHeights[ri];
+					const bool isHdr = lb.rowIsHeader[ri];
+					if (isHdr) {
+						p.fillRect(QRect(originX, ry, maxTextW, rh), WithAlpha(accent, 45));
+					} else if (ri % 2 == 0) {
+						p.fillRect(QRect(originX, ry, maxTextW, rh), WithAlpha(bgMain, 90));
+					}
+					int cx = originX;
+					for (size_t ci = 0; ci < lb.colWidths.size(); ++ci) {
+						const int cw = lb.colWidths[ci];
+						drawTokens(lb.cellTokens[ri][ci], cx + 4, ry + 3, row.chatId, isHdr);
+						if (ci + 1 < lb.colWidths.size()) {
+							p.setPen(QPen(WithAlpha(borderCol, 120), 1.0));
+							p.drawLine(cx + cw, ry, cx + cw, ry + rh);
+						}
+						cx += cw;
+					}
+					if (ri + 1 < lb.rowHeights.size()) {
+						p.setPen(QPen(WithAlpha(borderCol, 120), 1.0));
+						p.drawLine(originX, ry + rh, originX + maxTextW, ry + rh);
+					}
+					ry += rh;
+				}
+				p.setPen(QPen(WithAlpha(borderCol, 190), 1.0));
+				p.drawPath(tpBorder);
+				curBodyY += lb.height;
 			}
 		}
 
