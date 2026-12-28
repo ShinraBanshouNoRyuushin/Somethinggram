@@ -1392,6 +1392,13 @@ public:
 				v.viewRect = QRect();
 				if (item) {
 					v.view = item->createView(_delegate.get());
+					if (v.view) {
+						::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+							"INFO", "SPECIAL",
+							"Attached native 1:1 HistoryView::Element for pin #" + std::to_string(i)
+							+ " peer=" + std::to_string(r.chatId)
+							+ " msgId=" + std::to_string(r.messageId));
+					}
 				}
 				if (_selRowIdx == i) {
 					clearSelection();
@@ -1768,6 +1775,37 @@ void TsbSpecialMessagesDock::pollSpecialMessages() {
 	const auto rev = ::TeleStream::TeleStreamRuntime::instance().specialMessagesRevision();
 	if (rev != _lastRevision) {
 		_lastRevision = rev;
+		refreshEntries();
+		notifyParentRelayout();
+		return;
+	}
+	if (_rows.empty()) {
+		return;
+	}
+	auto *native = GetNativeState(this);
+	auto &session = _controller->session();
+	bool needsNativeRefresh = false;
+	for (int i = 0; i < int(_rows.size()); ++i) {
+		const auto &r = _rows[i];
+		if (r.chatId == 0 || r.messageId <= 0) {
+			continue;
+		}
+		if (native && native->hasView(i)) {
+			continue;
+		}
+		const FullMsgId fid(PeerId(r.chatId), MsgId(r.messageId));
+		if (session.data().message(fid)) {
+			needsNativeRefresh = true;
+			break;
+		}
+		const uint64_t reqKey = (r.chatId << 24) ^ uint64_t(r.messageId);
+		if (_hydrateRequested.find(reqKey) == _hydrateRequested.end()
+			&& session.data().peerLoaded(PeerId(r.chatId))) {
+			needsNativeRefresh = true;
+			break;
+		}
+	}
+	if (needsNativeRefresh) {
 		refreshEntries();
 		notifyParentRelayout();
 	}
@@ -2399,40 +2437,37 @@ void TsbSpecialMessagesDock::refreshEntries() {
 						idx, extracted.toUtf8().toStdString(), liveChat.toUtf8().toStdString());
 				}
 			} else {
-				const QString richMark = QString::fromLatin1(kSgRichMarker);
-				const bool wantsRemoteHydrate = r.fullText.isEmpty()
-					|| r.fullText == r.title
-					|| !r.fullText.contains(QChar('\n'))
-					|| (r.fullText.contains(u"| "_q) && !r.fullText.contains(richMark));
+				// Always hydrate the live HistoryItem* via requestMessageData so
+				// SpecialDockNativeState can attach a 100% 1:1 native HistoryView::Element
+				// even when [[SG_RICH_V1]] fallback text is already cached on disk.
 				const uint64_t reqKey = (r.chatId << 24) ^ uint64_t(r.messageId);
-				if (wantsRemoteHydrate) {
-					if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
-						if (_hydrateRequested.insert(reqKey).second) {
-							::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-								"INFO", "SPECIAL",
-								"Requesting remote hydration for special pin #" + std::to_string(idx)
-								+ " peer=" + std::to_string(r.chatId)
-								+ " msgId=" + std::to_string(r.messageId));
-							const auto weakDock = base::make_weak(this);
-							session.api().requestMessageData(peer, MsgId(r.messageId), [weakDock, idx, fid] {
-								if (const auto dock = weakDock.get()) {
-									if (const auto loaded = dock->_controller->session().data().message(fid)) {
-										const QString extracted = ExtractSpecialMessageText(loaded);
-										if (!extracted.isEmpty()) {
-											::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-												"INFO", "SPECIAL",
-												"Remote hydration completed for pin #" + std::to_string(idx)
-												+ ": chars=" + std::to_string(extracted.size())
-												+ " lines=" + std::to_string(extracted.count(QChar('\n')) + 1));
-											::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
-												idx, extracted.toUtf8().toStdString(),
-												loaded->history()->peer->name().toUtf8().toStdString());
-											dock->refreshEntries();
-										}
+				if (const auto peer = session.data().peerLoaded(PeerId(r.chatId))) {
+					if (_hydrateRequested.insert(reqKey).second) {
+						::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+							"INFO", "SPECIAL",
+							"Requesting live HistoryItem hydration for special pin #" + std::to_string(idx)
+							+ " peer=" + std::to_string(r.chatId)
+							+ " msgId=" + std::to_string(r.messageId));
+						const auto weakDock = base::make_weak(this);
+						session.api().requestMessageData(peer, MsgId(r.messageId), [weakDock, idx, fid] {
+							if (const auto dock = weakDock.get()) {
+								if (const auto loaded = dock->_controller->session().data().message(fid)) {
+									const QString extracted = ExtractSpecialMessageText(loaded);
+									::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+										"INFO", "SPECIAL",
+										"Live HistoryItem hydration completed for pin #" + std::to_string(idx)
+										+ ": chars=" + std::to_string(extracted.size())
+										+ " lines=" + std::to_string(extracted.count(QChar('\n')) + 1));
+									if (!extracted.isEmpty()) {
+										::TeleStream::TeleStreamRuntime::instance().updateSpecialMessageText(
+											idx, extracted.toUtf8().toStdString(),
+											loaded->history()->peer->name().toUtf8().toStdString());
 									}
+									dock->refreshEntries();
+									dock->notifyParentRelayout();
 								}
-							});
-						}
+							}
+						});
 					}
 				}
 			}
