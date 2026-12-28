@@ -2377,7 +2377,6 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 
 	const QFontMetrics fmBody(fBody);
 	const QFontMetrics fmTag(fTag);
-	const int lineH = std::max(16, fmBody.height() + 2);
 	const int cardX = 8;
 	const int cardW = std::max(120, width() - 18);
 	const int textPadX = 10;
@@ -2460,8 +2459,8 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 			p.setFont(f);
 			p.setPen((isTag || isLink) ? accentTxt : fgMain);
 			p.drawText(tr, Qt::AlignLeft | Qt::AlignVCenter, tk.text);
-			if (isTag) {
-				_tagHits.push_back({ tr.adjusted(-2, 0, 2, 0), tk.text, chatId });
+			if (isTag && listArea.intersects(tr)) {
+				_tagHits.push_back({ tr.adjusted(-2, 0, 2, 0).intersected(listArea), tk.text, chatId });
 			}
 		}
 	};
@@ -2615,7 +2614,7 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 				QPainterPath tpBorder;
 				tpBorder.addRoundedRect(QRectF(tblRect), 6.0, 6.0);
 				p.save();
-				p.setClipPath(tpBorder);
+				p.setClipPath(tpBorder, Qt::IntersectClip);
 				p.fillPath(tpBorder, tblBgBase);
 
 				int ry = tblY;
