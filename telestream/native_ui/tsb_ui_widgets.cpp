@@ -1507,8 +1507,10 @@ void TsbSpecialMessagesDock::updateDockHeight() {
 
 void TsbSpecialMessagesDock::notifyParentRelayout() {
 	if (auto *p = parentWidget()) {
-		QResizeEvent re(p->size(), p->size());
-		QCoreApplication::sendEvent(p, &re);
+		// Asynchronous postEvent prevents synchronous re-entrant recursion into
+		// Dialogs::Widget::updateControlsGeometry() while _tsbSpecialMessagesDock.create()
+		// is still constructing (fixes 0xC00000FD STATUS_STACK_OVERFLOW on startup).
+		QCoreApplication::postEvent(p, new QResizeEvent(p->size(), p->size()));
 	}
 }
 
