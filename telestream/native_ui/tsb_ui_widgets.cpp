@@ -14,7 +14,12 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "settings/sections/settings_telestream.h"
 
 #include "base/weak_ptr.h"
+#include "core/click_handler_types.h"
 #include "core/file_utilities.h"
+#include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
+#include "ui/chat/chat_style.h"
+#include "ui/chat/chat_theme.h"
 #include "core/version.h"
 #include "data/data_document.h"
 #include "data/data_poll.h"
@@ -58,6 +63,10 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include <QtCore/QRegularExpression>
 #include <QtCore/QUrl>
 #include <QtGui/QClipboard>
+#include <QtGui/QContextMenuEvent>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QKeyEvent>
+#include <QtWidgets/QMenu>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
@@ -1232,12 +1241,510 @@ void TsbSearchFilterStrip::paintEvent(QPaintEvent *e) {
 // - Full wrapped message text content per card (zero #MSG_ID fabrication)
 // - Clicking any #tag inside pinned content searches EXCLUSIVELY inside that chat
 // ============================================================================
+
+// ============================================================================
+// 100% Native 1:1 HistoryView::Element Host for TsbSpecialMessagesDock
+// Renders the actual original HistoryItem* via item->createView(delegate) so
+// RichPage tables (light/dark zebra rows, colspan headers like "Later Amendments",
+// bold/italic/underline/monospace), click-to-copy code spans, drag text selection,
+// Ctrl+C copy, right-click context menu, and per-chat #hashtag clicks are 100%
+// identical to the source chat/channel/group.
+// ============================================================================
+namespace {
+
+class SpecialPinElementDelegate final : public HistoryView::SimpleElementDelegate {
+public:
+	SpecialPinElementDelegate(
+		not_null<Window::SessionController*> controller,
+		Fn<void()> update)
+	: SimpleElementDelegate(controller, std::move(update)) {
+	}
+
+	HistoryView::Context elementContext() override {
+		return HistoryView::Context::History;
+	}
+
+	void elementSearchInList(
+			const QString &query,
+			const FullMsgId &context) override {
+		if (const auto peer = controller()->session().data().peerLoaded(context.peer)) {
+			controller()->searchMessages(query, peer->owner().history(peer));
+		} else {
+			controller()->searchMessages(query, Dialogs::Key());
+		}
+	}
+};
+
+class SpecialDockNativeState final : public QObject {
+public:
+	struct NativeRowView {
+		HistoryItem *item = nullptr;
+		std::unique_ptr<HistoryView::Element> view;
+		int lastWidth = 0;
+		QRect viewRect;
+	};
+
+	SpecialDockNativeState(
+		not_null<TsbSpecialMessagesDock*> dock,
+		not_null<Window::SessionController*> controller)
+	: QObject(dock)
+	, _dock(dock)
+	, _controller(controller)
+	, _chatStyle(std::make_unique<Ui::ChatStyle>(
+		controller->session().colorIndicesValue()))
+	, _delegate(std::make_unique<SpecialPinElementDelegate>(
+		controller,
+		[dock = dock.get()] { dock->update(); })) {
+		setObjectName(u"sg_special_dock_native_state"_q);
+		if (const auto theme = _controller->defaultChatTheme()) {
+			_chatStyle->apply(theme.get());
+		}
+		style::PaletteChanged() | rpl::on_next([=] {
+			if (const auto theme = _controller->defaultChatTheme()) {
+				_chatStyle->apply(theme.get());
+			}
+			for (auto &v : _views) {
+				v.lastWidth = 0;
+			}
+			_dock->update();
+		}, _lifetime);
+
+		auto &data = _controller->session().data();
+		data.itemRemoved() | rpl::on_next([=](not_null<const HistoryItem*> item) {
+			bool touched = false;
+			for (int i = 0; i < int(_views.size()); ++i) {
+				if (_views[i].item == item.get()) {
+					_views[i].view.reset();
+					_views[i].item = nullptr;
+					_views[i].lastWidth = 0;
+					_views[i].viewRect = QRect();
+					if (_selRowIdx == i) {
+						clearSelection();
+					}
+					touched = true;
+				}
+			}
+			if (touched) {
+				_dock->update();
+			}
+		}, _lifetime);
+
+		data.itemViewRefreshRequest() | rpl::on_next([=](not_null<const HistoryItem*> item) {
+			for (auto &v : _views) {
+				if (v.item == item.get()) {
+					v.view.reset();
+					v.view = v.item->createView(_delegate.get());
+					v.lastWidth = 0;
+					_dock->refreshEntries();
+					break;
+				}
+			}
+		}, _lifetime);
+
+		data.itemResizeRequest() | rpl::on_next([=](not_null<const HistoryItem*> item) {
+			for (auto &v : _views) {
+				if (v.item == item.get()) {
+					v.lastWidth = 0;
+					_dock->refreshEntries();
+					break;
+				}
+			}
+		}, _lifetime);
+
+		data.itemRepaintRequest() | rpl::on_next([=](not_null<const HistoryItem*> item) {
+			for (const auto &v : _views) {
+				if (v.item == item.get()) {
+					_dock->update();
+					break;
+				}
+			}
+		}, _lifetime);
+
+		_dock->installEventFilter(this);
+	}
+
+	~SpecialDockNativeState() override {
+		// Explicitly destroy Element views BEFORE _delegate and _chatStyle.
+		_views.clear();
+		_pressedLink = nullptr;
+	}
+
+	template <typename RowsVec>
+	void syncViews(const RowsVec &rows, int viewWidth) {
+		const int n = int(rows.size());
+		if (int(_views.size()) != n) {
+			_views.resize(size_t(n));
+			if (_selRowIdx >= n) {
+				clearSelection();
+			}
+		}
+		auto &data = _controller->session().data();
+		for (int i = 0; i < n; ++i) {
+			const auto &r = rows[i];
+			HistoryItem *item = (r.chatId != 0 && r.messageId > 0)
+				? data.message(PeerId(r.chatId), MsgId(r.messageId))
+				: nullptr;
+			auto &v = _views[i];
+			if (v.item != item) {
+				v.view.reset();
+				v.item = item;
+				v.lastWidth = 0;
+				v.viewRect = QRect();
+				if (item) {
+					v.view = item->createView(_delegate.get());
+				}
+				if (_selRowIdx == i) {
+					clearSelection();
+				}
+			}
+			if (v.view && viewWidth > 80 && v.lastWidth != viewWidth) {
+				v.view->resizeGetHeight(viewWidth);
+				v.lastWidth = viewWidth;
+			}
+		}
+	}
+
+	[[nodiscard]] NativeRowView *rowAt(int i) {
+		return (i >= 0 && i < int(_views.size())) ? &_views[i] : nullptr;
+	}
+
+	[[nodiscard]] bool hasView(int i) const {
+		return (i >= 0 && i < int(_views.size()) && _views[i].view != nullptr);
+	}
+
+	[[nodiscard]] int viewHeight(int i) const {
+		return hasView(i) ? _views[i].view->height() : 0;
+	}
+
+	void paintRow(
+			QPainter &p,
+			int rowIdx,
+			const QRect &viewRect,
+			const QRect &listArea) {
+		if (!hasView(rowIdx)) {
+			return;
+		}
+		auto &v = _views[rowIdx];
+		v.viewRect = viewRect;
+		const auto theme = _controller->defaultChatTheme();
+		if (!theme) {
+			return;
+		}
+		_chatStyle->apply(theme.get());
+		const QRect localArea(0, 0, viewRect.width(), viewRect.height());
+		const QRect localClip = listArea.translated(-viewRect.topLeft()).intersected(localArea);
+		if (localClip.isEmpty()) {
+			return;
+		}
+		auto ctx = theme->preparePaintContext(
+			_chatStyle.get(),
+			localArea,
+			localArea,
+			localClip,
+			_controller->isGifPausedAtLeastFor(Window::GifPauseReason::Layer));
+		ctx.outbg = v.view->hasOutLayout();
+		if (_selRowIdx == rowIdx && !_selection.empty()) {
+			ctx = ctx.withSelectionState(
+				_selection.flatSelection(),
+				false,
+				&_selection);
+		}
+		p.save();
+		p.setClipRect(listArea, Qt::IntersectClip);
+		p.translate(viewRect.topLeft());
+		v.view->draw(p, ctx);
+		p.restore();
+	}
+
+	void clearSelection() {
+		_selRowIdx = -1;
+		_selection = {};
+		_dragAnchor = {};
+	}
+
+	[[nodiscard]] bool copySelectionToClipboard() const {
+		if (_selRowIdx < 0 || _selRowIdx >= int(_views.size()) || _selection.empty()) {
+			return false;
+		}
+		const auto &v = _views[_selRowIdx];
+		if (!v.view) {
+			return false;
+		}
+		const auto mime = v.view->selectedText(_selection);
+		if (mime.rich.text.isEmpty()) {
+			return false;
+		}
+		if (auto *cb = QGuiApplication::clipboard()) {
+			cb->setText(mime.rich.text);
+			return true;
+		}
+		return false;
+	}
+
+	[[nodiscard]] ClickHandlerContext makeClickContext(const NativeRowView &v) const {
+		ClickHandlerContext ctx;
+		if (v.item) {
+			ctx.itemId = v.item->fullId();
+			ctx.exactItemId = v.item->fullId();
+			ctx.peer = v.item->history()->peer;
+		}
+		ctx.elementDelegate = [d = _delegate.get()]() -> HistoryView::ElementDelegate* {
+			return d;
+		};
+		ctx.sessionWindow = base::make_weak(_controller);
+		ctx.show = _controller->uiShow();
+		return ctx;
+	}
+
+	int hitRowAt(const QPoint &pt, const QRect &listArea) const {
+		if (!listArea.contains(pt)) {
+			return -1;
+		}
+		for (int i = 0; i < int(_views.size()); ++i) {
+			if (_views[i].view && _views[i].viewRect.contains(pt)) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	bool handleMousePress(const QPoint &pt, const QRect &listArea, Qt::MouseButton btn) {
+		if (btn != Qt::LeftButton) {
+			return false;
+		}
+		const int idx = hitRowAt(pt, listArea);
+		if (idx < 0) {
+			if (!_selection.empty()) {
+				clearSelection();
+				_dock->update();
+			}
+			return false;
+		}
+		_dock->setFocus(Qt::MouseFocusReason);
+		auto &v = _views[idx];
+		const QPoint localPt = pt - v.viewRect.topLeft();
+		HistoryView::StateRequest req;
+		req.flags = Ui::Text::StateRequest::Flag::LookupSymbol
+			| Ui::Text::StateRequest::Flag::LookupLink;
+		_dragAnchor = v.view->textState(localPt, req);
+		_pressedLink = _dragAnchor.link;
+		_mouseDown = true;
+		_dragging = false;
+		_pressPos = pt;
+		_pressRowIdx = idx;
+		if (_selRowIdx != idx || !_selection.empty()) {
+			clearSelection();
+		}
+		ClickHandler::pressed();
+		v.view->updatePressed(localPt);
+		_dock->update();
+		return true;
+	}
+
+	bool handleMouseMove(const QPoint &pt, const QRect &listArea, QCursor &outCursor) {
+		if (_mouseDown && _pressRowIdx >= 0 && _pressRowIdx < int(_views.size()) && _views[_pressRowIdx].view) {
+			auto &v = _views[_pressRowIdx];
+			if (!_dragging && (pt - _pressPos).manhattanLength() >= 4) {
+				_dragging = true;
+				_pressedLink = nullptr;
+			}
+			if (_dragging) {
+				const QPoint localPt = pt - v.viewRect.topLeft();
+				HistoryView::StateRequest req;
+				req.flags = Ui::Text::StateRequest::Flag::LookupSymbol
+					| Ui::Text::StateRequest::Flag::LookupLink;
+				const auto cur = v.view->textState(localPt, req);
+				_selRowIdx = _pressRowIdx;
+				_selection = v.view->selectionFromStates(
+					_dragAnchor,
+					cur,
+					TextSelectType::Letters);
+				outCursor = style::cur_text;
+				_dock->update();
+				return true;
+			}
+		}
+		const int idx = hitRowAt(pt, listArea);
+		if (idx < 0) {
+			ClickHandler::clearActive();
+			return false;
+		}
+		auto &v = _views[idx];
+		const QPoint localPt = pt - v.viewRect.topLeft();
+		HistoryView::StateRequest req;
+		req.flags = Ui::Text::StateRequest::Flag::LookupLink
+			| Ui::Text::StateRequest::Flag::LookupSymbol;
+		const auto st = v.view->textState(localPt, req);
+		ClickHandler::setActive(st.link, v.view.get());
+		if (st.link) {
+			outCursor = style::cur_pointer;
+		} else if (st.cursor == HistoryView::CursorState::Text) {
+			outCursor = style::cur_text;
+		} else {
+			outCursor = style::cur_default;
+		}
+		return true;
+	}
+
+	bool handleMouseRelease(const QPoint &pt, const QRect &listArea, Qt::MouseButton btn) {
+		if (!_mouseDown || btn != Qt::LeftButton) {
+			return false;
+		}
+		const bool wasDragging = _dragging;
+		const int rowIdx = _pressRowIdx;
+		const auto link = _pressedLink;
+		_mouseDown = false;
+		_dragging = false;
+		_pressRowIdx = -1;
+		_pressedLink = nullptr;
+
+		if (rowIdx >= 0 && rowIdx < int(_views.size()) && _views[rowIdx].view) {
+			auto &v = _views[rowIdx];
+			v.view->updatePressed(QPoint(-1, -1));
+			if (!wasDragging && link && listArea.contains(pt)) {
+				const auto ctx = makeClickContext(v);
+				ActivateClickHandler(
+					_dock,
+					link,
+					ClickContext{
+						.button = Qt::LeftButton,
+						.other = QVariant::fromValue(ctx),
+					});
+			}
+		}
+		_dock->update();
+		return true;
+	}
+
+	bool handleDoubleClick(const QPoint &pt, const QRect &listArea, Qt::MouseButton btn) {
+		if (btn != Qt::LeftButton) {
+			return false;
+		}
+		const int idx = hitRowAt(pt, listArea);
+		if (idx < 0) {
+			return false;
+		}
+		auto &v = _views[idx];
+		const QPoint localPt = pt - v.viewRect.topLeft();
+		HistoryView::StateRequest req;
+		req.flags = Ui::Text::StateRequest::Flag::LookupSymbol
+			| Ui::Text::StateRequest::Flag::LookupLink;
+		const auto st = v.view->textState(localPt, req);
+		_selRowIdx = idx;
+		_selection = v.view->selectionFromStates(st, st, TextSelectType::Words);
+		_dock->update();
+		return true;
+	}
+
+	void handleLeave() {
+		if (!_mouseDown) {
+			ClickHandler::clearActive();
+		}
+	}
+
+	bool eventFilter(QObject *obj, QEvent *ev) override {
+		if (obj != _dock) {
+			return QObject::eventFilter(obj, ev);
+		}
+		if (ev->type() == QEvent::KeyPress) {
+			const auto *ke = static_cast<QKeyEvent*>(ev);
+			if (ke->matches(QKeySequence::Copy) && copySelectionToClipboard()) {
+				ev->accept();
+				return true;
+			}
+			if (ke->key() == Qt::Key_Escape && !_selection.empty()) {
+				clearSelection();
+				_dock->update();
+				ev->accept();
+				return true;
+			}
+		} else if (ev->type() == QEvent::ContextMenu) {
+			const auto *ce = static_cast<QContextMenuEvent*>(ev);
+			const QPoint pt = ce->pos();
+			for (int i = 0; i < int(_views.size()); ++i) {
+				auto &v = _views[i];
+				if (!v.view || !v.viewRect.contains(pt)) {
+					continue;
+				}
+				const QPoint localPt = pt - v.viewRect.topLeft();
+				HistoryView::StateRequest req;
+				req.flags = Ui::Text::StateRequest::Flag::LookupLink
+					| Ui::Text::StateRequest::Flag::LookupSymbol;
+				const auto st = v.view->textState(localPt, req);
+
+				QMenu menu(_dock);
+				if (_selRowIdx == i && !_selection.empty()) {
+					menu.addAction(u"Copy Selected Text"_q, [this] {
+						copySelectionToClipboard();
+					});
+				}
+				if (st.link) {
+					const QString copyTxt = st.link->copyToClipboardText();
+					if (!copyTxt.isEmpty()) {
+						const QString label = st.link->copyToClipboardContextItemText();
+						menu.addAction(label.isEmpty() ? u"Copy"_q : label, [copyTxt] {
+							if (auto *cb = QGuiApplication::clipboard()) {
+								cb->setText(copyTxt);
+							}
+						});
+					}
+				}
+				if (v.item) {
+					const auto peerId = v.item->history()->peer->id;
+					const auto msgId = v.item->id;
+					menu.addAction(u"Go to Original Message"_q, [this, peerId, msgId] {
+						_controller->showPeerHistory(
+							peerId,
+							Window::SectionShow::Way::Forward,
+							msgId);
+					});
+					menu.addAction(u"Unpin from Special Messages"_q, [this, i] {
+						::TeleStream::TeleStreamRuntime::instance().removeSpecialMessage(size_t(i));
+						_controller->showToast(u"Removed pinned Special Message"_q);
+						_dock->refreshEntries();
+					});
+				}
+				if (!menu.isEmpty()) {
+					menu.exec(ce->globalPos());
+					ev->accept();
+					return true;
+				}
+			}
+		}
+		return QObject::eventFilter(obj, ev);
+	}
+
+private:
+	not_null<TsbSpecialMessagesDock*> _dock;
+	not_null<Window::SessionController*> _controller;
+	std::unique_ptr<Ui::ChatStyle> _chatStyle;
+	std::unique_ptr<SpecialPinElementDelegate> _delegate;
+	std::vector<NativeRowView> _views;
+	int _selRowIdx = -1;
+	HistoryView::TextState _dragAnchor;
+	HistoryView::MessageSelection _selection;
+	bool _mouseDown = false;
+	bool _dragging = false;
+	QPoint _pressPos;
+	int _pressRowIdx = -1;
+	ClickHandlerPtr _pressedLink;
+	rpl::lifetime _lifetime;
+};
+
+static SpecialDockNativeState *GetNativeState(const TsbSpecialMessagesDock *dock) {
+	return dock->findChild<SpecialDockNativeState*>(u"sg_special_dock_native_state"_q);
+}
+
+} // namespace
+
 TsbSpecialMessagesDock::TsbSpecialMessagesDock(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller)
 : Ui::RpWidget(parent)
 , _controller(controller) {
 	setMouseTracking(true);
+	setFocusPolicy(Qt::ClickFocus);
+	new SpecialDockNativeState(this, _controller);
 	_customHeight = ::TeleStream::TeleStreamRuntime::instance().specialPaneHeight();
 	refreshEntries();
 	QObject::connect(&_pollTimer, &QTimer::timeout, this, [=] {
@@ -1976,8 +2483,18 @@ void TsbSpecialMessagesDock::computeContentHeight() {
 		return std::max(1, l + 1);
 	};
 
+	auto *native = GetNativeState(this);
+	if (native) {
+		native->syncViews(_rows, std::max(100, cardW - 4));
+	}
 	int totalY = 6;
-	for (const auto &row : _rows) {
+	for (int idx = 0; idx < int(_rows.size()); ++idx) {
+		const auto &row = _rows[idx];
+		if (native && native->hasView(idx)) {
+			const int cardH = 22 + std::max(lineH, native->viewHeight(idx)) + 8;
+			totalY += cardH + 6;
+			continue;
+		}
 		const auto blocks = ParseSpecialCardBlocks(row.fullText);
 		int bodyH = 0;
 		for (const auto &blk : blocks) {
@@ -2113,9 +2630,29 @@ void TsbSpecialMessagesDock::mouseMoveEvent(QMouseEvent *e) {
 		return;
 	}
 
+	const QRect listArea(0, kResizerH + kHeaderH, width(), std::max(0, height() - (kResizerH + kHeaderH)));
 	const bool overResizer = rectResizer().contains(pt);
 	const bool hAdd = rectAddBtn().contains(pt);
 	const bool hCol = rectCollapseBtn().contains(pt);
+	if (!overResizer && !hAdd && !hCol) {
+		bool overCardBtn = false;
+		for (const auto &b : _btnHits) {
+			if (b.rect.contains(pt)) { overCardBtn = true; break; }
+		}
+		if (!overCardBtn) {
+			if (auto *native = GetNativeState(this)) {
+				QCursor natCur = style::cur_default;
+				if (native->handleMouseMove(pt, listArea, natCur)) {
+					setCursor(natCur);
+					_hoverResizer = false;
+					_hoverAdd = false;
+					_hoverCollapse = false;
+					Ui::RpWidget::mouseMoveEvent(e);
+					return;
+				}
+			}
+		}
+	}
 	bool overInteractive = hAdd || hCol;
 	if (!overInteractive) {
 		for (const auto &t : _tagHits) {
@@ -2154,6 +2691,13 @@ void TsbSpecialMessagesDock::mouseReleaseEvent(QMouseEvent *e) {
 		e->accept();
 		return;
 	}
+	if (auto *native = GetNativeState(this)) {
+		const QRect listArea(0, kResizerH + kHeaderH, width(), std::max(0, height() - (kResizerH + kHeaderH)));
+		if (native->handleMouseRelease(e->pos(), listArea, e->button())) {
+			e->accept();
+			return;
+		}
+	}
 	Ui::RpWidget::mouseReleaseEvent(e);
 }
 
@@ -2167,10 +2711,20 @@ void TsbSpecialMessagesDock::mouseDoubleClickEvent(QMouseEvent *e) {
 		e->accept();
 		return;
 	}
+	if (auto *native = GetNativeState(this)) {
+		const QRect listArea(0, kResizerH + kHeaderH, width(), std::max(0, height() - (kResizerH + kHeaderH)));
+		if (native->handleDoubleClick(e->pos(), listArea, e->button())) {
+			e->accept();
+			return;
+		}
+	}
 	Ui::RpWidget::mouseDoubleClickEvent(e);
 }
 
 void TsbSpecialMessagesDock::leaveEventHook(QEvent *e) {
+	if (auto *native = GetNativeState(this)) {
+		native->handleLeave();
+	}
 	_hoverPos = QPoint(-1, -1);
 	_hoverAdd = false;
 	_hoverCollapse = false;
@@ -2278,6 +2832,14 @@ void TsbSpecialMessagesDock::mousePressEvent(QMouseEvent *e) {
 						Window::SectionShow::Way::Forward,
 						MsgId(_rows[b.rowIdx].messageId));
 				}
+				e->accept();
+				return;
+			}
+		}
+		// 4b. Native 1:1 HistoryView::Element click / drag-selection (monospace copy, #tag per-chat search, links, text selection)
+		if (auto *native = GetNativeState(this)) {
+			const QRect listArea(0, kResizerH + kHeaderH, width(), std::max(0, height() - (kResizerH + kHeaderH)));
+			if (native->handleMousePress(pt, listArea, e->button())) {
 				e->accept();
 				return;
 			}
@@ -2471,8 +3033,75 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 	const QColor tblHdrBg      = WithAlpha(bgMain, 130);
 	const QColor tblStripeBg   = WithAlpha(bgMain, 60);
 
+	auto *native = GetNativeState(this);
+	if (native) {
+		native->syncViews(_rows, std::max(100, cardW - 4));
+	}
 	for (int i = 0; i < int(_rows.size()); ++i) {
 		const auto &row = _rows[i];
+		if (native && native->hasView(i)) {
+			const int cardHeaderH = 22;
+			const int viewW = std::max(100, cardW - 4);
+			const int viewH = std::max(rowLineH, native->viewHeight(i));
+			const int cardH = cardHeaderH + viewH + 8;
+			const QRect cardR(cardX, y, cardW, cardH);
+
+			if (cardR.bottom() >= listArea.top() && cardR.top() <= listArea.bottom()) {
+				QPainterPath cp;
+				cp.addRoundedRect(QRectF(cardR), 6.0, 6.0);
+				p.fillPath(cp, bgCard);
+				p.setPen(QPen(borderCol, 1.0));
+				p.drawPath(cp);
+
+				QPainterPath ap;
+				ap.addRoundedRect(QRectF(cardR.left() + 1, cardR.top() + 4, 3.0, cardR.height() - 8), 1.5, 1.5);
+				p.fillPath(ap, accent);
+
+				const QRect delR(cardR.right() - 22, cardR.top() + 3, 18, 18);
+				const bool delHov = delR.contains(_hoverPos);
+				if (delHov) {
+					QPainterPath dp; dp.addRoundedRect(QRectF(delR), 4.0, 4.0);
+					p.fillPath(dp, WithAlpha(errCol, 65));
+				}
+				p.setFont(fCardHdr);
+				p.setPen(delHov ? fgMain : errCol);
+				p.drawText(delR, Qt::AlignCenter, u"✕"_q);
+				_btnHits.push_back({ delR, i, 2 });
+
+				int hdrRight = delR.left() - 4;
+				if (row.chatId != 0 && row.messageId > 0) {
+					const QRect goR(hdrRight - 18, cardR.top() + 3, 18, 18);
+					const bool goHov = goR.contains(_hoverPos);
+					if (goHov) {
+						QPainterPath gp; gp.addRoundedRect(QRectF(goR), 4.0, 4.0);
+						p.fillPath(gp, WithAlpha(accent, 65));
+					}
+					p.setPen(goHov ? fgMain : accentTxt);
+					p.drawText(goR, Qt::AlignCenter, u"↗"_q);
+					_btnHits.push_back({ goR, i, 1 });
+					hdrRight = goR.left() - 4;
+				}
+
+				const QString hdrLabel = row.chatTitle.isEmpty()
+					? QString("#%1").arg(i + 1)
+					: QString("#%1  %2").arg(i + 1).arg(row.chatTitle);
+				const int hdrW = std::max(40, hdrRight - (cardR.left() + textPadX));
+				QFontMetrics fmHdr(fCardHdr);
+				p.setFont(fCardHdr);
+				p.setPen(fgSub);
+				p.drawText(QRect(cardR.left() + textPadX, cardR.top() + 3, hdrW, 18),
+					Qt::AlignLeft | Qt::AlignVCenter,
+					fmHdr.elidedText(hdrLabel, Qt::ElideRight, hdrW));
+
+				// Paint the ACTUAL 1:1 native HistoryView::Element right inside the card!
+				const QRect viewRect(cardR.left() + 2, cardR.top() + cardHeaderH, viewW, viewH);
+				native->paintRow(p, i, viewRect, listArea);
+			} else if (auto *rv = native->rowAt(i)) {
+				rv->viewRect = QRect();
+			}
+			y += cardH + 6;
+			continue;
+		}
 		const auto blocks = ParseSpecialCardBlocks(row.fullText);
 
 		struct LaidOutCell {
