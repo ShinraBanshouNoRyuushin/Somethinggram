@@ -914,7 +914,9 @@ void FillTeleStreamContent(
 					const auto dirPort = isUpload
 						? ::TeleStream::TeleStreamRuntime::instance().uploadAdapterProxyPort()
 						: ::TeleStream::TeleStreamRuntime::instance().downloadAdapterProxyPort();
-					window->session().account().mtp().restart();
+					if (const auto sc = window->sessionController()) {
+						sc->session().account().mtp().restart();
+					}
 					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
 						"INFO", "ADAPTER",
 						std::string("Restarted MTProto sessions after Split-NIC change [")
