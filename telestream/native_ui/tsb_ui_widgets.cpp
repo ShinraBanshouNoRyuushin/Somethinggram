@@ -17,7 +17,9 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "core/click_handler_types.h"
 #include "core/file_utilities.h"
 #include "history/view/history_view_cursor_state.h"
+#include "base/options.h"
 #include "history/view/history_view_element.h"
+#include "history/view/history_view_message.h"
 #include "ui/chat/chat_style.h"
 #include "ui/chat/chat_theme.h"
 #include "core/version.h"
@@ -1264,6 +1266,10 @@ public:
 		return HistoryView::Context::History;
 	}
 
+	HistoryView::ElementChatMode elementChatMode() override {
+		return HistoryView::ElementChatMode::Narrow;
+	}
+
 	void elementSearchInList(
 			const QString &query,
 			const FullMsgId &context) override {
@@ -1405,7 +1411,16 @@ public:
 				}
 			}
 			if (v.view && viewWidth > 80 && v.lastWidth != viewWidth) {
+				auto &unlimitedOpt = base::options::lookup<bool>(
+					HistoryView::kOptionUnlimitedMessageWidth);
+				const bool prevUnlimited = unlimitedOpt.value();
+				if (!prevUnlimited) {
+					unlimitedOpt.set(true);
+				}
 				v.view->resizeGetHeight(viewWidth);
+				if (!prevUnlimited) {
+					unlimitedOpt.set(false);
+				}
 				v.lastWidth = viewWidth;
 			}
 		}
