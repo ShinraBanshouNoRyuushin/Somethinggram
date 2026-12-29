@@ -1588,6 +1588,108 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
                 mtp_cpp.write_text(mtxt, encoding='utf-8')
                 print('[OK] Wired [RPC] structured diagnostics into mtproto/mtp_instance.cpp')
 
+    # 4. history/view/history_view_message.cpp — allow RichPage tables to reflow to full width
+    #    when UnlimitedMessageWidth is active (scoped to Special Messages dock only)
+    hvm_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_message.cpp'
+    if hvm_cpp.exists():
+        htxt = hvm_cpp.read_text(encoding='utf-8')
+        if 'SG_RICHPAGE_UNLIMITED_WIDTH' not in htxt:
+            old_geom = (
+                '\taccumulate_min(contentWidth, maxWidth());\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));\n'
+                '\tif (mediaWidth < contentWidth) {\n'
+                '\t\tconst auto textualWidth = bubbleTextualWidth();\n'
+                '\t\tif (mediaWidth < textualWidth\n'
+                '\t\t\t&& (!media || !media->enforceBubbleWidth())) {\n'
+                '\t\t\taccumulate_min(contentWidth, textualWidth);\n'
+                '\t\t} else {\n'
+                '\t\t\tcontentWidth = mediaWidth;\n'
+                '\t\t}\n'
+                '\t} else if (!mediaDisplayed) {\n'
+                '\t\tconst auto appearing = Get<TextAppearing>();\n'
+                '\t\tconst auto use = (appearing && appearing->use)\n'
+                '\t\t\t? appearing->shownWidth\n'
+                '\t\t\t: textRealWidth();\n'
+                '\t\tif (use > 0) {\n'
+                '\t\t\tconst auto shrunk = std::max(\n'
+                '\t\t\t\tuse + st::msgPadding.left() + st::msgPadding.right(),\n'
+                '\t\t\t\tint(_nonTextMaxWidth));\n'
+                '\t\t\taccumulate_min(contentWidth, shrunk);\n'
+                '\t\t}\n'
+                '\t}'
+            )
+            new_geom = (
+                '\t// SG_RICHPAGE_UNLIMITED_WIDTH: honor full available width for RichPage bubbles when UnlimitedMessageWidth is active\n'
+                '\tconst auto sgUnlimited = (_bubbleWidthLimit == 0x3FFFFFF);\n'
+                '\tif (!sgUnlimited) {\n'
+                '\t\taccumulate_min(contentWidth, maxWidth());\n'
+                '\t}\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));\n'
+                '\tif (mediaWidth < contentWidth) {\n'
+                '\t\tconst auto textualWidth = bubbleTextualWidth();\n'
+                '\t\tif (mediaWidth < textualWidth\n'
+                '\t\t\t&& (!media || !media->enforceBubbleWidth())) {\n'
+                '\t\t\tif (!sgUnlimited) {\n'
+                '\t\t\t\taccumulate_min(contentWidth, textualWidth);\n'
+                '\t\t\t}\n'
+                '\t\t} else {\n'
+                '\t\t\tcontentWidth = mediaWidth;\n'
+                '\t\t}\n'
+                '\t} else if (!mediaDisplayed && !(sgUnlimited && hasRichPage())) {\n'
+                '\t\tconst auto appearing = Get<TextAppearing>();\n'
+                '\t\tconst auto use = (appearing && appearing->use)\n'
+                '\t\t\t? appearing->shownWidth\n'
+                '\t\t\t: textRealWidth();\n'
+                '\t\tif (use > 0) {\n'
+                '\t\t\tconst auto shrunk = std::max(\n'
+                '\t\t\t\tuse + st::msgPadding.left() + st::msgPadding.right(),\n'
+                '\t\t\t\tint(_nonTextMaxWidth));\n'
+                '\t\t\taccumulate_min(contentWidth, shrunk);\n'
+                '\t\t}\n'
+                '\t}'
+            )
+            old_resize = (
+                '\taccumulate_min(contentWidth, maxWidth());\n'
+                '\t_bubbleWidthLimit = (UnlimitedMessageWidth.value() && !mediaDisplayed)\n'
+                '\t\t? 0x3FFFFFF\n'
+                '\t\t: std::max({\n'
+                '\t\t\tst::msgMaxWidth,\n'
+                '\t\t\tmonospaceMaxWidth(),\n'
+                '\t\t\tmediaDisplayed ? media->bubbleWidthLimit() : 0,\n'
+                '\t\t});\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));'
+            )
+            new_resize = (
+                '\tconst auto sgUnlimited = (UnlimitedMessageWidth.value() && !mediaDisplayed);\n'
+                '\tif (!sgUnlimited) {\n'
+                '\t\taccumulate_min(contentWidth, maxWidth());\n'
+                '\t}\n'
+                '\t_bubbleWidthLimit = sgUnlimited\n'
+                '\t\t? 0x3FFFFFF\n'
+                '\t\t: std::max({\n'
+                '\t\t\tst::msgMaxWidth,\n'
+                '\t\t\tmonospaceMaxWidth(),\n'
+                '\t\t\tmediaDisplayed ? media->bubbleWidthLimit() : 0,\n'
+                '\t\t});\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));'
+            )
+            old_probe = (
+                '\tif (!mediaDisplayed && bubble && hasVisibleText()) {\n'
+                '\t\tconst auto probeTextWidth = bubbleTextWidth(contentWidth);\n'
+                '\t\t[[maybe_unused]] const auto probe = textHeightFor(probeTextWidth);\n'
+                '\t\tif (hasRichPage() || !Get<TextAppearing>()) {'
+            )
+            new_probe = (
+                '\tif (!mediaDisplayed && bubble && hasVisibleText()) {\n'
+                '\t\tconst auto probeTextWidth = bubbleTextWidth(contentWidth);\n'
+                '\t\t[[maybe_unused]] const auto probe = textHeightFor(probeTextWidth);\n'
+                '\t\tif (!(sgUnlimited && hasRichPage()) && (hasRichPage() || !Get<TextAppearing>())) {'
+            )
+            assert old_geom in htxt and old_resize in htxt and old_probe in htxt, 'Missing RichPage width anchors in history_view_message.cpp'
+            htxt = htxt.replace(old_geom, new_geom, 1).replace(old_resize, new_resize, 1).replace(old_probe, new_probe, 1)
+            hvm_cpp.write_text(htxt, encoding='utf-8')
+            print('[OK] Wired SG_RICHPAGE_UNLIMITED_WIDTH reflow into history/view/history_view_message.cpp')
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
