@@ -351,6 +351,30 @@ public:
         log_module(level, "SG", msg);
     }
 
+    static void redact_tokens_inplace(std::string& s) {
+        // Issue #102: Never allow plaintext loopback auth tokens (?token=<hex> / &token=<hex>)
+        // into unified logs or TRACE records at any verbosity level.
+        size_t pos = 0;
+        while ((pos = s.find("token=", pos)) != std::string::npos) {
+            const size_t val_start = pos + 6;
+            size_t val_end = val_start;
+            while (val_end < s.size()) {
+                const unsigned char ch = static_cast<unsigned char>(s[val_end]);
+                if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+                    ++val_end;
+                } else {
+                    break;
+                }
+            }
+            if (val_end - val_start >= 16) {
+                s.replace(val_start, val_end - val_start, "[REDACTED]");
+                pos = val_start + 10;
+            } else {
+                pos = val_end;
+            }
+        }
+    }
+
     static std::string current_tid_str() {
 #ifdef _WIN32
         return std::to_string(static_cast<unsigned long>(::GetCurrentThreadId()));
@@ -400,6 +424,7 @@ public:
             clean_msg.resize(1024);
             clean_msg += "...[truncated]";
         }
+        redact_tokens_inplace(clean_msg);
         std::string mod = module.empty() ? "CORE" : module;
         std::string formatted = "[" + ts + "] [TID:" + tid + "] [" + level + "] [" + mod + "] " + clean_msg;
 
@@ -452,6 +477,7 @@ public:
             {"fields", fields}
         };
         std::string dumped = rec.dump();
+        redact_tokens_inplace(dumped);
         std::string formatted = "[" + ts + "] [TID:" + tid + "] [TRACE] [" + category + "." + event + "] " + dumped;
         {
             std::lock_guard<std::mutex> lk(mu_);
