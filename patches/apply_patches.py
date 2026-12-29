@@ -1654,7 +1654,7 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
                     '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
                     '\t\t"WARN", "RPC",\n'
                     '\t\t"RPC Error reqId=" + std::to_string(response.requestId)\n'
-                    '\t\t+ " dc=" + std::to_string(queryRequestByDc(response.requestId))\n'
+                    '\t\t+ " dc=" + std::to_string(queryRequestByDc(response.requestId).value_or(0))\n'
                     '\t\t+ " code=" + std::to_string(error.code())\n'
                     '\t\t+ " type=" + error.type().toUtf8().toStdString()\n'
                     '\t\t+ " desc=\'" + error.description().toUtf8().toStdString() + "\'"\n'
