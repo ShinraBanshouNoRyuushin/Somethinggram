@@ -358,7 +358,7 @@ private:
             old_idx = iface_.if_index;
         }
         if (cur_name.empty()) return;
-        const auto all = enumerate_network_interfaces();
+        const auto all = scan_network_interfaces();
         for (const auto& cand : all) {
             if (cand.name == cur_name && !cand.ipv4.empty() && cand.is_up) {
                 if (cand.ipv4 != old_ip || cand.if_index != old_idx) {
