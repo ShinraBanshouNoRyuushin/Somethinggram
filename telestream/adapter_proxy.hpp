@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -171,6 +172,35 @@ public:
     }
 
 private:
+    static const char* sock_err_name(int err) {
+#ifdef _WIN32
+        switch (err) {
+            case 0: return "OK";
+            case 10004: return "WSAEINTR";
+            case 10013: return "WSAEACCES";
+            case 10022: return "WSAEINVAL";
+            case 10035: return "WSAEWOULDBLOCK";
+            case 10048: return "WSAEADDRINUSE";
+            case 10049: return "WSAEADDRNOTAVAIL";
+            case 10050: return "WSAENETDOWN";
+            case 10051: return "WSAENETUNREACH";
+            case 10052: return "WSAENETRESET";
+            case 10053: return "WSAECONNABORTED";
+            case 10054: return "WSAECONNRESET";
+            case 10055: return "WSAENOBUFS";
+            case 10057: return "WSAENOTCONN";
+            case 10058: return "WSAESHUTDOWN";
+            case 10060: return "WSAETIMEDOUT";
+            case 10061: return "WSAECONNREFUSED";
+            case 10064: return "WSAEHOSTDOWN";
+            case 10065: return "WSAEHOSTUNREACH";
+            default: return "WSA_UNKNOWN";
+        }
+#else
+        return err == 0 ? "OK" : "ERRNO";
+#endif
+    }
+
     static bool recv_exact(sock_t s, uint8_t* buf, size_t n) {
         size_t got = 0;
         while (got < n) {
@@ -191,12 +221,29 @@ private:
         return true;
     }
 
-    static void pipe_one_way(sock_t src, sock_t dst, std::atomic<uint64_t>* counter, std::atomic<uint64_t>* conn_counter = nullptr) {
+    static void pipe_one_way(sock_t src, sock_t dst, std::atomic<uint64_t>* counter,
+                             std::atomic<uint64_t>* conn_counter = nullptr,
+                             std::atomic<int>* out_err = nullptr) {
         std::vector<uint8_t> buf(262144); // 256 KB relay buffer for high-BDP throughput
         while (true) {
             int r = ::recv(src, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-            if (r <= 0) break;
-            if (!send_all(dst, buf.data(), static_cast<size_t>(r))) break;
+            if (r == 0) break;
+            if (r < 0) {
+#ifdef _WIN32
+                if (out_err) out_err->store(static_cast<int>(::WSAGetLastError()), std::memory_order_relaxed);
+#else
+                if (out_err) out_err->store(errno, std::memory_order_relaxed);
+#endif
+                break;
+            }
+            if (!send_all(dst, buf.data(), static_cast<size_t>(r))) {
+#ifdef _WIN32
+                if (out_err) out_err->store(static_cast<int>(::WSAGetLastError()), std::memory_order_relaxed);
+#else
+                if (out_err) out_err->store(errno, std::memory_order_relaxed);
+#endif
+                break;
+            }
             if (counter) counter->fetch_add(static_cast<uint64_t>(r), std::memory_order_relaxed);
             if (conn_counter) conn_counter->fetch_add(static_cast<uint64_t>(r), std::memory_order_relaxed);
         }
@@ -329,11 +376,12 @@ private:
         // Explicitly bind outbound TCP socket to the chosen OS Network Adapter!
         SocketBindDiagnostics bdiag{};
         bool bound = bind_outbound_socket_to_interface(rfd, &iface_copy, &bdiag);
-        const std::string bind_meta = "dir=" + dir_tag
+        const auto t_connect_start = std::chrono::steady_clock::now();
+        const std::string bind_meta_pre = "dir=" + dir_tag
             + " if_index=" + std::to_string(bdiag.if_index)
             + " unicast_if_rc=" + std::to_string(bdiag.unicast_if_rc)
             + " bind_rc=" + std::to_string(bdiag.bind_rc)
-            + " os_err=" + std::to_string(bdiag.os_err)
+            + " bind_os_err=" + std::to_string(bdiag.os_err) + "(" + sock_err_name(bdiag.os_err) + ")"
             + " local=" + (bdiag.local_ip.empty() ? iface_copy.ipv4 : bdiag.local_ip) + ":" + std::to_string(bdiag.local_port);
 
         if (::connect(rfd, reinterpret_cast<sockaddr*>(&dest4), sizeof(dest4)) != 0) {
@@ -342,19 +390,45 @@ private:
 #else
             const int conn_err = errno;
 #endif
+            const auto connect_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_connect_start).count();
             if (log_cb) {
                 log_cb("WARN", "SOCKS5 CONNECT_ERR [" + dir_tag + "] target=" + target_ep
-                               + " adapter='" + iface_copy.name + "' " + bind_meta
-                               + " conn_err=" + std::to_string(conn_err));
+                               + " adapter='" + iface_copy.name + "' " + bind_meta_pre
+                               + " conn_err=" + std::to_string(conn_err) + "(" + sock_err_name(conn_err) + ")"
+                               + " connect_ms=" + std::to_string(connect_ms));
             }
             if (trace_cb) trace_cb("CONNECT_ERR", target_ep, 0, iface_copy.name, iface_copy.ipv4, 0, 0,
-                                   (bound ? "connect_failed_bound " : "connect_failed_unbound ") + bind_meta + " conn_err=" + std::to_string(conn_err));
+                                   (bound ? "connect_failed_bound " : "connect_failed_unbound ") + bind_meta_pre
+                                   + " conn_err=" + std::to_string(conn_err) + "(" + sock_err_name(conn_err) + ")"
+                                   + " connect_ms=" + std::to_string(connect_ms));
             uint8_t fail[10] = {0x05, 0x05, 0x00, 0x01, 0,0,0,0, 0,0};
             send_all(cfd, fail, 10);
             close_sock(rfd);
             close_sock(cfd);
             return;
         }
+
+        const auto t_relay_start = std::chrono::steady_clock::now();
+        const auto connect_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_relay_start - t_connect_start).count();
+        std::string actual_local = (bdiag.local_ip.empty() ? iface_copy.ipv4 : bdiag.local_ip) + ":" + std::to_string(bdiag.local_port);
+        {
+            sockaddr_in lsa{};
+            socklen_t lsalen = sizeof(lsa);
+            if (::getsockname(rfd, reinterpret_cast<sockaddr*>(&lsa), &lsalen) == 0) {
+                char lbuf[INET_ADDRSTRLEN] = {};
+                if (::inet_ntop(AF_INET, &lsa.sin_addr, lbuf, sizeof(lbuf))) {
+                    actual_local = std::string(lbuf) + ":" + std::to_string(ntohs(lsa.sin_port));
+                }
+            }
+        }
+        const std::string bind_meta = "dir=" + dir_tag
+            + " if_index=" + std::to_string(bdiag.if_index)
+            + " unicast_if_rc=" + std::to_string(bdiag.unicast_if_rc)
+            + " bind_rc=" + std::to_string(bdiag.bind_rc)
+            + " bind_os_err=" + std::to_string(bdiag.os_err)
+            + " local=" + actual_local
+            + " connect_ms=" + std::to_string(connect_ms);
 
         ++routed_conns_;
         ++active_conns_;
@@ -385,14 +459,29 @@ private:
 
         std::atomic<uint64_t> conn_tx{0};
         std::atomic<uint64_t> conn_rx{0};
-        std::thread t1(pipe_one_way, cfd, rfd, &bytes_tx_, &conn_tx);
-        pipe_one_way(rfd, cfd, &bytes_rx_, &conn_rx);
+        std::atomic<int> c2r_err{0};
+        std::atomic<int> r2c_err{0};
+        std::thread t1(pipe_one_way, cfd, rfd, &bytes_tx_, &conn_tx, &c2r_err);
+        pipe_one_way(rfd, cfd, &bytes_rx_, &conn_rx, &r2c_err);
         if (t1.joinable()) t1.join();
         --active_conns_;
         if (trace_cb) {
-            int64_t txv = static_cast<int64_t>(conn_tx.load());
-            int64_t rxv = static_cast<int64_t>(conn_rx.load());
-            trace_cb("RELAY_CLOSE", target_ep, txv + rxv, iface_copy.name, iface_copy.ipv4, txv, rxv, "relay_done");
+            const auto dur_ms = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_relay_start).count());
+            const int64_t txv = static_cast<int64_t>(conn_tx.load());
+            const int64_t rxv = static_cast<int64_t>(conn_rx.load());
+            const int64_t tx_kbps = (txv * 8) / dur_ms;
+            const int64_t rx_kbps = (rxv * 8) / dur_ms;
+            const int e1 = c2r_err.load();
+            const int e2 = r2c_err.load();
+            const std::string detail = "relay_done dur_ms=" + std::to_string(dur_ms)
+                + " tx_kbps=" + std::to_string(tx_kbps)
+                + " rx_kbps=" + std::to_string(rx_kbps)
+                + " c2r_err=" + std::to_string(e1) + "(" + sock_err_name(e1) + ")"
+                + " r2c_err=" + std::to_string(e2) + "(" + sock_err_name(e2) + ")"
+                + " active=" + std::to_string(active_conns_.load())
+                + " routed=" + std::to_string(routed_conns_.load());
+            trace_cb("RELAY_CLOSE", target_ep, txv + rxv, iface_copy.name, iface_copy.ipv4, txv, rxv, detail);
         }
         close_sock(rfd);
         close_sock(cfd);

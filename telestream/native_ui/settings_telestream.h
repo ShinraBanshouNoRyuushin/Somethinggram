@@ -7,10 +7,12 @@ Zero HTML/JS/CSS/WebView and zero floating QWidget windows.
 #pragma once
 
 #include "settings/settings_type.h"
+#include <memory>
 
 class QObject;
 
 namespace Ui {
+class Show;
 class VerticalLayout;
 } // namespace Ui
 
@@ -29,5 +31,12 @@ void FillTeleStreamContent(
 void ShowTeleStreamBox(not_null<Window::Controller*> window);
 
 void AttachTeleStreamShortcuts(not_null<QObject*> app);
+
+[[nodiscard]] bool IsSomethinggramSplitNicActive();
+
+void AddSomethinggramRoutedNicSection(
+	not_null<Ui::VerticalLayout*> container,
+	std::shared_ptr<Ui::Show> show,
+	Fn<void()> onRoutingChanged = nullptr);
 
 } // namespace Settings

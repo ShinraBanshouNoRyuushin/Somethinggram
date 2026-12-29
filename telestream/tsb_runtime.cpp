@@ -379,6 +379,42 @@ std::string TeleStreamRuntime::downloadAdapterName() const {
     return download_adapter_name_;
 }
 
+AdapterTelemetrySnapshot TeleStreamRuntime::adapterTelemetrySnapshot() const {
+    AdapterTelemetrySnapshot snap;
+    {
+        std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+        snap.upload.adapter_name = upload_adapter_name_;
+        snap.download.adapter_name = download_adapter_name_;
+        snap.split_nic_active = (active_adapter_port_ != 0);
+    }
+    snap.upload.running = upload_proxy_.is_running();
+    snap.upload.port = upload_proxy_.port();
+    snap.upload.bytes_tx = upload_proxy_.bytes_tx();
+    snap.upload.bytes_rx = upload_proxy_.bytes_rx();
+    snap.upload.active_conns = upload_proxy_.active_connections();
+    snap.upload.routed_conns = upload_proxy_.routed_connections();
+    if (snap.upload.running) {
+        const auto ic = upload_proxy_.bound_interface();
+        snap.upload.bind_ip = ic.ipv4;
+        snap.upload.if_index = ic.if_index;
+        if (!ic.name.empty()) snap.upload.adapter_name = ic.name;
+    }
+
+    snap.download.running = download_proxy_.is_running();
+    snap.download.port = download_proxy_.port();
+    snap.download.bytes_tx = download_proxy_.bytes_tx();
+    snap.download.bytes_rx = download_proxy_.bytes_rx();
+    snap.download.active_conns = download_proxy_.active_connections();
+    snap.download.routed_conns = download_proxy_.routed_connections();
+    if (snap.download.running) {
+        const auto ic = download_proxy_.bound_interface();
+        snap.download.bind_ip = ic.ipv4;
+        snap.download.if_index = ic.if_index;
+        if (!ic.name.empty()) snap.download.adapter_name = ic.name;
+    }
+    return snap;
+}
+
 bool TeleStreamRuntime::applyNetworkRouting() {
     auto rs = cfg_.get_runtime();
     auto ifaces = tsb::scan_network_interfaces();

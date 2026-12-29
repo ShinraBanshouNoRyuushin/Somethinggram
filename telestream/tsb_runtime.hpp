@@ -88,6 +88,24 @@ struct PlaylistResult {
     size_t item_count = 0;
 };
 
+struct AdapterDirectionTelemetry {
+    bool running = false;
+    std::string adapter_name = "auto";
+    std::string bind_ip;
+    uint32_t if_index = 0;
+    uint16_t port = 0;
+    uint64_t bytes_tx = 0;
+    uint64_t bytes_rx = 0;
+    uint64_t active_conns = 0;
+    uint64_t routed_conns = 0;
+};
+
+struct AdapterTelemetrySnapshot {
+    AdapterDirectionTelemetry upload;
+    AdapterDirectionTelemetry download;
+    bool split_nic_active = false;
+};
+
 struct TransactionRecord {
     std::string id;
     std::string kind; // "upload" | "download"
@@ -155,6 +173,7 @@ public:
     uint16_t downloadAdapterProxyPort() const;
     std::string uploadAdapterName() const;
     std::string downloadAdapterName() const;
+    AdapterTelemetrySnapshot adapterTelemetrySnapshot() const;
 
     // Legacy v4.48.5 Issue #29 Playlist Sanitization (#98) & Token Redaction (#102)
     static std::string urlEncodePathSegment(const std::string& seg);

@@ -1086,13 +1086,12 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\tif (!matchedCase) continue;\n'
             '\t\t}\n'
             '\t\tconst auto history = item->history();\n'
-            '\t\tconst auto rowKey = key ? key : Dialogs::Key(history);\n'
             '\t\tif (toPreview || !uniquePeers || !hasHistoryInResults(history)) {\n'
             '\t\t\tconst auto index = int(results.size());\n'
             '\t\t\tconst auto repaint = toPreview\n'
-            '\t\t\t\t? Fn<void()>([=] { repaintPreviewResult(index); })\n'
-            '\t\t\t\t: [=] { repaintSearchResult(index); };\n'
-            '\t\t\tresults.push_back(std::make_unique<FakeRow>(rowKey, item, repaint));\n'
+            '\t\t\t\t? Fn<void()>([=] { repaintSearchResult(index); })\n'
+            '\t\t\t\t: [=] { repaintPreviewResult(index); };\n'
+            '\t\t\tresults.push_back(std::make_unique<FakeRow>(key, item, repaint));\n'
             '\t\t\ttrackResultsHistory(history);\n'
             '\t\t}\n'
             '\t}\n'
@@ -1116,6 +1115,24 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         )
         assert 'void InnerWidget::peerSearchReceived(' in dictxt, 'Missing peerSearchReceived anchor'
         dictxt = dictxt.replace('void InnerWidget::peerSearchReceived(', reapply_impl, 1)
+        di_choose = '\t\t_chosenRow.fire_copy(chosen);'
+        if di_choose in dictxt and 'TSB_NAV_CHOOSE_ROW_DIAG' not in dictxt:
+            di_choose_diag = (
+                '\t\t// TSB_NAV_CHOOSE_ROW_DIAG: log every dialog/search row click for [NAV] diagnostics\n'
+                '\t\t{\n'
+                '\t\t\tconst auto navPeer = chosen.key.peer();\n'
+                '\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t"INFO", "NAV",\n'
+                '\t\t\t\t"Row clicked: peerId=" + std::to_string(navPeer ? navPeer->id.value : 0)\n'
+                '\t\t\t\t+ " peerName=\'" + (navPeer ? navPeer->name().toUtf8().toStdString() : std::string("null"))\n'
+                '\t\t\t\t+ "\' isChannel=" + ((navPeer && navPeer->isChannel()) ? "true" : "false")\n'
+                '\t\t\t\t+ " msgId=" + std::to_string(chosen.message.fullId.msg.bare)\n'
+                '\t\t\t\t+ " msgPeerId=" + std::to_string(chosen.message.fullId.peer.value)\n'
+                '\t\t\t\t+ " query=\'" + _searchState.query.trimmed().toUtf8().toStdString() + "\'");\n'
+                '\t\t}\n'
+                + di_choose
+            )
+            dictxt = dictxt.replace(di_choose, di_choose_diag, 1)
         di_cpp.write_text(dictxt, encoding='utf-8')
         print('[OK] Wired live Aa + All/Media/Text/Other search filtering & instant reapplyTsbSearchFilters into dialogs_inner_widget.cpp')
 
@@ -1530,6 +1547,10 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
                     '\t\t\t\t\treturn p;\n'
                     '\t\t\t\t}\n'
                     '\t\t\t}\n'
+                    '\t\t\trt.hub().log_module("DEBUG", "ADAPTER",\n'
+                    '\t\t\t\t"MTProto GENERIC session shiftedDcId=" + std::to_string(_shiftedDcId)\n'
+                    '\t\t\t\t+ " -> proxy=" + _options->proxy.host.toUtf8().toStdString()\n'
+                    '\t\t\t\t+ ":" + std::to_string(_options->proxy.port));\n'
                     '\t\t\treturn _options->proxy;\n'
                     '\t\t}())'
                 )
@@ -1539,30 +1560,83 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
             else:
                 print('[WARN] Could not find AbstractConnection::Create anchor in mtproto/session_private.cpp')
 
-    # 2. history/history_widget.cpp — [NAV] diagnostics before lng_message_not_found (#113, #114)
+    # 2. history/history_widget.cpp — Fix #113 ("Message does not exist") + deep [NAV] diagnostics (#114)
     hw_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'history_widget.cpp'
     if hw_cpp.exists():
         hwtxt = hw_cpp.read_text(encoding='utf-8')
-        if 'TSB_NAV_MSG_NOT_FOUND_DIAG' not in hwtxt:
+        if 'TSB_NAV_MSG_NOT_FOUND_FIX' not in hwtxt:
             hw_inc = '#include "history/history_widget.h"'
-            hw_toast = '\t\t\t\tcontroller()->showToast(\n\t\t\t\t\ttr::lng_message_not_found(tr::now));'
-            assert hw_inc in hwtxt and hw_toast in hwtxt, 'Missing lng_message_not_found anchor in history/history_widget.cpp'
-            if True:
-                if '#include "telestream/tsb_runtime.hpp"' not in hwtxt:
-                    hwtxt = hwtxt.replace(hw_inc, hw_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
-                diag_block = (
-                    '\t\t\t\t// TSB_NAV_MSG_NOT_FOUND_DIAG: log exact peer/msgId context when lng_message_not_found fires\n'
-                    '\t\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
-                    '\t\t\t\t\t"WARN", "NAV",\n'
-                    '\t\t\t\t\t"lng_message_not_found triggered: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
-                    '\t\t\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
-                    '\t\t\t\t\t+ "\' isChannel=" + ((_peer && _peer->isChannel()) ? "true" : "false")\n'
-                    '\t\t\t\t\t+ " showAtMsgId=" + std::to_string(_showAtMsgId.bare));\n'
-                    + hw_toast
-                )
-                hwtxt = hwtxt.replace(hw_toast, diag_block, 1)
-                hw_cpp.write_text(hwtxt, encoding='utf-8')
-                print('[OK] Wired [NAV] lng_message_not_found diagnostics into history/history_widget.cpp')
+            hw_block = (
+                '\t\tconst auto item = getItemFromHistoryOrMigrated(_showAtMsgId);\n'
+                '\t\tconst auto itemTop = _list->itemTop(item);\n'
+                '\t\tif (itemTop < 0) {\n'
+                '\t\t\tif (_showAtMsgParams.silentMissingMessage) {\n'
+                '\t\t\t\tconst auto id = _showAtMsgId;\n'
+                '\t\t\t\tif (const auto view = closestLoadedView(id)) {\n'
+                '\t\t\t\t\treturn itemTopForHighlight(view);\n'
+                '\t\t\t\t}\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tcontroller()->showToast(\n'
+                '\t\t\t\t\ttr::lng_message_not_found(tr::now));\n'
+                '\t\t\t}\n'
+                '\t\t\tsetMsgId(ShowAtUnreadMsgId);\n'
+                '\t\t\treturn countInitialScrollTop();\n'
+                '\t\t}'
+            )
+            assert hw_inc in hwtxt and hw_block in hwtxt, 'Missing countInitialScrollTop anchor in history/history_widget.cpp'
+            if '#include "telestream/tsb_runtime.hpp"' not in hwtxt:
+                hwtxt = hwtxt.replace(hw_inc, hw_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
+            new_hw_block = (
+                '\t\t// TSB_NAV_MSG_NOT_FOUND_FIX: resolve grouped album leaders & closestLoadedView cleanly so searched messages never show false "Message does not exist"\n'
+                '\t\tconst auto item = getItemFromHistoryOrMigrated(_showAtMsgId);\n'
+                '\t\tconst auto itemTop = _list->itemTop(item);\n'
+                '\t\tif (itemTop < 0) {\n'
+                '\t\t\t// 1) Check if target item belongs to a grouped media album whose leader IS rendered in _list\n'
+                '\t\t\tif (item) {\n'
+                '\t\t\t\tif (const auto group = session().data().groups().find(item)) {\n'
+                '\t\t\t\t\tif (!group->items.empty()) {\n'
+                '\t\t\t\t\t\tconst auto leader = group->items.front();\n'
+                '\t\t\t\t\t\tif (const auto leaderView = leader->mainView()) {\n'
+                '\t\t\t\t\t\t\tif (_list->itemTop(leaderView) >= 0) {\n'
+                '\t\t\t\t\t\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t\t\t\t\t\t"INFO", "NAV",\n'
+                '\t\t\t\t\t\t\t\t\t"Resolved grouped message via album leader: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                '\t\t\t\t\t\t\t\t\t+ " targetMsgId=" + std::to_string(_showAtMsgId.bare)\n'
+                '\t\t\t\t\t\t\t\t\t+ " leaderMsgId=" + std::to_string(leader->id.bare));\n'
+                '\t\t\t\t\t\t\t\treturn itemTopForHighlight(leaderView);\n'
+                '\t\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t\t// 2) Always fall back to closestLoadedView in the loaded slice without firing spurious lng_message_not_found toast\n'
+                '\t\t\tif (const auto view = closestLoadedView(_showAtMsgId)) {\n'
+                '\t\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t\t"INFO", "NAV",\n'
+                '\t\t\t\t\t"Resolved missing itemTop via closestLoadedView: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                '\t\t\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
+                '\t\t\t\t\t+ "\' targetMsgId=" + std::to_string(_showAtMsgId.bare)\n'
+                '\t\t\t\t\t+ " resolvedMsgId=" + std::to_string(view->data()->id.bare)\n'
+                '\t\t\t\t\t+ " itemInCache=" + (item ? "true" : "false"));\n'
+                '\t\t\t\treturn itemTopForHighlight(view);\n'
+                '\t\t\t}\n'
+                '\t\t\t// 3) Neither album leader nor loaded slice view exists: log full diagnostics & jump cleanly without broken toast\n'
+                '\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t"WARN", "NAV",\n'
+                '\t\t\t\t"Target message not rendered in slice (suppressed false toast): peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                '\t\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
+                '\t\t\t\t+ "\' isChannel=" + ((_peer && _peer->isChannel()) ? "true" : "false")\n'
+                '\t\t\t\t+ " hasMigrated=" + (_migrated ? "true" : "false")\n'
+                '\t\t\t\t+ " showAtMsgId=" + std::to_string(_showAtMsgId.bare)\n'
+                '\t\t\t\t+ " itemInCache=" + (item ? "true" : "false")\n'
+                '\t\t\t\t+ " blocks=" + std::to_string(_history ? _history->blocks.size() : 0));\n'
+                '\t\t\tsetMsgId(ShowAtUnreadMsgId);\n'
+                '\t\t\treturn countInitialScrollTop();\n'
+                '\t\t}'
+            )
+            hwtxt = hwtxt.replace(hw_block, new_hw_block, 1)
+            hw_cpp.write_text(hwtxt, encoding='utf-8')
+            print('[OK] Wired Fix #113 (group leader + closestLoadedView + [NAV] diagnostics) into history/history_widget.cpp')
 
     # 3. mtproto/mtp_instance.cpp — [RPC] structured error diagnostics (#114)
     mtp_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'mtproto' / 'mtp_instance.cpp'
@@ -1576,15 +1650,25 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
                 if '#include "telestream/tsb_runtime.hpp"' not in mtxt:
                     mtxt = mtxt.replace(m_inc, m_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
                 rpc_diag = (
-                    '\t// TSB_RPC_ERROR_DIAG: mirror structured RPC errors to Somethinggram [RPC] log channel\n'
+                    '\t// TSB_RPC_ERROR_DIAG: mirror structured RPC errors with DC & description to Somethinggram [RPC] log channel\n'
                     '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
                     '\t\t"WARN", "RPC",\n'
                     '\t\t"RPC Error reqId=" + std::to_string(response.requestId)\n'
+                    '\t\t+ " dc=" + std::to_string(queryRequestByDc(response.requestId))\n'
                     '\t\t+ " code=" + std::to_string(error.code())\n'
-                    '\t\t+ " type=" + error.type().toUtf8().toStdString());\n'
+                    '\t\t+ " type=" + error.type().toUtf8().toStdString()\n'
+                    '\t\t+ " desc=\'" + error.description().toUtf8().toStdString() + "\'"\n'
+                    '\t\t+ " hasFail=" + (onFail ? "true" : "false"));\n'
                     + m_log
                 )
                 mtxt = mtxt.replace(m_log, rpc_diag, 1)
+                sc_anc = 'void Instance::Private::onStateChange(ShiftedDcId dcWithShift, int32 state) {'
+                if sc_anc in mtxt:
+                    mtxt = mtxt.replace(
+                        sc_anc,
+                        sc_anc + '\n\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("DEBUG", "MTPROTO", "DC state change shiftedDcId=" + std::to_string(dcWithShift) + " state=" + std::to_string(state));',
+                        1,
+                    )
                 mtp_cpp.write_text(mtxt, encoding='utf-8')
                 print('[OK] Wired [RPC] structured diagnostics into mtproto/mtp_instance.cpp')
 
@@ -1690,6 +1774,55 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
             hvm_cpp.write_text(htxt, encoding='utf-8')
             print('[OK] Wired SG_RICHPAGE_UNLIMITED_WIDTH reflow into history/view/history_view_message.cpp')
 
+
+    # 5. boxes/connection_box.cpp — Routed NIC System label + Upload/Download adapter selectors + Live Speed Graph (#112)
+    cb_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'boxes' / 'connection_box.cpp'
+    if cb_cpp.exists():
+        cbtxt = cb_cpp.read_text(encoding='utf-8')
+        if 'TSB_PROXIES_BOX_ROUTED_NIC' not in cbtxt:
+            cb_inc = '#include "boxes/connection_box.h"'
+            cb_radio = (
+                '\tinner->add(\n'
+                '\t\tobject_ptr<Ui::Radioenum<ProxyData::Settings>>(\n'
+                '\t\t\tinner,\n'
+                '\t\t\t_proxySettings,\n'
+                '\t\t\tProxyData::Settings::Enabled,\n'
+                '\t\t\ttr::lng_proxy_use_custom(tr::now)),\n'
+                '\t\tst::proxyUsePadding);'
+            )
+            cb_about = '\t_about = inner->add('
+            assert cb_inc in cbtxt and cb_radio in cbtxt and cb_about in cbtxt, 'Missing anchors in boxes/connection_box.cpp'
+            cbtxt = cbtxt.replace(
+                cb_inc,
+                cb_inc + '\n// [TSB_PROXIES_BOX_ROUTED_NIC]\n#include "settings/sections/settings_telestream.h"',
+                1,
+            )
+            cb_radio_new = (
+                '\tconst auto tsbRoutedRadio = inner->add(\n'
+                '\t\tobject_ptr<Ui::Radioenum<ProxyData::Settings>>(\n'
+                '\t\t\tinner,\n'
+                '\t\t\t_proxySettings,\n'
+                '\t\t\tProxyData::Settings::Enabled,\n'
+                '\t\t\tSettings::IsSomethinggramSplitNicActive()\n'
+                '\t\t\t\t? u"Use Routed NIC System (Split-NIC Active)"_q\n'
+                '\t\t\t\t: tr::lng_proxy_use_custom(tr::now)),\n'
+                '\t\tst::proxyUsePadding);'
+            )
+            cbtxt = cbtxt.replace(cb_radio, cb_radio_new, 1)
+            cb_about_new = (
+                '\tSettings::AddSomethinggramRoutedNicSection(inner, uiShow(), [=] {\n'
+                '\t\tif (tsbRoutedRadio) {\n'
+                '\t\t\ttsbRoutedRadio->setText(\n'
+                '\t\t\t\tSettings::IsSomethinggramSplitNicActive()\n'
+                '\t\t\t\t\t? u"Use Routed NIC System (Split-NIC Active)"_q\n'
+                '\t\t\t\t\t: tr::lng_proxy_use_custom(tr::now));\n'
+                '\t\t}\n'
+                '\t});\n'
+                + cb_about
+            )
+            cbtxt = cbtxt.replace(cb_about, cb_about_new, 1)
+            cb_cpp.write_text(cbtxt, encoding='utf-8')
+            print('[OK] Wired Routed NIC System label, adapter selectors & live speed graph into boxes/connection_box.cpp')
 
 def main() -> int:
     parser = argparse.ArgumentParser()
