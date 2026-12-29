@@ -179,6 +179,7 @@ struct RuntimeSettings {
     std::string log_level = "TRACE"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
     json special_messages = json::array(); // Box 8 Section C: pinned sidebar special messages
     int special_pane_height = 0;           // v5.4.0: persisted vertical height of Special Messages dock (0 = auto)
+    bool special_pane_chat_bg = false;     // v5.7.4: optional chat wallpaper behind Special Messages dock (default disabled)
     int proxy_popup_width = 0;             // v5.7.4: persisted width of resizable Proxy Settings popup (0 = default)
     int proxy_popup_height = 0;            // v5.7.4: persisted height of resizable Proxy Settings popup (0 = default)
     std::string theme_accent = "#e11d48";  // Optional UI accent color
@@ -327,6 +328,7 @@ struct RuntimeSettings {
             {"log_level", log_level},
             {"special_messages", special_messages},
             {"special_pane_height", special_pane_height},
+            {"special_pane_chat_bg", special_pane_chat_bg},
             {"proxy_popup_width", proxy_popup_width},
             {"proxy_popup_height", proxy_popup_height},
             {"theme_accent", theme_accent},
@@ -441,6 +443,9 @@ struct RuntimeSettings {
         }
         if (j.contains("special_pane_height") && j["special_pane_height"].is_number()) {
             base.special_pane_height = j["special_pane_height"].get<int>();
+        }
+        if (j.contains("special_pane_chat_bg") && j["special_pane_chat_bg"].is_boolean()) {
+            base.special_pane_chat_bg = j["special_pane_chat_bg"].get<bool>();
         }
         if (j.contains("proxy_popup_width") && j["proxy_popup_width"].is_number()) {
             base.proxy_popup_width = j["proxy_popup_width"].get<int>();

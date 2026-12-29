@@ -1189,6 +1189,19 @@ void FillTeleStreamContent(
 	// 6i. Offline GUI & Feature Test Mode (No-Login Pseudo-Session) (#94)
 	// =========================================================================
 	AddButtonWithIcon(
+		container, rpl::single(u"Special Messages Chat Wallpaper Background"_q),
+		st::settingsButton, { &st::menuIconPalette }
+	)->toggleOn(rpl::single(rs.special_pane_chat_bg)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.special_pane_chat_bg = enabled;
+		SaveRuntimeWithToast(window, next, enabled
+			? u"Special Messages chat wallpaper enabled (transparent bubble parity)"_q
+			: u"Special Messages chat wallpaper disabled (solid theme background)"_q);
+	}, container->lifetime());
+
+	AddButtonWithIcon(
 		container, rpl::single(u"Offline GUI & Feature Test Mode (No-Login on Startup)"_q),
 		st::settingsButton, { &st::menuIconSettings }
 	)->toggleOn(rpl::single(rs.offline_gui_test_mode)

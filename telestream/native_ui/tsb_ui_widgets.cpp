@@ -2963,6 +2963,24 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 	if (_collapsed) return;
 
 	const QRect listArea(0, kResizerH + kHeaderH, width(), std::max(0, height() - (kResizerH + kHeaderH)));
+	if (!listArea.isEmpty()
+		&& ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().special_pane_chat_bg
+		&& _controller) {
+		if (const auto theme = _controller->defaultChatTheme()) {
+			const auto &bg = theme->background();
+			p.save();
+			p.setClipRect(listArea);
+			if (bg.tile && !bg.preparedForTiled.isNull()) {
+				p.drawTiledPixmap(listArea, QPixmap::fromImage(bg.preparedForTiled));
+			} else if (!bg.prepared.isNull()) {
+				const auto rects = Ui::ComputeChatBackgroundRects(listArea.size(), bg.prepared.size());
+				p.drawImage(rects.to.translated(listArea.topLeft()), bg.prepared, rects.from);
+			} else if (bg.colorForFill) {
+				p.fillRect(listArea, *bg.colorForFill);
+			}
+			p.restore();
+		}
+	}
 	p.save();
 	p.setClipRect(listArea);
 
