@@ -391,7 +391,9 @@ void TeleStreamRuntime::setProxyPopupSize(int width, int height) {
     if (rs.proxy_popup_width == cw && rs.proxy_popup_height == ch) return;
     rs.proxy_popup_width = cw;
     rs.proxy_popup_height = ch;
-    cfg_.set_runtime(rs);
+    tsb::RuntimeSettings saved;
+    std::string err;
+    cfg_.save_runtime(rs, saved, err);
     hub_.log_module("DEBUG", "UI", "Persisted Proxy Settings popup size: " + std::to_string(cw) + "x" + std::to_string(ch));
 }
 
