@@ -379,6 +379,22 @@ std::string TeleStreamRuntime::downloadAdapterName() const {
     return download_adapter_name_;
 }
 
+std::pair<int, int> TeleStreamRuntime::proxyPopupSize() const {
+    const auto rs = config_.get_runtime();
+    return { rs.proxy_popup_width, rs.proxy_popup_height };
+}
+
+void TeleStreamRuntime::setProxyPopupSize(int width, int height) {
+    auto rs = config_.get_runtime();
+    const int cw = (width > 0) ? std::clamp(width, 360, 1280) : 0;
+    const int ch = (height > 0) ? std::clamp(height, 420, 980) : 0;
+    if (rs.proxy_popup_width == cw && rs.proxy_popup_height == ch) return;
+    rs.proxy_popup_width = cw;
+    rs.proxy_popup_height = ch;
+    config_.update_runtime(rs);
+    hub_.log_module("DEBUG", "UI", "Persisted Proxy Settings popup size: " + std::to_string(cw) + "x" + std::to_string(ch));
+}
+
 AdapterTelemetrySnapshot TeleStreamRuntime::adapterTelemetrySnapshot() const {
     AdapterTelemetrySnapshot snap;
     {

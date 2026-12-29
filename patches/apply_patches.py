@@ -1821,8 +1821,71 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
                 + cb_about
             )
             cbtxt = cbtxt.replace(cb_about, cb_about_new, 1)
+            cb_dims = (
+                '\tinner->resizeToWidth(st::boxWideWidth);\n'
+                '\n'
+                '\tinner->heightValue(\n'
+                '\t) | rpl::map([=](int height) {\n'
+                '\t\treturn std::min(\n'
+                '\t\t\tstd::max(height, _about->y()\n'
+                '\t\t\t\t+ _about->height()\n'
+                '\t\t\t\t+ 3 * rowHeight()),\n'
+                '\t\t\tst::boxMaxListHeight);\n'
+                '\t}) | rpl::distinct_until_changed(\n'
+                '\t) | rpl::on_next([=](int height) {\n'
+                '\t\tsetDimensions(st::boxWideWidth, height);\n'
+                '\t}, inner->lifetime());'
+            )
+            assert cb_dims in cbtxt, 'Missing setDimensions anchor in boxes/connection_box.cpp'
+            cbtxt = cbtxt.replace(
+                cb_dims,
+                '\tSettings::SetupSomethinggramResizableProxiesBox(this, inner, _about, rowHeight(), [=](int w, int h) { setDimensions(w, h); });',
+                1,
+            )
             cb_cpp.write_text(cbtxt, encoding='utf-8')
-            print('[OK] Wired Routed NIC System label, adapter selectors & live speed graph into boxes/connection_box.cpp')
+            print('[OK] Wired Routed NIC System label, adapter selectors, live speed graph & resizable persistence into boxes/connection_box.cpp')
+
+    # 6. Telegram/SourceFiles/window/window_session_controller.cpp — Intercept upstream video playback into internal libmpv player (#108)
+    wsc_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'window' / 'window_session_controller.cpp'
+    if wsc_cpp.exists():
+        wsctxt = wsc_cpp.read_text(encoding='utf-8')
+        if 'TSB_MPV_INTERCEPT' not in wsctxt:
+            wsc_inc = '#include "window/window_session_controller.h"'
+            wsc_anchor = '\t} else if (showInMediaView) {'
+            assert wsc_inc in wsctxt and wsc_anchor in wsctxt, 'Missing anchors in window/window_session_controller.cpp'
+            wsctxt = wsctxt.replace(
+                wsc_inc,
+                wsc_inc + '\n// [TSB_MPV_INTERCEPT]\n#include "settings/sections/sg_media_player_window.h"\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_runtime.hpp"',
+                1,
+            )
+            wsc_inject = (
+                wsc_anchor + '\n'
+                '\t\t// [TSB_MPV_INTERCEPT] Route videos to Somethinggram internal libmpv player when enabled\n'
+                '\t\tif (document->isVideoFile()\n'
+                '\t\t\t&& !document->isGifv()\n'
+                '\t\t\t&& !document->isVideoMessage()\n'
+                '\t\t\t&& !document->isTheme()\n'
+                '\t\t\t&& TeleStream::TeleStreamRuntime::instance().config().get_runtime().mpv_internal_player_enabled\n'
+                '\t\t\t&& Settings::SgMpvPlayer::probeLibraryAvailable()) {\n'
+                '\t\t\tconst auto localPath = document->filepath();\n'
+                '\t\t\tconst auto streamUrl = !localPath.isEmpty()\n'
+                '\t\t\t\t? localPath\n'
+                '\t\t\t\t: Settings::RegisterCloudStreamUrl(document, message.id);\n'
+                '\t\t\tif (!streamUrl.isEmpty()) {\n'
+                '\t\t\t\tconst auto title = document->filename().isEmpty()\n'
+                '\t\t\t\t\t? u"Telegram Video"_q\n'
+                '\t\t\t\t\t: document->filename();\n'
+                '\t\t\t\tTeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t\t"INFO", "MPV", "Intercepted video playback -> internal libmpv player: " + title.toUtf8().toStdString());\n'
+                '\t\t\t\tSettings::OpenMediaInInternalPlayer(streamUrl, title);\n'
+                '\t\t\t\tif (opened) { opened(); }\n'
+                '\t\t\t\treturn;\n'
+                '\t\t\t}\n'
+                '\t\t}'
+            )
+            wsctxt = wsctxt.replace(wsc_anchor, wsc_inject, 1)
+            wsc_cpp.write_text(wsctxt, encoding='utf-8')
+            print('[OK] Wired TSB_MPV_INTERCEPT into window/window_session_controller.cpp')
 
 def main() -> int:
     parser = argparse.ArgumentParser()

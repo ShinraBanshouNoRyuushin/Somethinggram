@@ -34,7 +34,15 @@ constexpr int kMpvFormatDouble = 5;
 
 constexpr int kMpvEventNone = 0;
 constexpr int kMpvEventShutdown = 1;
+constexpr int kMpvEventLogMessage = 2;
 constexpr int kMpvEventEndFile = 7;
+
+struct MpvEventLogMessage {
+	const char *prefix;
+	const char *level;
+	const char *text;
+	int log_level;
+};
 constexpr int kMpvEventFileLoaded = 8;
 constexpr int kMpvEventPropertyChange = 22;
 
@@ -127,7 +135,9 @@ struct SgMpvPlayer::Api {
 	void (*wakeup)(mpv_handle *) = nullptr;
 	void (*free)(void *) = nullptr;
 	const char *(*error_string)(int) = nullptr;
+	int (*set_option)(mpv_handle *, const char *, int, void *) = nullptr;
 	int (*set_option_string)(mpv_handle *, const char *, const char *) = nullptr;
+	int (*request_log_messages)(mpv_handle *, const char *) = nullptr;
 	int (*set_property_string)(mpv_handle *, const char *, const char *) = nullptr;
 	char *(*get_property_string)(mpv_handle *, const char *) = nullptr;
 	int (*observe_property)(mpv_handle *, uint64_t, const char *, int) = nullptr;
@@ -161,6 +171,8 @@ struct SgMpvPlayer::Api {
 			resolve(observe_property, "mpv_observe_property") &&
 			resolve(command_async, "mpv_command_async") &&
 			resolve(wait_event, "mpv_wait_event");
+		resolve(set_option, "mpv_set_option");
+		resolve(request_log_messages, "mpv_request_log_messages");
 		if (!ok && errOut) {
 			*errOut = u"libmpv-2.dll loaded, but required C-API symbols are missing."_q;
 		}
@@ -252,37 +264,64 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 	}
 	_handle = ctx;
 
-	// Attach native Win32 child HWND for zero-ANGLE direct rendering
+	// Attach native Win32 child HWND via canonical 64-bit INT64 wid + D3D11 gpu context
 	const QByteArray envVo = qgetenv("SG_MPV_VO").trimmed();
 	if (!envVo.isEmpty()) {
 		_vo = QString::fromUtf8(envVo);
 	}
-	setOptionStr("wid", QByteArray::number(static_cast<qulonglong>(windowId)).constData());
-	setOptionStr("vo", _vo.toUtf8().constData());
-	setOptionStr("hwdec", _hwdec.toUtf8().constData());
-	setOptionStr("keep-open", "yes");
-	setOptionStr("idle", "yes");
-	setOptionStr("osc", "no"); // Somethinggram renders its own native Qt OSD/transport
-	setOptionStr("osd-bar", "no");
-	setOptionStr("input-default-bindings", "no");
-	setOptionStr("input-vo-keyboard", "no");
-	setOptionStr("volume-max", "200");
-	setOptionStr("cache", "yes");
-	setOptionStr("demuxer-max-bytes", "268435456"); // 256 MiB
-	setOptionStr("demuxer-max-back-bytes", "67108864"); // 64 MiB
-	setOptionStr("sub-auto", "fuzzy");
-	setOptionStr("slang", "en,eng,ja,jpn");
-	setOptionStr("alang", "ja,jpn,en,eng");
-	setOptionStr("audio-file-auto", "fuzzy");
-	setOptionStr("tone-mapping", _hdrToneMap ? "auto" : "clip");
-	setOptionStr("target-colorspace-hint", _hdrToneMap ? "yes" : "no");
-	setOptionStr("hr-seek", "yes");
-	setOptionStr("hr-seek-framedrop", "yes");
-	setOptionStr("save-position-on-quit", "no"); // Somethinggram manages sanitized resume keys
-	setOptionStr("network-timeout", "30");
-	setOptionStr("force-window", "no");
-
-	const int initRc = _api->initialize(ctx);
+	if (_vo.isEmpty() || _vo == u"gpu-next"_q) {
+		// Default to vo=gpu + d3d11 for 100% reliable Win32 child HWND compositing
+		_vo = u"gpu"_q;
+	}
+	auto configureCtx = [&](mpv_handle *h, const QString &voChoice) {
+		_handle = h;
+		int64_t widVal = static_cast<int64_t>(windowId);
+		if (_api->set_option) {
+			_api->set_option(h, "wid", kMpvFormatInt64, &widVal);
+		} else {
+			setOptionStr("wid", QByteArray::number(static_cast<qulonglong>(windowId)).constData());
+		}
+		setOptionStr("vo", voChoice.toUtf8().constData());
+		setOptionStr("gpu-api", "d3d11");
+		setOptionStr("gpu-context", "d3d11");
+		setOptionStr("hwdec", _hwdec.toUtf8().constData());
+		setOptionStr("keep-open", "yes");
+		setOptionStr("idle", "yes");
+		setOptionStr("force-window", "yes");
+		setOptionStr("osc", "no");
+		setOptionStr("osd-bar", "no");
+		setOptionStr("input-default-bindings", "no");
+		setOptionStr("input-vo-keyboard", "no");
+		setOptionStr("volume-max", "200");
+		setOptionStr("cache", "yes");
+		setOptionStr("demuxer-max-bytes", "268435456");
+		setOptionStr("demuxer-max-back-bytes", "67108864");
+		setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5");
+		setOptionStr("sub-auto", "fuzzy");
+		setOptionStr("slang", "en,eng,ja,jpn");
+		setOptionStr("alang", "ja,jpn,en,eng");
+		setOptionStr("audio-file-auto", "fuzzy");
+		setOptionStr("tone-mapping", _hdrToneMap ? "auto" : "clip");
+		setOptionStr("target-colorspace-hint", _hdrToneMap ? "yes" : "no");
+		setOptionStr("hr-seek", "yes");
+		setOptionStr("hr-seek-framedrop", "yes");
+		setOptionStr("save-position-on-quit", "no");
+		setOptionStr("network-timeout", "30");
+		if (_api->request_log_messages) {
+			_api->request_log_messages(h, "info");
+		}
+	};
+	configureCtx(ctx, _vo);
+	int initRc = _api->initialize(ctx);
+	if (initRc < 0 && _vo != u"gpu"_q) {
+		_api->terminate_destroy(ctx);
+		ctx = _api->create();
+		_vo = u"gpu"_q;
+		if (ctx) {
+			configureCtx(ctx, _vo);
+			initRc = _api->initialize(ctx);
+		}
+	}
 	if (initRc < 0) {
 		_lastError = QString::fromUtf8(_api->error_string(initRc));
 		_api->terminate_destroy(ctx);
@@ -403,6 +442,20 @@ void SgMpvPlayer::processEventLoop() {
 		if (ev->event_id == kMpvEventShutdown) {
 			_running.store(false);
 			break;
+		}
+		if (ev->event_id == kMpvEventLogMessage && ev->data) {
+			const auto *lm = static_cast<const MpvEventLogMessage*>(ev->data);
+			if (lm->text) {
+				std::string msg = lm->text;
+				while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+				if (!msg.empty()) {
+					const std::string lvl = (lm->level && (std::string(lm->level) == "error" || std::string(lm->level) == "fatal")) ? "ERROR"
+						: (lm->level && std::string(lm->level) == "warn") ? "WARN" : "DEBUG";
+					const std::string pfx = lm->prefix ? std::string(lm->prefix) : std::string("mpv");
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(lvl, "MPV", "[" + pfx + "] " + msg);
+				}
+			}
+			continue;
 		}
 		if (ev->event_id == kMpvEventFileLoaded) {
 			QMetaObject::invokeMethod(this, [this] {

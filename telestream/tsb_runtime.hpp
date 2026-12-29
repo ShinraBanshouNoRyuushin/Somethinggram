@@ -174,6 +174,8 @@ public:
     std::string uploadAdapterName() const;
     std::string downloadAdapterName() const;
     AdapterTelemetrySnapshot adapterTelemetrySnapshot() const;
+    std::pair<int, int> proxyPopupSize() const;
+    void setProxyPopupSize(int width, int height);
 
     // Legacy v4.48.5 Issue #29 Playlist Sanitization (#98) & Token Redaction (#102)
     static std::string urlEncodePathSegment(const std::string& seg);

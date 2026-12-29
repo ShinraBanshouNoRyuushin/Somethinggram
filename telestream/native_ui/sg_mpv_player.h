@@ -182,8 +182,8 @@ private:
 	std::thread _eventThread;
 
 	// Cached options
-	QString _vo = u"gpu-next"_q;
-	QString _hwdec = u"d3d11va-copy"_q;
+	QString _vo = u"gpu"_q;
+	QString _hwdec = u"auto-safe"_q;
 	bool _hdrToneMap = true;
 	QString _shaderPreset = u"none"_q;
 	bool _autoAdvance = true;

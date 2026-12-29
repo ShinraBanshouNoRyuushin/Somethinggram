@@ -45,6 +45,7 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
+#include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
 #include <QtGui/QPainterPath>
 #include <QtWidgets/QFileDialog>
@@ -2009,6 +2010,145 @@ void AddSomethinggramRoutedNicSection(
 
 	*statusPtr = container->add(object_ptr<SomethinggramAdapterStatusWidget>(container));
 	Ui::AddSkip(container);
+}
+
+namespace {
+
+class ProxiesBoxResizeGrip final : public Ui::RpWidget {
+public:
+	ProxiesBoxResizeGrip(
+		not_null<Ui::BoxContent*> box,
+		not_null<Ui::VerticalLayout*> inner,
+		std::shared_ptr<QSize> currentDim,
+		std::shared_ptr<bool> userResized,
+		Fn<void(int, int)> setDimensionsCb)
+	: Ui::RpWidget(box)
+	, _box(box)
+	, _inner(inner)
+	, _currentDim(std::move(currentDim))
+	, _userResized(std::move(userResized))
+	, _setDimensions(std::move(setDimensionsCb)) {
+		resize(20, 20);
+		setCursor(Qt::SizeFDiagCursor);
+		setToolTip(u"Drag to resize Proxy Settings popup (size is remembered)"_q);
+		show();
+		raise();
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		QPainter p(this);
+		p.setRenderHint(QPainter::Antialiasing, true);
+		QColor c = st::windowSubTextFg->c;
+		c.setAlpha(_dragging ? 235 : 145);
+		p.setPen(QPen(c, 1.5, Qt::SolidLine, Qt::RoundCap));
+		const int w = width();
+		const int h = height();
+		p.drawLine(w - 5, h - 14, w - 14, h - 5);
+		p.drawLine(w - 5, h - 9, w - 9, h - 5);
+		p.drawLine(w - 5, h - 4, w - 4, h - 5);
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() == Qt::LeftButton) {
+			_dragging = true;
+			_pressGlobal = e->globalPos();
+			_startSize = *_currentDim;
+			update();
+			e->accept();
+			return;
+		}
+		Ui::RpWidget::mousePressEvent(e);
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		if (_dragging) {
+			const QPoint delta = e->globalPos() - _pressGlobal;
+			int maxW = 1120;
+			int maxH = 880;
+			if (const auto *top = _box->window()) {
+				maxW = std::clamp(top->width() - 64, 420, 1280);
+				maxH = std::clamp(top->height() - 120, 440, 980);
+			}
+			const int newW = std::clamp(_startSize.width() + delta.x() * 2, st::boxWideWidth, maxW);
+			const int newH = std::clamp(_startSize.height() + delta.y() * 2, 420, maxH);
+			if (newW != _currentDim->width() || newH != _currentDim->height()) {
+				*_currentDim = QSize(newW, newH);
+				*_userResized = true;
+				_inner->resizeToWidth(newW);
+				if (_setDimensions) { _setDimensions(newW, newH); }
+			}
+			e->accept();
+			return;
+		}
+		Ui::RpWidget::mouseMoveEvent(e);
+	}
+
+	void mouseReleaseEvent(QMouseEvent *e) override {
+		if (_dragging && e->button() == Qt::LeftButton) {
+			_dragging = false;
+			::TeleStream::TeleStreamRuntime::instance().setProxyPopupSize(
+				_currentDim->width(),
+				_currentDim->height());
+			update();
+			e->accept();
+			return;
+		}
+		Ui::RpWidget::mouseReleaseEvent(e);
+	}
+
+private:
+	not_null<Ui::BoxContent*> _box;
+	not_null<Ui::VerticalLayout*> _inner;
+	std::shared_ptr<QSize> _currentDim;
+	std::shared_ptr<bool> _userResized;
+	Fn<void(int, int)> _setDimensions;
+	bool _dragging = false;
+	QPoint _pressGlobal;
+	QSize _startSize;
+};
+
+} // namespace
+
+void SetupSomethinggramResizableProxiesBox(
+		not_null<Ui::BoxContent*> box,
+		not_null<Ui::VerticalLayout*> inner,
+		Ui::RpWidget *about,
+		int rowHeight,
+		Fn<void(int, int)> setDimensionsCb) {
+	const auto [savedW, savedH] = ::TeleStream::TeleStreamRuntime::instance().proxyPopupSize();
+	const int initW = (savedW >= st::boxWideWidth) ? savedW : st::boxWideWidth;
+	const int initH = (savedH >= 420) ? savedH : st::boxMaxListHeight;
+	auto currentDim = std::make_shared<QSize>(initW, initH);
+	auto userResized = std::make_shared<bool>(savedW >= st::boxWideWidth || savedH >= 420);
+	auto sharedSetDim = std::make_shared<Fn<void(int, int)>>(std::move(setDimensionsCb));
+
+	inner->resizeToWidth(initW);
+	if (*userResized && *sharedSetDim) {
+		(*sharedSetDim)(initW, initH);
+	}
+
+	auto *grip = Ui::CreateChild<ProxiesBoxResizeGrip>(
+		box.get(), box, inner, currentDim, userResized,
+		[sharedSetDim](int w, int h) { if (*sharedSetDim) (*sharedSetDim)(w, h); });
+	box->sizeValue() | rpl::on_next([grip](QSize sz) {
+		grip->move(std::max(0, sz.width() - grip->width() - 2), std::max(0, sz.height() - grip->height() - 2));
+		grip->raise();
+	}, grip->lifetime());
+
+	inner->heightValue(
+	) | rpl::map([=](int height) {
+		const int aboutBottom = about ? (about->y() + about->height()) : 0;
+		return std::min(
+			std::max(height, aboutBottom + 3 * rowHeight),
+			st::boxMaxListHeight);
+	}) | rpl::distinct_until_changed(
+	) | rpl::on_next([=](int height) {
+		if (!*userResized) {
+			*currentDim = QSize(currentDim->width(), height);
+			if (*sharedSetDim) (*sharedSetDim)(currentDim->width(), height);
+		}
+	}, inner->lifetime());
 }
 
 } // namespace Settings

@@ -12,6 +12,8 @@ Zero HTML/JS/CSS/WebView and zero floating QWidget windows.
 class QObject;
 
 namespace Ui {
+class BoxContent;
+class RpWidget;
 class Show;
 class VerticalLayout;
 } // namespace Ui
@@ -38,5 +40,12 @@ void AddSomethinggramRoutedNicSection(
 	not_null<Ui::VerticalLayout*> container,
 	std::shared_ptr<Ui::Show> show,
 	Fn<void()> onRoutingChanged = nullptr);
+
+void SetupSomethinggramResizableProxiesBox(
+	not_null<Ui::BoxContent*> box,
+	not_null<Ui::VerticalLayout*> inner,
+	Ui::RpWidget *about,
+	int rowHeight,
+	Fn<void(int, int)> setDimensionsCb);
 
 } // namespace Settings

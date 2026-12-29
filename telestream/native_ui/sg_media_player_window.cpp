@@ -24,6 +24,7 @@
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
+#include <QtWidgets/QStyleFactory>
 #include <QtWidgets/QVBoxLayout>
 
 #include <algorithm>
@@ -161,13 +162,15 @@ void SgMediaPlayerWindow::buildUi() {
 	topLayout->addWidget(_playlistToggleBtn);
 	mainLayout->addWidget(_topBar);
 
-	// Native Win32 video surface for direct libmpv wid embedding (zero QOpenGLWidget/ANGLE overhead)
+	// Native Win32 video surface for direct libmpv wid (D3D11) embedding
 	_videoSurface = new QWidget(mainCol);
+	_videoSurface->setObjectName(u"sgMpvVideoSurface"_q);
 	_videoSurface->setAttribute(Qt::WA_NativeWindow, true);
+	_videoSurface->setAttribute(Qt::WA_DontCreateNativeAncestors, true);
 	_videoSurface->setAttribute(Qt::WA_NoSystemBackground, true);
 	_videoSurface->setAttribute(Qt::WA_OpaquePaintEvent, true);
+	_videoSurface->setAttribute(Qt::WA_UpdatesDisabled, true);
 	_videoSurface->setMouseTracking(true);
-	_videoSurface->setStyleSheet(u"background-color: #000000;"_q);
 	mainLayout->addWidget(_videoSurface, 1);
 
 	// Graceful fallback banner when libmpv-2.dll is unavailable
@@ -426,6 +429,9 @@ void SgMediaPlayerWindow::connectPlayerSignals() {
 }
 
 void SgMediaPlayerWindow::applySomethinggramTheme() {
+	if (auto *fusion = QStyleFactory::create(u"Fusion"_q)) {
+		setStyle(fusion);
+	}
 	setAttribute(Qt::WA_StyledBackground, true);
 	if (_topBar) _topBar->setAttribute(Qt::WA_StyledBackground, true);
 	if (_bottomBar) _bottomBar->setAttribute(Qt::WA_StyledBackground, true);
@@ -435,37 +441,59 @@ void SgMediaPlayerWindow::applySomethinggramTheme() {
 	const auto bgOver = st::windowBgOver->c;
 	const auto accent = st::windowActiveTextFg->c;
 	const auto subFg = st::windowSubTextFg->c;
-	const auto border = st::shadowFg->c;
+	const auto border = st::windowSubTextFg->c;
+
+	QPalette pal = palette();
+	pal.setColor(QPalette::Window, bg);
+	pal.setColor(QPalette::WindowText, fg);
+	pal.setColor(QPalette::Base, bgOver);
+	pal.setColor(QPalette::Text, fg);
+	pal.setColor(QPalette::Button, bgOver);
+	pal.setColor(QPalette::ButtonText, fg);
+	pal.setColor(QPalette::Highlight, accent);
+	pal.setColor(QPalette::HighlightedText, QColor(255, 255, 255));
+	setPalette(pal);
 
 	setStyleSheet(QString(
 		"QWidget { background-color: %1; color: %2; font-family: 'Segoe UI', sans-serif; font-size: 12px; }"
-		"QWidget#sgMpvBottomBar { border-top: 1px solid %6; }"
-		"QWidget#sgMpvPlaylistDrawer { border-left: 1px solid %6; }"
+		"QWidget#sgMpvVideoSurface { background-color: #000000; }"
+		"QWidget#sgMpvBottomBar { background-color: %1; border-top: 1px solid %6; }"
+		"QWidget#sgMpvPlaylistDrawer { background-color: %1; border-left: 1px solid %6; }"
 		"QWidget#sgMpvFallback { background-color: %3; border-top: 1px solid %6; }"
+		"QLabel { background-color: transparent; }"
 		"QLabel#sgMpvTitle { font-size: 13px; font-weight: 600; color: %2; }"
-		"QLabel#sgMpvBadge { font-size: 11px; color: %4; background-color: %3; padding: 2px 8px; border-radius: 9px; }"
+		"QLabel#sgMpvBadge { font-size: 11px; font-weight: 600; color: %4; background-color: %3; border: 1px solid %6; padding: 2px 9px; border-radius: 10px; }"
 		"QLabel#sgMpvPlaylistHeader { font-size: 13px; font-weight: 600; color: %2; }"
-		"QLabel#sgMpvTime { font-size: 11px; color: %5; }"
-		"QPushButton { background-color: %3; color: %2; border: 1px solid %6; border-radius: 6px; padding: 3px 10px; font-weight: 500; }"
+		"QLabel#sgMpvTime { font-size: 11px; font-weight: 600; color: %5; }"
+		"QPushButton { background-color: %3; color: %2; border: 1px solid %6; border-radius: 6px; padding: 3px 10px; font-weight: 600; }"
 		"QPushButton:hover { background-color: %7; border-color: %4; color: %4; }"
 		"QPushButton:pressed { background-color: %4; color: #ffffff; border-color: %4; }"
+		"QMenu { background-color: %1; color: %2; border: 1px solid %6; padding: 4px; }"
+		"QMenu::item { padding: 6px 20px 6px 12px; border-radius: 4px; }"
+		"QMenu::item:selected { background-color: %7; color: %4; }"
+		"QMenu::separator { height: 1px; background: %6; margin: 4px 8px; }"
 		"QLineEdit { background-color: %3; color: %2; border: 1px solid %6; border-radius: 6px; padding: 4px 8px; }"
 		"QLineEdit:focus { border-color: %4; }"
 		"QListWidget { background-color: %1; border: 1px solid %6; border-radius: 6px; outline: 0; }"
 		"QListWidget::item { padding: 6px 8px; border-radius: 4px; }"
 		"QListWidget::item:hover { background-color: %3; }"
 		"QListWidget::item:selected { background-color: %7; color: %4; }"
-		"QSlider::groove:horizontal { height: 4px; background: %3; border-radius: 2px; }"
+		"QSlider { background: transparent; }"
+		"QSlider::groove:horizontal { height: 5px; background: %3; border-radius: 2px; }"
 		"QSlider::sub-page:horizontal { background: %4; border-radius: 2px; }"
-		"QSlider::handle:horizontal { width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; background: %4; }"
+		"QSlider::handle:horizontal { width: 13px; height: 13px; margin: -4px 0; border-radius: 6px; background: %4; }"
+		"QScrollBar:vertical { background: %1; width: 8px; margin: 0; }"
+		"QScrollBar::handle:vertical { background: %3; border-radius: 4px; min-height: 24px; }"
+		"QScrollBar::handle:vertical:hover { background: %4; }"
+		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
 	).arg(
 		ColorHex(bg),
 		ColorHex(fg),
 		ColorHex(bgOver),
 		ColorHex(accent),
 		ColorHex(subFg),
-		ColorRgba(border, 80),
-		ColorRgba(accent, 42)));
+		ColorRgba(border, 70),
+		ColorRgba(accent, 48)));
 }
 
 void SgMediaPlayerWindow::ensureMpvInitialized() {
@@ -475,8 +503,10 @@ void SgMediaPlayerWindow::ensureMpvInitialized() {
 	}
 	if (!_mpvAttempted) {
 		_mpvAttempted = true;
-		_videoSurface->winId();
-		if (!_player->initialize(_videoSurface->winId())) {
+		ensurePolished();
+		_videoSurface->show();
+		const auto wid = _videoSurface->winId();
+		if (!_player->initialize(wid)) {
 			updateFallbackBanner();
 		} else {
 			_fallbackBanner->hide();
