@@ -1686,6 +1686,18 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"mtu_target_value", rs.mtu_target_value},
             {"stream_max_cache_seconds", rs.stream_max_cache_seconds},
             {"log_level", hub_.get_log_level()},
+            {"upload_nic", uploadAdapterName()},
+            {"upload_port", uploadProxyPort()},
+            {"upload_tx_bytes", upload_proxy_.bytes_tx()},
+            {"upload_rx_bytes", upload_proxy_.bytes_rx()},
+            {"upload_active_conns", upload_proxy_.active_connections()},
+            {"upload_routed_conns", upload_proxy_.routed_connections()},
+            {"download_nic", downloadAdapterName()},
+            {"download_port", downloadProxyPort()},
+            {"download_tx_bytes", download_proxy_.bytes_tx()},
+            {"download_rx_bytes", download_proxy_.bytes_rx()},
+            {"download_active_conns", download_proxy_.active_connections()},
+            {"download_routed_conns", download_proxy_.routed_connections()},
             {"logging_health", hub_.logging_health_json()}
         });
     } else if (target == "/api/feature-parity") {

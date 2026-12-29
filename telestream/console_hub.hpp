@@ -931,7 +931,7 @@ private:
     uint32_t log_part_idx_ = 0;
     uint32_t trace_part_idx_ = 0;
     bool shutdown_called_ = false;
-    std::atomic<int> min_level_rank_{2};
+    std::atomic<int> min_level_rank_{0}; // v5.7.3 (#114): match default min_level_name_ = "TRACE" so DEBUG/TRACE never silently drop!
     std::string min_level_name_ = "TRACE";
     std::atomic<uint64_t> trace_seq_{0};
     std::chrono::steady_clock::time_point start_time_;
