@@ -2142,7 +2142,7 @@ void SetupSomethinggramResizableProxiesBox(
 	}
 
 	auto *grip = Ui::CreateChild<ProxiesBoxResizeGrip>(
-		box.get(), box, inner, currentDim, userResized,
+		box.get(), inner, currentDim, userResized,
 		[sharedSetDim](int w, int h) { if (*sharedSetDim) (*sharedSetDim)(w, h); });
 	box->sizeValue() | rpl::on_next([grip](QSize sz) {
 		grip->move(std::max(0, sz.width() - grip->width() - 2), std::max(0, sz.height() - grip->height() - 2));
