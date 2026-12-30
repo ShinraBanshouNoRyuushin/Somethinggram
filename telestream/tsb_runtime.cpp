@@ -1881,9 +1881,23 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             const auto t_stream_start = std::chrono::steady_clock::now();
             uint64_t total_streamed_bytes = 0;
             if (is_cloud) {
+                auto isClientAlive = [cs]() -> bool {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(cs, &rfds);
+                    timeval tv{0, 0};
+                    int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+                    if (sel > 0 && FD_ISSET(cs, &rfds)) {
+                        char peekBuf[1];
+                        int pn = ::recv(cs, peekBuf, 1, MSG_PEEK);
+                        if (pn <= 0) return false; // client closed/aborted Range socket (e.g. rapid seek)
+                    }
+                    return true;
+                };
                 uint64_t cur = start;
                 uint64_t remaining = content_len;
                 while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
+                    if (!isClientAlive()) break;
                     size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, req_chunk_bytes));
                     std::string data = st.chunk_fetcher(cur, to_read);
                     if (data.empty()) break;

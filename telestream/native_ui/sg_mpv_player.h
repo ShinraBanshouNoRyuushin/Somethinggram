@@ -8,6 +8,7 @@
 #include <QtCore/QVector>
 
 #include <atomic>
+#include <map>
 #include <cstdint>
 #include <mutex>
 #include <thread>
@@ -31,6 +32,14 @@ struct MpvChapter {
 	int index = 0;
 	QString title;
 	double timeSec = 0.0;
+};
+
+struct MpvOptionInfo {
+	QString name;
+	QString type;
+	QString value;
+	QString defaultValue;
+	QStringList choices;
 };
 
 struct MpvPlaylistItem {
@@ -125,6 +134,17 @@ public:
 	void setShaderPreset(const QString &preset); // "none" | "deband" | "anime4k-fast" | "anime4k-hq"
 	void setAutoAdvance(bool enabled);
 	void setRememberPosition(bool enabled);
+	void setAutoPlayOnPlaylist(bool enabled);
+	void setFastSeekKeyframes(bool enabled);
+	void setExclusiveFullscreenHint(bool exclusive);
+	[[nodiscard]] bool autoPlayOnPlaylist() const { return _autoPlayOnPlaylist; }
+	[[nodiscard]] bool fastSeekKeyframes() const { return _fastSeekKeyframes; }
+
+	// Complete libmpv / MPV option introspection & live modification (100% MPV option parity)
+	[[nodiscard]] QStringList listAllOptionNames() const;
+	[[nodiscard]] MpvOptionInfo getOptionInfo(const QString &name) const;
+	bool setMpvOptionOrProperty(const QString &name, const QString &value, QString *errOut = nullptr);
+	void applyCustomMpvOptions(const std::map<std::string, std::string> &opts);
 
 	// State getters
 	[[nodiscard]] bool isPaused() const { return _paused; }
@@ -222,11 +242,13 @@ private:
 
 	// Cached options
 	QString _vo = u"gpu"_q;
-	QString _hwdec = u"auto-safe"_q;
+	QString _hwdec = u"auto"_q;
 	bool _hdrToneMap = true;
 	QString _shaderPreset = u"none"_q;
 	bool _autoAdvance = true;
 	bool _rememberPosition = true;
+	bool _autoPlayOnPlaylist = true;
+	bool _fastSeekKeyframes = true;
 	QString _aspectRatio = u"auto"_q;
 	double _videoZoom = 0.0;
 	int _videoRotate = 0;

@@ -1225,84 +1225,10 @@ void FillTeleStreamContent(
 	Ui::AddSkip(container);
 	Ui::AddDivider(container);
 	Ui::AddSkip(container);
-	Ui::AddSubsectionTitle(container, rpl::single(u"Video Player Engine (Somethinggram Native libmpv/MPC-HC vs Legacy Telegram)"_q));
-
-	{
-		const auto engineLbl = container->lifetime().make_state<rpl::variable<QString>>(
-			rs.mpv_internal_player_enabled
-				? u"Somethinggram Native (libmpv / MPC-HC)"_q
-				: u"Legacy Telegram Player"_q);
-		AddButtonWithLabel(
-			container, rpl::single(u"Video Player Engine"_q), engineLbl->value(),
-			st::settingsButton, { &st::menuIconVideoChat }
-		)->setClickedCallback([=] {
-			const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-			const std::vector<QString> opts = {
-				u"Somethinggram Native Player (libmpv / MPC-HC)"_q,
-				u"Legacy Telegram Player (Built-in)"_q,
-			};
-			window->show(Box([=](not_null<Ui::GenericBox*> box) {
-				SingleChoiceBox(box, {
-					.title = rpl::single(u"Select Video Player Engine"_q),
-					.options = opts,
-					.initialSelection = cur.mpv_internal_player_enabled ? 0 : 1,
-					.callback = [=](int idx) {
-						const bool useNative = (idx == 0);
-						auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-						next.mpv_internal_player_enabled = useNative;
-						*engineLbl = useNative
-							? u"Somethinggram Native (libmpv / MPC-HC)"_q
-							: u"Legacy Telegram Player"_q;
-						SaveRuntimeWithToast(window, next, useNative
-							? u"Player engine set to Somethinggram Native (libmpv / MPC-HC)"_q
-							: u"Player engine set to Legacy Telegram Player"_q);
-					},
-				});
-			}));
-		});
-	}
+	Ui::AddSubsectionTitle(container, rpl::single(u"Somethinggram Media Player (MPC-HC + libmpv)"_q));
 
 	AddButtonWithIcon(
-		container, rpl::single(u"HDR10/HLG Tone-Mapping (libplacebo)"_q),
-		st::settingsButton, { &st::menuIconSettings }
-	)->toggleOn(rpl::single(rs.mpv_hdr_tonemap)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_hdr_tonemap = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"HDR tone-mapping enabled"_q
-			: u"HDR tone-mapping disabled"_q);
-	}, container->lifetime());
-
-	AddButtonWithIcon(
-		container, rpl::single(u"Auto-Advance Playlist Queue"_q),
-		st::settingsButton, { &st::menuIconSettings }
-	)->toggleOn(rpl::single(rs.mpv_auto_advance)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_auto_advance = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"Playlist auto-advance enabled"_q
-			: u"Playlist auto-advance disabled"_q);
-	}, container->lifetime());
-
-	AddButtonWithIcon(
-		container, rpl::single(u"Remember Playback Position (Resume Memory)"_q),
-		st::settingsButton, { &st::menuIconSettings }
-	)->toggleOn(rpl::single(rs.mpv_remember_position)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_remember_position = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"Playback resume memory enabled"_q
-			: u"Playback resume memory disabled"_q);
-	}, container->lifetime());
-
-	AddButtonWithIcon(
-		container, rpl::single(u"Open Somethinggram Media Player Window (libmpv)"_q),
+		container, rpl::single(u"Open Somethinggram Media Player"_q),
 		st::settingsButton, { &st::menuIconVideoChat }
 	)->setClickedCallback([=] {
 		auto *p = SgMediaPlayerWindow::instance();
@@ -1311,6 +1237,12 @@ void FillTeleStreamContent(
 		p->raise();
 		p->activateWindow();
 	});
+
+	Ui::AddSkip(container);
+	Ui::AddDividerText(
+		container,
+		rpl::single(u"All player settings (engine selection, fullscreen, cursor auto-hide, seekbar thumbnails, playlist auto-play, and all libmpv options) live inside Somethinggram Player -> Settings (O)."_q));
+	Ui::AddSkip(container);
 
 	const auto addChoiceInt = [&](const QString &title, int initialVal, const std::vector<int> &vals, const QString &suffix, std::function<void(int)> onApply) {
 		const auto lbl = container->lifetime().make_state<rpl::variable<QString>>(

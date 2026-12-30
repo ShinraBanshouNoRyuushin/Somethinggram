@@ -145,7 +145,9 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 	std::deque<int64> cacheOrder;
 	std::unordered_map<int64, std::vector<std::shared_ptr<std::promise<QByteArray>>>> inflight;
 	std::unordered_set<int64> prefetchedInflight;
-	size_t maxCacheParts = 64;
+	size_t maxCacheParts = 96;
+	int64 lastRequestedAligned = -1;
+	int sequentialReadsAfterSeek = 0;
 
 	~CloudStreamBridge() {
 		if (loader) {
@@ -155,6 +157,17 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 				if (rawLoader) rawLoader->stop();
 			});
 		}
+	}
+
+	void cancelStalePartsOnMain(std::vector<int64> staleOffsets) {
+		if (staleOffsets.empty()) return;
+		auto self = shared_from_this();
+		crl::on_main(weakSession, [self, staleOffsets = std::move(staleOffsets)] {
+			if (!self->loader) return;
+			for (int64 off : staleOffsets) {
+				self->loader->cancel(off);
+			}
+		});
 	}
 
 	void schedulePartsOnMain(std::vector<int64> offsets) {
@@ -204,10 +217,34 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 		QByteArray partData;
 		std::future<QByteArray> fut;
 		std::vector<int64> toSchedule;
+		std::vector<int64> toCancel;
 
 		{
 			std::lock_guard<std::mutex> lk(mu);
-			maxCacheParts = std::max<size_t>(48, size_t(prefetchCount) * 3);
+			maxCacheParts = std::max<size_t>(96, size_t(prefetchCount) * 4);
+			// Fast-seek detection (v5.7.6 #9): if offset jumped by > 2 parts, cancel stale MTProto prefetches
+			// so Telegram DC5 does not stall or trigger RPC 420 FLOOD_WAIT during rapid scrubbing!
+			const bool isSeekJump = (lastRequestedAligned >= 0)
+				&& (std::abs(aligned - lastRequestedAligned) > int64(2 * kPart));
+			if (isSeekJump) {
+				sequentialReadsAfterSeek = 0;
+				for (auto pit = prefetchedInflight.begin(); pit != prefetchedInflight.end(); ) {
+					const int64 staleOff = *pit;
+					if ((staleOff < aligned || staleOff > aligned + int64(2 * kPart))
+						&& inflight.find(staleOff) == inflight.end()) {
+						toCancel.push_back(staleOff);
+						pit = prefetchedInflight.erase(pit);
+					} else {
+						++pit;
+					}
+				}
+			} else if (lastRequestedAligned >= 0) {
+				sequentialReadsAfterSeek = std::min(sequentialReadsAfterSeek + 1, 16);
+			}
+			lastRequestedAligned = aligned;
+			const int effectivePrefetch = (sequentialReadsAfterSeek < 2)
+				? std::min(2, prefetchCount)
+				: prefetchCount;
 			auto cit = cache.find(aligned);
 			if (cit != cache.end()) {
 				partData = cit->second;
@@ -222,7 +259,7 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 				waiters.push_back(std::move(prom));
 			}
 			// Parallel lookahead prefetch of next stream_prefetch_chunks parts (eliminates 1-part RTT bottleneck!)
-			for (int k = 1; k <= prefetchCount; ++k) {
+			for (int k = 1; k <= effectivePrefetch; ++k) {
 				const uint64_t nextOff = uint64_t(aligned) + uint64_t(k) * kPart;
 				if (totalSize > 0 && nextOff >= totalSize) break;
 				const int64 nextAligned = int64(nextOff);
@@ -235,6 +272,9 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 			}
 		}
 
+		if (!toCancel.empty()) {
+			cancelStalePartsOnMain(std::move(toCancel));
+		}
 		if (!toSchedule.empty()) {
 			schedulePartsOnMain(std::move(toSchedule));
 		}

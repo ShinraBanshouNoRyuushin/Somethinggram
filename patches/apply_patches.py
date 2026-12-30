@@ -539,32 +539,81 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         mm_cpp.write_text(mmtxt, encoding='utf-8')
         print('[OK] Added native TeleStream Engine action to window/window_main_menu.cpp')
 
-    # 5. Telegram/SourceFiles/history/view/history_view_context_menu.cpp — native chat document loopback stream action
+    # 5. Telegram/SourceFiles/history/view/history_view_context_menu.cpp — native chat document loopback stream action + v5.7.6 ordered playlist & menu order
     cm_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_context_menu.cpp'
     cmtxt = cm_cpp.read_text(encoding='utf-8')
     if 'tsb_runtime.hpp' not in cmtxt:
         inc_anchor = '#include "history/view/history_view_context_menu.h"'
-        doc_anchor = '	const auto session = &document->session();'
+        doc_anchor = '\tconst auto session = &document->session();'
         if inc_anchor not in cmtxt or doc_anchor not in cmtxt:
             raise RuntimeError('Could not locate expected anchors in history/view/history_view_context_menu.cpp')
-        cmtxt = cmtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "settings/sections/sg_media_player_window.h"\n#include "telestream/tsb_runtime.hpp"', 1)
+        cmtxt = cmtxt.replace(
+            inc_anchor,
+            inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "settings/sections/sg_media_player_window.h"\n#include "telestream/tsb_runtime.hpp"\n#include "telestream/selection_order_registry.hpp"\n#include <algorithm>',
+            1,
+        )
         cmtxt = cmtxt.replace(
             doc_anchor,
             doc_anchor
             + """
-	menu->addAction(u"Play in Somethinggram Player (libmpv)"_q, [=] {
-		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
-		if (qurl.isEmpty()) {
-			controller->showToast(u"Unable to register stream target"_q);
-			return;
-		}
-		const auto histItem = session->data().message(contextId);
-		const auto caption = histItem ? histItem->originalText().text.toUtf8().toStdString() : std::string();
-		const auto cleanTitle = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
-			caption, document->filename().toUtf8().toStdString());
-		const auto title = QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));
-		Settings::OpenMediaInInternalPlayer(qurl, title);
-	}, &st::menuIconVideoChat);
+	const auto sgSortSelected = [](HistoryView::SelectedItems items) {
+		auto &reg = TeleStream::SelectionOrderRegistry::instance();
+		std::stable_sort(items.begin(), items.end(), [&](const auto &a, const auto &b) {
+			const int sa = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(a.msgId.peer.value, a.msgId.msg.bare));
+			const int sb = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(b.msgId.peer.value, b.msgId.msg.bare));
+			if (sa > 0 && sb > 0) return sa < sb;
+			if (sa > 0) return true;
+			if (sb > 0) return false;
+			return a.msgId.msg.bare < b.msgId.msg.bare;
+		});
+		return items;
+	};
+	const auto sgSelItems = sgSortSelected(list->getSelectedItems());
+	menu->addAction(
+		sgSelItems.size() > 1
+			? u"Play in Somethinggram Player (%1)"_q.arg(int(sgSelItems.size()))
+			: u"Play in Somethinggram Player"_q,
+		[=] {
+			if (sgSelItems.size() > 1) {
+				QVector<Settings::MpvPlaylistItem> plItems;
+				for (const auto &si : sgSelItems) {
+					if (const auto m = session->data().message(si.msgId)) {
+						if (const auto media = m->media()) {
+							if (const auto doc = media->document()) {
+								const auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);
+								if (!u.isEmpty()) {
+									const auto safeName = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+										m->originalText().text.toUtf8().toStdString(),
+										doc->filename().toUtf8().toStdString());
+									Settings::MpvPlaylistItem entry;
+									entry.url = u;
+									entry.title = QString::fromUtf8(safeName.data(), int(safeName.size()));
+									plItems.push_back(std::move(entry));
+								}
+							}
+						}
+					}
+				}
+				if (!plItems.isEmpty()) {
+					Settings::OpenPlaylistEntriesInInternalPlayer(
+						plItems,
+						0,
+						u"Selection Playlist (%1)"_q.arg(plItems.size()));
+					return;
+				}
+			}
+			const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
+			if (qurl.isEmpty()) {
+				controller->showToast(u"Unable to register stream target"_q);
+				return;
+			}
+			const auto histItem = session->data().message(contextId);
+			const auto caption = histItem ? histItem->originalText().text.toUtf8().toStdString() : std::string();
+			const auto cleanTitle = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+				caption, document->filename().toUtf8().toStdString());
+			const auto title = QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));
+			Settings::OpenMediaInInternalPlayer(qurl, title);
+		}, &st::menuIconVideoChat);
 	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
 		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
 		if (qurl.isEmpty()) {
@@ -573,7 +622,58 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 		}
 		QGuiApplication::clipboard()->setText(qurl);
 		controller->showToast(u"Copied Somethinggram 127.0.0.1 Stream URL (zero download required)"_q);
-	}, &st::menuIconLink);""",
+	}, &st::menuIconLink);
+	if (!sgSelItems.empty()) {
+		const auto selCount = int(sgSelItems.size());
+		menu->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {
+			std::vector<std::pair<std::string, std::string>> entries;
+			FullMsgId firstMediaId;
+			for (const auto &si : sgSelItems) {
+				if (const auto m = session->data().message(si.msgId)) {
+					if (const auto media = m->media()) {
+						if (const auto doc = media->document()) {
+							const auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);
+							if (!u.isEmpty()) {
+								const auto safeName = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+									m->originalText().text.toUtf8().toStdString(),
+									doc->filename().toUtf8().toStdString());
+								entries.emplace_back(u.toUtf8().toStdString(), safeName);
+								if (firstMediaId.msg == 0) firstMediaId = si.msgId;
+							}
+						}
+					}
+				}
+			}
+			if (entries.empty()) {
+				controller->showToast(u"No streamable media found in selected messages"_q);
+				return;
+			}
+			const auto pl = TeleStream::TeleStreamRuntime::instance().createLivestreamPlaylistFromUrls(entries);
+			const auto qurl = QString::fromUtf8(pl.playlist_url.data(), int(pl.playlist_url.size()));
+			const auto qlocal = QString::fromUtf8(pl.local_path.data(), int(pl.local_path.size()));
+			QGuiApplication::clipboard()->setText(qurl);
+			Settings::ShowLivestreamPlaylistBox(controller, qurl, qlocal, int(pl.item_count), firstMediaId);
+		}, &st::menuIconVideoChat);
+		menu->addAction(u"Copy Stream Links (%1)"_q.arg(selCount), [=] {
+			QStringList urls;
+			for (const auto &si : sgSelItems) {
+				if (const auto m = session->data().message(si.msgId)) {
+					if (const auto media = m->media()) {
+						if (const auto doc = media->document()) {
+							const auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);
+							if (!u.isEmpty()) urls.push_back(u);
+						}
+					}
+				}
+			}
+			if (urls.isEmpty()) {
+				controller->showToast(u"No streamable media found in selected messages"_q);
+				return;
+			}
+			QGuiApplication::clipboard()->setText(urls.join(QChar('\n')));
+			controller->showToast(u"Copied %1 Somethinggram stream link(s) (zero download required)"_q.arg(urls.size()));
+		}, &st::menuIconLink);
+	}""",
             1,
         )
         msg_act_anchor = '\tAddMessageActions(result, request, list);'
@@ -581,9 +681,19 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             raise RuntimeError('Missing AddMessageActions anchor in history_view_context_menu.cpp')
         tsb_ctx_extra = (
             msg_act_anchor + '\n'
-            '\tif (!request.selectedItems.empty()) {\n'
-            '\t\tconst auto selCount = int(request.selectedItems.size());\n'
-            '\t\tconst auto selItems = request.selectedItems;\n'
+            '\tconst bool sgDocMenuAdded = (request.item && request.item->media() && request.item->media()->document() && !request.item->media()->document()->loading());\n'
+            '\tif (!request.selectedItems.empty() && !sgDocMenuAdded) {\n'
+            '\t\tauto selItems = request.selectedItems;\n'
+            '\t\tauto &reg = TeleStream::SelectionOrderRegistry::instance();\n'
+            '\t\tstd::stable_sort(selItems.begin(), selItems.end(), [&](const auto &a, const auto &b) {\n'
+            '\t\t\tconst int sa = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(a.msgId.peer.value, a.msgId.msg.bare));\n'
+            '\t\t\tconst int sb = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(b.msgId.peer.value, b.msgId.msg.bare));\n'
+            '\t\t\tif (sa > 0 && sb > 0) return sa < sb;\n'
+            '\t\t\tif (sa > 0) return true;\n'
+            '\t\t\tif (sb > 0) return false;\n'
+            '\t\t\treturn a.msgId.msg.bare < b.msgId.msg.bare;\n'
+            '\t\t});\n'
+            '\t\tconst auto selCount = int(selItems.size());\n'
             '\t\tresult->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {\n'
             '\t\t\tstd::vector<std::pair<std::string, std::string>> entries;\n'
             '\t\t\tFullMsgId firstMediaId;\n'
@@ -677,6 +787,229 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         cmtxt = cmtxt.replace(pin_anchor, special_pin_lambda, 1)
         cm_cpp.write_text(cmtxt, encoding='utf-8')
         print('[OK] Added full TSB right-click context menu parity to history_view_context_menu.cpp')
+
+    # 5b. Telegram/SourceFiles/history/view/history_view_list_widget.cpp — Legacy C++ TSB Windows Explorer + Genshin Impact Selection Order (#7)
+    lw_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_list_widget.cpp'
+    if lw_cpp.exists():
+        lwtxt = lw_cpp.read_text(encoding='utf-8')
+        if 'selection_order_registry.hpp' not in lwtxt:
+            lw_inc = '#include "history/view/history_view_list_widget.h"'
+            assert lw_inc in lwtxt, 'Missing include anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                lw_inc,
+                lw_inc + '\n#include "telestream/selection_order_registry.hpp"\n#include <QtGui/QGuiApplication>',
+                1,
+            )
+            add_sel_anchor = (
+                '\titerator->second.ephemeral = item->isEphemeral();\n'
+                '\treturn true;\n'
+                '}'
+            )
+            assert add_sel_anchor in lwtxt, 'Missing addToSelection anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                add_sel_anchor,
+                '\titerator->second.ephemeral = item->isEphemeral();\n'
+                '\tTeleStream::SelectionOrderRegistry::instance().select(\n'
+                '\t\tTeleStream::SelectionOrderRegistry::makeKey(itemId.peer.value, itemId.msg.bare));\n'
+                '\treturn true;\n'
+                '}',
+                1,
+            )
+            rem_sel_anchor = (
+                'bool ListWidget::removeFromSelection(\n'
+                '\t\tSelectedMap &applyTo,\n'
+                '\t\tFullMsgId itemId) const {\n'
+                '\treturn applyTo.remove(itemId);\n'
+                '}'
+            )
+            assert rem_sel_anchor in lwtxt, 'Missing removeFromSelection anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                rem_sel_anchor,
+                'bool ListWidget::removeFromSelection(\n'
+                '\t\tSelectedMap &applyTo,\n'
+                '\t\tFullMsgId itemId) const {\n'
+                '\tconst bool removed = applyTo.remove(itemId);\n'
+                '\tif (removed) {\n'
+                '\t\tTeleStream::SelectionOrderRegistry::instance().deselect(\n'
+                '\t\t\tTeleStream::SelectionOrderRegistry::makeKey(itemId.peer.value, itemId.msg.bare));\n'
+                '\t}\n'
+                '\treturn removed;\n'
+                '}',
+                1,
+            )
+            clr_sel_anchor = (
+                'void ListWidget::clearSelected() {\n'
+                '\tif (_selected.empty()) {\n'
+                '\t\treturn;\n'
+                '\t}'
+            )
+            assert clr_sel_anchor in lwtxt, 'Missing clearSelected anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                clr_sel_anchor,
+                'void ListWidget::clearSelected() {\n'
+                '\tTeleStream::SelectionOrderRegistry::instance().clear();\n'
+                '\tif (_selected.empty()) {\n'
+                '\t\treturn;\n'
+                '\t}',
+                1,
+            )
+            coll_anchor = (
+                '\t\tstd::transform(\n'
+                '\t\t\t_selected.begin(),\n'
+                '\t\t\t_selected.end(),\n'
+                '\t\t\tstd::back_inserter(items),\n'
+                '\t\t\ttransformation);\n'
+                '\t}\n'
+                '\treturn items;'
+            )
+            assert coll_anchor in lwtxt, 'Missing collectSelectedItems anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                coll_anchor,
+                '\t\tstd::transform(\n'
+                '\t\t\t_selected.begin(),\n'
+                '\t\t\t_selected.end(),\n'
+                '\t\t\tstd::back_inserter(items),\n'
+                '\t\t\ttransformation);\n'
+                '\t\tauto &reg = TeleStream::SelectionOrderRegistry::instance();\n'
+                '\t\tstd::stable_sort(items.begin(), items.end(), [&](const auto &a, const auto &b) {\n'
+                '\t\t\tconst int sa = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(a.msgId.peer.value, a.msgId.msg.bare));\n'
+                '\t\t\tconst int sb = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(b.msgId.peer.value, b.msgId.msg.bare));\n'
+                '\t\t\tif (sa > 0 && sb > 0) return sa < sb;\n'
+                '\t\t\tif (sa > 0) return true;\n'
+                '\t\t\tif (sb > 0) return false;\n'
+                '\t\t\treturn a.msgId.msg.bare < b.msgId.msg.bare;\n'
+                '\t\t});\n'
+                '\t}\n'
+                '\treturn items;',
+                1,
+            )
+            toggle_cond_anchor = (
+                '\tauto needItemSelectionToggle = simpleSelectionChange\n'
+                '\t\t&& (!activated || toggleByHandler(activated))\n'
+                '\t\t&& inSelectionMode().inSelectionMode;'
+            )
+            assert toggle_cond_anchor in lwtxt, 'Missing needItemSelectionToggle anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                toggle_cond_anchor,
+                '\tconst auto sgMods = QGuiApplication::keyboardModifiers();\n'
+                '\tconst bool sgExplorerMod = (sgMods.testFlag(Qt::ControlModifier) || sgMods.testFlag(Qt::ShiftModifier)) && !hasSelectRestriction();\n'
+                '\tauto needItemSelectionToggle = simpleSelectionChange\n'
+                '\t\t&& (!activated || toggleByHandler(activated) || sgExplorerMod)\n'
+                '\t\t&& (inSelectionMode().inSelectionMode || sgExplorerMod);',
+                1,
+            )
+            toggle_exec_anchor = (
+                '\tif (needItemSelectionToggle) {\n'
+                '\t\tif (const auto item = session().data().message(pressState.itemId)) {\n'
+                '\t\t\tclearTextSelection();\n'
+                '\t\t\tif (pressState.pointState == PointState::GroupPart) {\n'
+                '\t\t\t\tchangeSelection(\n'
+                '\t\t\t\t\t_selected,\n'
+                '\t\t\t\t\t_overItemExact ? _overItemExact : item,\n'
+                '\t\t\t\t\tSelectAction::Invert);\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tchangeSelectionAsGroup(\n'
+                '\t\t\t\t\t_selected,\n'
+                '\t\t\t\t\titem,\n'
+                '\t\t\t\t\tSelectAction::Invert);\n'
+                '\t\t\t}\n'
+                '\t\t\tpushSelectedItems();\n'
+                '\t\t}\n'
+                '\t}'
+            )
+            assert toggle_exec_anchor in lwtxt, 'Missing needItemSelectionToggle exec anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                toggle_exec_anchor,
+                '\tif (needItemSelectionToggle) {\n'
+                '\t\tif (const auto item = session().data().message(pressState.itemId)) {\n'
+                '\t\t\tclearTextSelection();\n'
+                '\t\t\tauto &reg = TeleStream::SelectionOrderRegistry::instance();\n'
+                '\t\t\tconst auto targetItem = (pressState.pointState == PointState::GroupPart && _overItemExact) ? _overItemExact : item;\n'
+                '\t\t\tconst auto targetId = targetItem->fullId();\n'
+                '\t\t\tconst uint64_t targetKey = TeleStream::SelectionOrderRegistry::makeKey(targetId.peer.value, targetId.msg.bare);\n'
+                '\t\t\tif (sgMods.testFlag(Qt::ShiftModifier) && reg.anchor() != 0) {\n'
+                '\t\t\t\tconst uint64_t ancKey = reg.anchor();\n'
+                '\t\t\t\tconst int64_t ancMsg = static_cast<int64_t>(ancKey & 0xFFFFFFFFULL);\n'
+                '\t\t\t\tconst int64_t curMsg = targetId.msg.bare;\n'
+                '\t\t\t\tconst int64_t step = (curMsg >= ancMsg) ? 1 : -1;\n'
+                '\t\t\t\tconst int64_t span = std::min<int64_t>(std::abs(curMsg - ancMsg), 200);\n'
+                '\t\t\t\tfor (int64_t d = 0; d <= span; ++d) {\n'
+                '\t\t\t\t\tconst FullMsgId rid(targetId.peer, MsgId(ancMsg + d * step));\n'
+                '\t\t\t\t\tif (const auto rm = session().data().message(rid)) {\n'
+                '\t\t\t\t\t\tif (_delegate->listIsItemGoodForSelection(rm)) {\n'
+                '\t\t\t\t\t\t\tchangeSelection(_selected, rm, SelectAction::Select);\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t} else if (pressState.pointState == PointState::GroupPart) {\n'
+                '\t\t\t\tchangeSelection(_selected, targetItem, SelectAction::Invert);\n'
+                '\t\t\t\treg.setAnchor(targetKey);\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tchangeSelectionAsGroup(_selected, item, SelectAction::Invert);\n'
+                '\t\t\t\treg.setAnchor(targetKey);\n'
+                '\t\t\t}\n'
+                '\t\t\tpushSelectedItems();\n'
+                '\t\t\tupdate();\n'
+                '\t\t}\n'
+                '\t}',
+                1,
+            )
+            lw_cpp.write_text(lwtxt, encoding='utf-8')
+            print('[OK] Wired Windows Explorer + Genshin Impact SelectionOrderRegistry into history_view_list_widget.cpp')
+
+    # 5c. Telegram/SourceFiles/history/view/history_view_message.cpp — Carved Selection-Order Number Badge (#8)
+    hvm_badge_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_message.cpp'
+    if hvm_badge_cpp.exists():
+        hbtxt = hvm_badge_cpp.read_text(encoding='utf-8')
+        if 'selection_order_registry.hpp' not in hbtxt:
+            hb_inc = '#include "history/view/history_view_message.h"'
+            assert hb_inc in hbtxt, 'Missing include anchor in history_view_message.cpp'
+            hbtxt = hbtxt.replace(
+                hb_inc,
+                hb_inc + '\n#include "telestream/selection_order_registry.hpp"',
+                1,
+            )
+            cb_paint_anchor = (
+                '\t\t\t\tif (_selectionRoundCheckbox) {\n'
+                '\t\t\t\t\t_selectionRoundCheckbox->paint(\n'
+                '\t\t\t\t\t\tp,\n'
+                '\t\t\t\t\t\tpos.x(),\n'
+                '\t\t\t\t\t\tpos.y(),\n'
+                '\t\t\t\t\t\twidth());\n'
+                '\t\t\t\t}'
+            )
+            assert cb_paint_anchor in hbtxt, 'Missing _selectionRoundCheckbox->paint anchor in history_view_message.cpp'
+            hbtxt = hbtxt.replace(
+                cb_paint_anchor,
+                cb_paint_anchor + '\n'
+                '\t\t\t\tconst auto sgId = data()->fullId();\n'
+                '\t\t\t\tconst int sgSlot = TeleStream::SelectionOrderRegistry::instance().slotFor(\n'
+                '\t\t\t\t\tTeleStream::SelectionOrderRegistry::makeKey(sgId.peer.value, sgId.msg.bare));\n'
+                '\t\t\t\tif (sgSlot > 0) {\n'
+                '\t\t\t\t\tp.save();\n'
+                '\t\t\t\t\tauto hqNum = PainterHighQualityEnabler(p);\n'
+                '\t\t\t\t\tconst QRect badgeRect(pos.x() - 1, pos.y() - 1, st.size + 2, st.size + 2);\n'
+                '\t\t\t\t\tp.setPen(QPen(QColor(255, 255, 255, 215), 1.5));\n'
+                '\t\t\t\t\tp.setBrush(QColor(28, 126, 214, 245));\n'
+                '\t\t\t\t\tp.drawEllipse(badgeRect);\n'
+                '\t\t\t\t\tp.setPen(QPen(QColor(10, 35, 66, 140), 1.0));\n'
+                '\t\t\t\t\tp.setBrush(Qt::NoBrush);\n'
+                '\t\t\t\t\tp.drawEllipse(badgeRect.adjusted(2, 2, -2, -2));\n'
+                '\t\t\t\t\tQFont numFont = p.font();\n'
+                '\t\t\t\t\tnumFont.setPixelSize(sgSlot >= 100 ? 9 : (sgSlot >= 10 ? 10 : 12));\n'
+                '\t\t\t\t\tnumFont.setWeight(QFont::Bold);\n'
+                '\t\t\t\t\tp.setFont(numFont);\n'
+                '\t\t\t\t\tconst QString numTxt = QString::number(sgSlot);\n'
+                '\t\t\t\t\tp.setPen(QColor(10, 24, 48, 190));\n'
+                '\t\t\t\t\tp.drawText(badgeRect.translated(0, 1), Qt::AlignCenter, numTxt);\n'
+                '\t\t\t\t\tp.setPen(QColor(255, 255, 255, 255));\n'
+                '\t\t\t\t\tp.drawText(badgeRect, Qt::AlignCenter, numTxt);\n'
+                '\t\t\t\t\tp.restore();\n'
+                '\t\t\t\t}',
+                1,
+            )
+            hvm_badge_cpp.write_text(hbtxt, encoding='utf-8')
+            print('[OK] Wired carved selection-order badge into history_view_message.cpp')
 
     # 6. Telegram/SourceFiles/storage/file_upload.cpp — native Batch-of-8 32 MiB Fair-Share MTProto Upload Pipeline
     fu_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'storage' / 'file_upload.cpp'

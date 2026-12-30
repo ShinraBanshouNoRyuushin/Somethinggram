@@ -35,6 +35,8 @@ public:
 
 	void setPlaylistDrawerVisible(bool visible);
 	[[nodiscard]] bool isPlaylistDrawerVisible() const;
+	[[nodiscard]] bool isCustomFullscreen() const { return _isCustomFullscreen; }
+	void showSettingsDialog(int initialPage = 0);
 	[[nodiscard]] SgMpvPlayer *player() const { return _player; }
 
 	void applySomethinggramTheme();
@@ -84,7 +86,13 @@ private:
 	void showPlaylistContextMenu(const QPoint &pos);
 	void addFilesDialog();
 	void openPlaylistFileDialog();
+	void enterFullscreenMode();
+	void exitFullscreenMode();
 	void toggleFullscreenMode();
+	void hideFullscreenCursor();
+	void restoreFullscreenCursor();
+	void handleSeekHover(double sec, const QPoint &globalPos);
+	void handleSeekHoverLeave();
 	void toggleAlwaysOnTop();
 	void openExternalCurrent();
 	void cycleRepeatMode();
@@ -95,6 +103,13 @@ private:
 	bool _mpvAttempted = false;
 	bool _seeking = false;
 	bool _alwaysOnTop = false;
+	bool _isCustomFullscreen = false;
+	bool _preFsMaximized = false;
+	bool _preFsPlaylistVisible = false;
+	bool _win32CursorHidden = false;
+	QRect _preFsGeometry;
+	quintptr _preFsWinStyle = 0;
+	quintptr _preFsWinExStyle = 0;
 	QString _playlistLabel;
 
 	// Layout containers
@@ -137,7 +152,14 @@ private:
 	QPushButton *_subBtn = nullptr;
 	QPushButton *_abLoopBtn = nullptr;
 	QPushButton *_videoBtn = nullptr;
+	QPushButton *_settingsBtn = nullptr;
 	QPushButton *_fullscreenBtn = nullptr;
+	QTimer *_cursorHideTimer = nullptr;
+	QTimer *_seekDebounceTimer = nullptr;
+	double _pendingSeekSec = -1.0;
+	QTimer *_thumbDebounceTimer = nullptr;
+	double _pendingThumbSec = -1.0;
+	QPoint _pendingThumbPos;
 
 	// Status bar labels
 	QLabel *_statusStateLabel = nullptr;
@@ -164,5 +186,6 @@ private:
 // Convenience entry points callable from anywhere in Somethinggram UI/patches.
 void OpenMediaInInternalPlayer(const QString &url, const QString &title = QString());
 void OpenPlaylistInInternalPlayer(const QString &playlistUrlOrLocalPath, const QString &label = QString());
+void OpenPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries, int startIndex = 0, const QString &label = QString());
 
 } // namespace Settings

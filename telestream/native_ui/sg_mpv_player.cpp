@@ -206,6 +206,8 @@ SgMpvPlayer::SgMpvPlayer(QObject *parent)
 	if (!rs.mpv_shader_preset.empty()) _shaderPreset = QString::fromStdString(rs.mpv_shader_preset);
 	_autoAdvance = rs.mpv_auto_advance;
 	_rememberPosition = rs.mpv_remember_position;
+	_autoPlayOnPlaylist = rs.mpv_autoplay_on_playlist;
+	_fastSeekKeyframes = rs.mpv_fast_seek_keyframes;
 }
 
 SgMpvPlayer::~SgMpvPlayer() {
@@ -323,6 +325,7 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 	if (_vo.isEmpty() || _vo == u"gpu-next"_q) {
 		_vo = u"gpu"_q;
 	}
+	const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 	auto configureCtx = [&](mpv_handle *h, const QString &voChoice) {
 		_handle = h;
 		int64_t widVal = static_cast<int64_t>(windowId);
@@ -358,10 +361,19 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 		setOptionStr("audio-file-auto", "fuzzy");
 		setOptionStr("tone-mapping", _hdrToneMap ? "auto" : "clip");
 		setOptionStr("target-colorspace-hint", _hdrToneMap ? "yes" : "no");
-		setOptionStr("hr-seek", "yes");
+		setOptionStr("demuxer-seekable-cache", "yes");
+		setOptionStr("cache-pause-initial", "no");
+		setOptionStr("demuxer-readahead-secs", "15");
+		setOptionStr("d3d11-exclusive-fs", (rs.mpv_fullscreen_mode == "exclusive") ? "yes" : "no");
+		setOptionStr("hr-seek", _fastSeekKeyframes ? "default" : "yes");
 		setOptionStr("hr-seek-framedrop", "yes");
 		setOptionStr("save-position-on-quit", "no");
 		setOptionStr("network-timeout", "30");
+		for (const auto &[k, v] : rs.mpv_custom_options) {
+			if (!k.empty()) {
+				setOptionStr(k.c_str(), v.c_str());
+			}
+		}
 		if (_api->request_log_messages) {
 			_api->request_log_messages(h, "info");
 		}
@@ -840,7 +852,9 @@ void SgMpvPlayer::playlistAdd(const QString &url, const QString &title, bool app
 	}
 	Q_EMIT playlistChanged(_playlist, _playlistPos);
 	if (_initialized.load()) {
-		commandAsync({ u"loadfile"_q, url, appendPlay ? u"append-play"_q : u"append"_q });
+		const bool shouldPlay = appendPlay && _autoPlayOnPlaylist;
+		if (!shouldPlay && _playlist.size() <= 1) { setPaused(true); }
+		commandAsync({ u"loadfile"_q, url, shouldPlay ? u"append-play"_q : u"append"_q });
 	}
 }
 
@@ -982,7 +996,7 @@ void SgMpvPlayer::seekAbsolute(double seconds) {
 	_position = clamped;
 	Q_EMIT positionChanged(clamped);
 	if (_initialized.load()) {
-		commandAsync({ u"seek"_q, QString::number(clamped, 'f', 2), u"absolute+exact"_q });
+		commandAsync({ u"seek"_q, QString::number(clamped, 'f', 2), _fastSeekKeyframes ? u"absolute+keyframes"_q : u"absolute+exact"_q });
 	}
 }
 
@@ -1545,6 +1559,111 @@ QVector<MpvPlaylistItem> SgMpvPlayer::parseM3uFileOrText(const QString &pathOrTe
 		pendingTitle.clear();
 	}
 	return out;
+}
+
+
+void SgMpvPlayer::setAutoPlayOnPlaylist(bool enabled) {
+	_autoPlayOnPlaylist = enabled;
+}
+
+void SgMpvPlayer::setFastSeekKeyframes(bool enabled) {
+	_fastSeekKeyframes = enabled;
+	if (_initialized.load()) {
+		setPropertyStr("hr-seek", enabled ? u"default"_q : u"yes"_q);
+	}
+}
+
+void SgMpvPlayer::setExclusiveFullscreenHint(bool exclusive) {
+	if (_initialized.load()) {
+		setPropertyStr("d3d11-exclusive-fs", exclusive ? u"yes"_q : u"no"_q);
+	}
+}
+
+QStringList SgMpvPlayer::listAllOptionNames() const {
+	QStringList names;
+	if (!_initialized.load() || !_handle || !_api || !_api->get_property_string) {
+		return names;
+	}
+	char *raw = _api->get_property_string(static_cast<mpv_handle*>(_handle), "option-list");
+	if (!raw) {
+		return names;
+	}
+	const QString str = QString::fromUtf8(raw);
+	if (_api->free) _api->free(raw);
+	// libmpv returns option-list as comma-separated string (or JSON array in newer builds)
+	QString cleaned = str.trimmed();
+	if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+		cleaned = cleaned.mid(1, cleaned.size() - 2);
+	}
+	const auto parts = cleaned.split(',', Qt::SkipEmptyParts);
+	names.reserve(parts.size());
+	for (QString part : parts) {
+		part = part.trimmed();
+		if (part.startsWith('"') && part.endsWith('"') && part.size() >= 2) {
+			part = part.mid(1, part.size() - 2);
+		}
+		if (!part.isEmpty()) {
+			names.push_back(part);
+		}
+	}
+	names.sort(Qt::CaseInsensitive);
+	return names;
+}
+
+MpvOptionInfo SgMpvPlayer::getOptionInfo(const QString &name) const {
+	MpvOptionInfo info;
+	info.name = name;
+	if (!_initialized.load() || !_handle || !_api || !_api->get_property_string || name.isEmpty()) {
+		return info;
+	}
+	const QByteArray nameUtf8 = name.toUtf8();
+	info.value = getPropertyStr(nameUtf8.constData());
+	const QByteArray typeProp = QByteArray("option-info/") + nameUtf8 + "/type";
+	info.type = getPropertyStr(typeProp.constData());
+	const QByteArray defProp = QByteArray("option-info/") + nameUtf8 + "/default-value";
+	info.defaultValue = getPropertyStr(defProp.constData());
+	const QByteArray chProp = QByteArray("option-info/") + nameUtf8 + "/choices";
+	const QString chRaw = getPropertyStr(chProp.constData()).trimmed();
+	if (!chRaw.isEmpty()) {
+		for (QString c : chRaw.split(',', Qt::SkipEmptyParts)) {
+			c = c.trimmed();
+			if (!c.isEmpty()) info.choices.push_back(c);
+		}
+	}
+	return info;
+}
+
+bool SgMpvPlayer::setMpvOptionOrProperty(const QString &name, const QString &value, QString *errOut) {
+	if (!_initialized.load() || !_handle || !_api || name.isEmpty()) {
+		if (errOut) *errOut = u"Player is not initialized."_q;
+		return false;
+	}
+	const QByteArray k = name.toUtf8();
+	const QByteArray v = value.toUtf8();
+	int rc = -1;
+	if (_api->set_property_string) {
+		rc = _api->set_property_string(static_cast<mpv_handle*>(_handle), k.constData(), v.constData());
+	}
+	if (rc < 0 && _api->set_option_string) {
+		rc = _api->set_option_string(static_cast<mpv_handle*>(_handle), k.constData(), v.constData());
+	}
+	if (rc < 0) {
+		if (errOut && _api->error_string) {
+			*errOut = QString::fromUtf8(_api->error_string(rc));
+		}
+		return false;
+	}
+	return true;
+}
+
+void SgMpvPlayer::applyCustomMpvOptions(const std::map<std::string, std::string> &opts) {
+	if (!_initialized.load()) return;
+	for (const auto &[k, v] : opts) {
+		if (!k.empty()) {
+			setMpvOptionOrProperty(QString::fromUtf8(k.data(), int(k.size())),
+				QString::fromUtf8(v.data(), int(v.size())));
+		}
+	}
 }
 
 } // namespace Settings
