@@ -205,7 +205,8 @@ def handle_run_verify(gh: GitHubClient, cmd: dict, sg_dir: pathlib.Path, exe_pat
         sys.executable,
         str(sg_dir / "scripts" / "lbbdsa_pseudo_driver.py"),
         "--exe", str(exe_path),
-        "--out", str(out_dir),
+        "--workdir", str(exe_path.parent),
+        "--outdir", str(out_dir),
         "--mode", mode,
     ]
     if cmd.get("extra_args"):

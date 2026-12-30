@@ -1017,40 +1017,46 @@ void RunExhaustivePseudoSessionAudit(
 
 				mpvWin->handleVideoDoubleClick();
 				const bool enteredFs = mpvWin->isCustomFullscreen();
-				const auto fsShotPath = QDir::current().filePath(u"pseudo_10_mpv_instant_fullscreen.png"_q);
-				if (auto *scr = QGuiApplication::primaryScreen()) {
-					scr->grabWindow(0).save(fsShotPath, "PNG");
-				}
-				mpvWin->handleVideoDoubleClick();
-				const bool exitedFs = !mpvWin->isCustomFullscreen();
-				const bool behInstantFs = (enteredFs && exitedFs);
+				QTimer::singleShot(350, mpvWin, [mpvWin, receipt, shots, mpvShotPath, behSpecialContent, behSanitize, behDedup, behRedact, behAdapter, behMpvPlaylist, behMpvLib, behGenshinSel, mpvOptCount, behMpvAllOpts, enteredFs] {
+					const auto fsShotPath = QDir::current().filePath(u"pseudo_10_mpv_instant_fullscreen.png"_q);
+					bool fsCoversScreen = false;
+					if (auto *scr = QGuiApplication::primaryScreen()) {
+						const auto sg = scr->geometry();
+						const auto fg = mpvWin->frameGeometry();
+						fsCoversScreen = (fg.width() >= sg.width() - 4 && fg.height() >= sg.height() - 4);
+						scr->grabWindow(0).save(fsShotPath, "PNG");
+					}
+					mpvWin->handleVideoDoubleClick();
+					const bool exitedFs = !mpvWin->isCustomFullscreen();
+					const bool behInstantFs = (enteredFs && exitedFs && fsCoversScreen);
 
-				const double mpvPos = mpvWin->player() ? mpvWin->player()->position() : 0.0;
-				const double mpvDur = mpvWin->player() ? mpvWin->player()->duration() : 0.0;
-				shots->append(mpvShotPath);
-				shots->append(fsShotPath);
-				mpvWin->hide();
-				(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
-				(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
-				(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
-				(*receipt)[u"behavioral_genshin_selection_order_verified"_q] = behGenshinSel;
-				(*receipt)[u"behavioral_mpv_all_options_count"_q] = mpvOptCount;
-				(*receipt)[u"behavioral_mpv_all_options_verified"_q] = behMpvAllOpts;
-				(*receipt)[u"behavioral_mpv_instant_fullscreen_verified"_q] = behInstantFs;
-				(*receipt)[u"behavioral_mpv_time_pos"_q] = mpvPos;
-				(*receipt)[u"behavioral_mpv_duration"_q] = mpvDur;
-				(*receipt)[u"screenshots"_q] = *shots;
-				(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist && behMpvLib && behGenshinSel && behMpvAllOpts && behInstantFs);
-				const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
-				QFile rf(receiptPath);
-				if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-					rf.write(QJsonDocument(*receipt).toJson(QJsonDocument::Indented));
-					rf.close();
-				}
-				PseudoTrace("audit:step8_receipt_written");
-				::TeleStream::TeleStreamRuntime::instance().hub().log(
-					"INFO",
-					"LBBDSA Exhaustive Pseudo-Session Audit completed 8/8 GUI & programmatic stages and wrote lbbdsa_pseudo_session_receipt.json.");
+					const double mpvPos = mpvWin->player() ? mpvWin->player()->position() : 0.0;
+					const double mpvDur = mpvWin->player() ? mpvWin->player()->duration() : 0.0;
+					shots->append(mpvShotPath);
+					shots->append(fsShotPath);
+					mpvWin->hide();
+					(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
+					(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
+					(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
+					(*receipt)[u"behavioral_genshin_selection_order_verified"_q] = behGenshinSel;
+					(*receipt)[u"behavioral_mpv_all_options_count"_q] = mpvOptCount;
+					(*receipt)[u"behavioral_mpv_all_options_verified"_q] = behMpvAllOpts;
+					(*receipt)[u"behavioral_mpv_instant_fullscreen_verified"_q] = behInstantFs;
+					(*receipt)[u"behavioral_mpv_time_pos"_q] = mpvPos;
+					(*receipt)[u"behavioral_mpv_duration"_q] = mpvDur;
+					(*receipt)[u"screenshots"_q] = *shots;
+					(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist && behMpvLib && behGenshinSel && behMpvAllOpts && behInstantFs);
+					const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
+					QFile rf(receiptPath);
+					if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+						rf.write(QJsonDocument(*receipt).toJson(QJsonDocument::Indented));
+						rf.close();
+					}
+					PseudoTrace("audit:step8_receipt_written");
+					::TeleStream::TeleStreamRuntime::instance().hub().log(
+						"INFO",
+						"LBBDSA Exhaustive Pseudo-Session Audit completed 8/8 GUI & programmatic stages and wrote lbbdsa_pseudo_session_receipt.json.");
+				});
 			});
 		});
 	});

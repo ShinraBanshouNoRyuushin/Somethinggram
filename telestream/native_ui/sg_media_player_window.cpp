@@ -771,14 +771,14 @@ void SgMediaPlayerWindow::buildUi() {
 	_volumeSlider->setToolTip(u"Volume (0–200%, Mouse Wheel)"_q);
 	_volumeSlider->setFocusPolicy(Qt::NoFocus);
 
-	_speedBtn = MakeToolBtn(_bottomBar, u"1.0x"_q, u"Playback Speed ([ / ] / Backspace)"_q, 44);
-	_chaptersBtn = MakeToolBtn(_bottomBar, u"Ch (0)"_q, u"Chapters Menu"_q, 56);
-	_audioBtn = MakeToolBtn(_bottomBar, u"Audio"_q, u"Audio Tracks & Sync (A)"_q, 54);
-	_subBtn = MakeToolBtn(_bottomBar, u"Sub"_q, u"Subtitles & Sync (S)"_q, 46);
-	_abLoopBtn = MakeToolBtn(_bottomBar, u"A-B"_q, u"A-B Loop (L)"_q, 40);
-	_videoBtn = MakeToolBtn(_bottomBar, u"Video"_q, u"Video Tracks, Aspect, Zoom, Rotate, Hwdec & Shaders"_q, 52);
-	_settingsBtn = MakeToolBtn(_bottomBar, u"⚙"_q, u"Player Options & MPV Settings (O)"_q, 30);
-	_fullscreenBtn = MakeToolBtn(_bottomBar, u"⛶"_q, u"Fullscreen (F / Double-Click)"_q, 30);
+	_speedBtn = MakeToolBtn(_bottomBar, u"1.0x"_q, u"Playback Speed ([ / ] / Backspace)"_q, 46);
+	_chaptersBtn = MakeToolBtn(_bottomBar, u"Ch (0)"_q, u"Chapters Menu"_q, 66);
+	_audioBtn = MakeToolBtn(_bottomBar, u"Audio"_q, u"Audio Tracks & Sync (A)"_q, 78);
+	_subBtn = MakeToolBtn(_bottomBar, u"Sub"_q, u"Subtitles & Sync (S)"_q, 66);
+	_abLoopBtn = MakeToolBtn(_bottomBar, u"A-B"_q, u"A-B Loop (L)"_q, 42);
+	_videoBtn = MakeToolBtn(_bottomBar, u"Video"_q, u"Video Tracks, Aspect, Zoom, Rotate, Hwdec & Shaders"_q, 56);
+	_settingsBtn = MakeToolBtn(_bottomBar, u"⚙"_q, u"Player Options & MPV Settings (O)"_q, 34);
+	_fullscreenBtn = MakeToolBtn(_bottomBar, u"⛶"_q, u"Fullscreen (F / Double-Click)"_q, 34);
 
 	ctrlRow->addWidget(_prevBtn);
 	ctrlRow->addWidget(_playPauseBtn);
@@ -1833,12 +1833,27 @@ void SgMediaPlayerWindow::enterFullscreenMode() {
 			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, fsExStyle);
 			SetWindowPos(
 				hwnd,
-				isExclusive ? HWND_TOPMOST : (_alwaysOnTop ? HWND_TOPMOST : HWND_TOP),
+				HWND_TOPMOST,
 				mi.rcMonitor.left,
 				mi.rcMonitor.top,
 				mi.rcMonitor.right - mi.rcMonitor.left,
 				mi.rcMonitor.bottom - mi.rcMonitor.top,
 				SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+			if (!isExclusive && !_alwaysOnTop) {
+				SetWindowPos(
+					hwnd,
+					HWND_NOTOPMOST,
+					mi.rcMonitor.left,
+					mi.rcMonitor.top,
+					mi.rcMonitor.right - mi.rcMonitor.left,
+					mi.rcMonitor.bottom - mi.rcMonitor.top,
+					SWP_NOACTIVATE | SWP_SHOWWINDOW);
+			}
+			SetForegroundWindow(hwnd);
+			if (auto *scr = screen() ? screen() : QGuiApplication::primaryScreen()) {
+				setGeometry(scr->geometry());
+			}
+			update();
 		} else {
 			showFullScreen();
 		}

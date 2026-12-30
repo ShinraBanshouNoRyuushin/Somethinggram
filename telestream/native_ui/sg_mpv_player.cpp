@@ -33,6 +33,28 @@ constexpr int kMpvFormatString = 1;
 constexpr int kMpvFormatFlag = 3;
 constexpr int kMpvFormatInt64 = 4;
 constexpr int kMpvFormatDouble = 5;
+constexpr int kMpvFormatNode = 6;
+constexpr int kMpvFormatNodeArray = 7;
+constexpr int kMpvFormatNodeMap = 8;
+
+struct MpvNodeList;
+struct MpvNode {
+	union {
+		char *string;
+		int flag;
+		int64_t int64;
+		double double_;
+		MpvNodeList *list;
+		void *ba;
+	} u;
+	int format;
+};
+
+struct MpvNodeList {
+	int num;
+	MpvNode *values;
+	char **keys;
+};
 
 constexpr int kMpvEventNone = 0;
 constexpr int kMpvEventShutdown = 1;
@@ -156,6 +178,8 @@ struct SgMpvPlayer::Api {
 	int (*request_log_messages)(mpv_handle *, const char *) = nullptr;
 	int (*set_property_string)(mpv_handle *, const char *, const char *) = nullptr;
 	char *(*get_property_string)(mpv_handle *, const char *) = nullptr;
+	int (*get_property)(mpv_handle *, const char *, int, void *) = nullptr;
+	void (*free_node_contents)(MpvNode *) = nullptr;
 	int (*observe_property)(mpv_handle *, uint64_t, const char *, int) = nullptr;
 	int (*command_async)(mpv_handle *, uint64_t, const char **) = nullptr;
 	MpvEvent *(*wait_event)(mpv_handle *, double) = nullptr;
@@ -189,6 +213,8 @@ struct SgMpvPlayer::Api {
 			resolve(wait_event, "mpv_wait_event");
 		resolve(set_option, "mpv_set_option");
 		resolve(request_log_messages, "mpv_request_log_messages");
+		resolve(get_property, "mpv_get_property");
+		resolve(free_node_contents, "mpv_free_node_contents");
 		if (!ok && errOut) {
 			*errOut = u"libmpv-2.dll loaded, but required C-API symbols are missing."_q;
 		}
@@ -1581,29 +1607,45 @@ void SgMpvPlayer::setExclusiveFullscreenHint(bool exclusive) {
 
 QStringList SgMpvPlayer::listAllOptionNames() const {
 	QStringList names;
-	if (!_initialized.load() || !_handle || !_api || !_api->get_property_string) {
+	if (!_initialized.load() || !_handle || !_api) {
 		return names;
 	}
-	char *raw = _api->get_property_string(static_cast<mpv_handle*>(_handle), "option-list");
-	if (!raw) {
-		return names;
-	}
-	const QString str = QString::fromUtf8(raw);
-	if (_api->free) _api->free(raw);
-	// libmpv returns option-list as comma-separated string (or JSON array in newer builds)
-	QString cleaned = str.trimmed();
-	if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
-		cleaned = cleaned.mid(1, cleaned.size() - 2);
-	}
-	const auto parts = cleaned.split(',', Qt::SkipEmptyParts);
-	names.reserve(parts.size());
-	for (QString part : parts) {
-		part = part.trimmed();
-		if (part.startsWith('"') && part.endsWith('"') && part.size() >= 2) {
-			part = part.mid(1, part.size() - 2);
+	// libmpv exposes "option-list" as MPV_FORMAT_NODE_ARRAY of strings.
+	if (_api->get_property && _api->free_node_contents) {
+		MpvNode node{};
+		if (_api->get_property(static_cast<mpv_handle*>(_handle), "option-list", kMpvFormatNode, &node) >= 0) {
+			if (node.format == kMpvFormatNodeArray && node.u.list && node.u.list->num > 0) {
+				names.reserve(node.u.list->num);
+				for (int i = 0; i < node.u.list->num; ++i) {
+					const auto &el = node.u.list->values[i];
+					if (el.format == kMpvFormatString && el.u.string && el.u.string[0] != '\0') {
+						names.push_back(QString::fromUtf8(el.u.string));
+					}
+				}
+			}
+			_api->free_node_contents(&node);
 		}
-		if (!part.isEmpty()) {
-			names.push_back(part);
+	}
+	if (names.isEmpty() && _api->get_property_string) {
+		char *raw = _api->get_property_string(static_cast<mpv_handle*>(_handle), "option-list");
+		if (raw) {
+			const QString str = QString::fromUtf8(raw);
+			if (_api->free) _api->free(raw);
+			QString cleaned = str.trimmed();
+			if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+				cleaned = cleaned.mid(1, cleaned.size() - 2);
+			}
+			const auto parts = cleaned.split(',', Qt::SkipEmptyParts);
+			names.reserve(parts.size());
+			for (QString part : parts) {
+				part = part.trimmed();
+				if (part.startsWith('"') && part.endsWith('"') && part.size() >= 2) {
+					part = part.mid(1, part.size() - 2);
+				}
+				if (!part.isEmpty()) {
+					names.push_back(part);
+				}
+			}
 		}
 	}
 	names.sort(Qt::CaseInsensitive);
@@ -1623,11 +1665,27 @@ MpvOptionInfo SgMpvPlayer::getOptionInfo(const QString &name) const {
 	const QByteArray defProp = QByteArray("option-info/") + nameUtf8 + "/default-value";
 	info.defaultValue = getPropertyStr(defProp.constData());
 	const QByteArray chProp = QByteArray("option-info/") + nameUtf8 + "/choices";
-	const QString chRaw = getPropertyStr(chProp.constData()).trimmed();
-	if (!chRaw.isEmpty()) {
-		for (QString c : chRaw.split(',', Qt::SkipEmptyParts)) {
-			c = c.trimmed();
-			if (!c.isEmpty()) info.choices.push_back(c);
+	if (_api->get_property && _api->free_node_contents) {
+		MpvNode cnode{};
+		if (_api->get_property(static_cast<mpv_handle*>(_handle), chProp.constData(), kMpvFormatNode, &cnode) >= 0) {
+			if (cnode.format == kMpvFormatNodeArray && cnode.u.list) {
+				for (int i = 0; i < cnode.u.list->num; ++i) {
+					const auto &el = cnode.u.list->values[i];
+					if (el.format == kMpvFormatString && el.u.string && el.u.string[0] != '\0') {
+						info.choices.push_back(QString::fromUtf8(el.u.string));
+					}
+				}
+			}
+			_api->free_node_contents(&cnode);
+		}
+	}
+	if (info.choices.isEmpty()) {
+		const QString chRaw = getPropertyStr(chProp.constData()).trimmed();
+		if (!chRaw.isEmpty()) {
+			for (QString c : chRaw.split(',', Qt::SkipEmptyParts)) {
+				c = c.trimmed();
+				if (!c.isEmpty()) info.choices.push_back(c);
+			}
 		}
 	}
 	return info;
