@@ -558,7 +558,11 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 			controller->showToast(u"Unable to register stream target"_q);
 			return;
 		}
-		const auto title = document->filename();
+		const auto histItem = session->data().message(contextId);
+		const auto caption = histItem ? histItem->originalText().text.toUtf8().toStdString() : std::string();
+		const auto cleanTitle = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+			caption, document->filename().toUtf8().toStdString());
+		const auto title = QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));
 		Settings::OpenMediaInInternalPlayer(qurl, title);
 	}, &st::menuIconVideoChat);
 	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
@@ -1872,9 +1876,13 @@ def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
                 '\t\t\t\t? localPath\n'
                 '\t\t\t\t: Settings::RegisterCloudStreamUrl(document, message.id);\n'
                 '\t\t\tif (!streamUrl.isEmpty()) {\n'
-                '\t\t\t\tconst auto title = document->filename().isEmpty()\n'
+                '\t\t\t\tconst auto histItem = session().data().message(message.id);\n'
+                '\t\t\t\tconst auto caption = histItem ? histItem->originalText().text.toUtf8().toStdString() : std::string();\n'
+                '\t\t\t\tconst auto cleanTitle = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(\n'
+                '\t\t\t\t\tcaption, document->filename().toUtf8().toStdString());\n'
+                '\t\t\t\tconst auto title = cleanTitle.empty()\n'
                 '\t\t\t\t\t? u"Telegram Video"_q\n'
-                '\t\t\t\t\t: document->filename();\n'
+                '\t\t\t\t\t: QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));\n'
                 '\t\t\t\tTeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
                 '\t\t\t\t\t"INFO", "MPV", "Intercepted video playback -> internal libmpv player: " + title.toUtf8().toStdString());\n'
                 '\t\t\t\tSettings::OpenMediaInInternalPlayer(streamUrl, title);\n'
