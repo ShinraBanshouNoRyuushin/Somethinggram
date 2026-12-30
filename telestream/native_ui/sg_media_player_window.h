@@ -9,14 +9,20 @@
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QMenu;
+class QMenuBar;
 class QPushButton;
 class QSlider;
 class QTimer;
 
 namespace Settings {
 
-// Somethinggram-themed internal media player window powered by libmpv (gpu-next + libass)
-// with a collapsible MPC-HC / mpv-style playlist drawer.
+class SgSeekBar;
+class SgWin32VideoMouseFilter;
+
+// Somethinggram-themed internal media player window powered by libmpv (D3D11 + libass)
+// with full MPC-HC + MPV GUI, Win32 click-through over the native video HWND,
+// custom chapter-aware seekbar, and collapsible multi-select playlist drawer.
 class SgMediaPlayerWindow final : public QWidget {
 	Q_OBJECT
 
@@ -33,27 +39,51 @@ public:
 
 	void applySomethinggramTheme();
 
+	// Called by Win32 native event filter for mouse input over the embedded mpv HWND.
+	void handleVideoSingleClick();
+	void handleVideoDoubleClick();
+	void handleVideoContextMenu(const QPoint &globalPos);
+	void handleVideoMiddleClick();
+	void handleVideoWheel(int delta, bool shiftHeld, bool ctrlHeld);
+	void handleVideoXButton(bool isForward);
+	void handleVideoMouseMove();
+
 protected:
 	void closeEvent(QCloseEvent *event) override;
 	void keyPressEvent(QKeyEvent *event) override;
 	void showEvent(QShowEvent *event) override;
 	void mouseMoveEvent(QMouseEvent *event) override;
 	void resizeEvent(QResizeEvent *event) override;
+	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
 	explicit SgMediaPlayerWindow(QWidget *parent = nullptr);
 	~SgMediaPlayerWindow() override;
 
 	void buildUi();
+	void buildMenuBar();
 	void connectPlayerSignals();
 	void ensureMpvInitialized();
 	void rebuildPlaylistView();
+	void removeSelectedPlaylistItems();
 	void updateTimeLabel();
+	void updateStatusBar();
 	void updateFallbackBanner();
+	void populateVideoMenu(QMenu *menu);
+	void populateAudioMenu(QMenu *menu);
+	void populateSubtitleMenu(QMenu *menu);
+	void populateChaptersMenu(QMenu *menu);
+	void showVideoMenu();
 	void showAudioMenu();
 	void showSubtitleMenu();
+	void showChaptersMenu();
 	void showSpeedMenu();
-	void showShaderMenu();
+	void showJumpToTimeDialog();
+	void showOpenUrlDialog();
+	void showMediaInfoDialog();
+	void showPlaylistContextMenu(const QPoint &pos);
+	void addFilesDialog();
+	void openPlaylistFileDialog();
 	void toggleFullscreenMode();
 	void toggleAlwaysOnTop();
 	void openExternalCurrent();
@@ -61,17 +91,24 @@ private:
 	void updateAbLoopButton();
 
 	SgMpvPlayer *_player = nullptr;
+	SgWin32VideoMouseFilter *_nativeMouseFilter = nullptr;
 	bool _mpvAttempted = false;
 	bool _seeking = false;
 	bool _alwaysOnTop = false;
 	QString _playlistLabel;
 
 	// Layout containers
+	QMenuBar *_menuBar = nullptr;
+	QMenu *_navigateMenu = nullptr;
+	QMenu *_audioMenu = nullptr;
+	QMenu *_subtitleMenu = nullptr;
+	QMenu *_videoMenu = nullptr;
 	QWidget *_topBar = nullptr;
 	QWidget *_videoSurface = nullptr;
 	QWidget *_fallbackBanner = nullptr;
 	QLabel *_fallbackLabel = nullptr;
 	QWidget *_bottomBar = nullptr;
+	QWidget *_statusBar = nullptr;
 	QWidget *_playlistDrawer = nullptr;
 
 	// Top bar widgets
@@ -82,21 +119,30 @@ private:
 	QPushButton *_externalBtn = nullptr;
 
 	// Bottom transport widgets
-	QSlider *_seekSlider = nullptr;
+	SgSeekBar *_seekBar = nullptr;
 	QLabel *_timeLabel = nullptr;
 	QPushButton *_prevBtn = nullptr;
 	QPushButton *_playPauseBtn = nullptr;
+	QPushButton *_stopBtn = nullptr;
 	QPushButton *_nextBtn = nullptr;
+	QPushButton *_prevChapterBtn = nullptr;
+	QPushButton *_nextChapterBtn = nullptr;
 	QPushButton *_frameBackBtn = nullptr;
 	QPushButton *_frameFwdBtn = nullptr;
 	QPushButton *_muteBtn = nullptr;
 	QSlider *_volumeSlider = nullptr;
 	QPushButton *_speedBtn = nullptr;
+	QPushButton *_chaptersBtn = nullptr;
 	QPushButton *_audioBtn = nullptr;
 	QPushButton *_subBtn = nullptr;
 	QPushButton *_abLoopBtn = nullptr;
-	QPushButton *_shaderBtn = nullptr;
+	QPushButton *_videoBtn = nullptr;
 	QPushButton *_fullscreenBtn = nullptr;
+
+	// Status bar labels
+	QLabel *_statusStateLabel = nullptr;
+	QLabel *_statusChapterLabel = nullptr;
+	QLabel *_statusCodecLabel = nullptr;
 
 	// Playlist drawer widgets
 	QLabel *_playlistHeaderLabel = nullptr;
@@ -110,6 +156,7 @@ private:
 	QPushButton *_removeItemBtn = nullptr;
 
 	QTimer *_autoHideTimer = nullptr;
+	QTimer *_singleClickTimer = nullptr;
 	QVector<MpvPlaylistItem> _cachedItems;
 	int _cachedCurrentIndex = -1;
 };
