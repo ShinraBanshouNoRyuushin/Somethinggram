@@ -670,7 +670,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 				controller->showToast(u"No streamable media found in selected messages"_q);
 				return;
 			}
-			QGuiApplication::clipboard()->setText(urls.join(QChar('\n')));
+			QGuiApplication::clipboard()->setText(urls.join(QChar('\\n')));
 			controller->showToast(u"Copied %1 Somethinggram stream link(s) (zero download required)"_q.arg(urls.size()));
 		}, &st::menuIconLink);
 	}""",
