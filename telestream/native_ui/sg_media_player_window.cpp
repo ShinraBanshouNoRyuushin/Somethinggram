@@ -1782,6 +1782,11 @@ void SgMediaPlayerWindow::restoreFullscreenCursor() {
 
 void SgMediaPlayerWindow::handleVideoMouseMove() {
 	if (_isCustomFullscreen) {
+		const QPoint curPos = QCursor::pos();
+		if ((curPos - _lastFullscreenCursorPos).manhattanLength() < 4) {
+			return;
+		}
+		_lastFullscreenCursorPos = curPos;
 		restoreFullscreenCursor();
 		const auto cfg = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		if (cfg.mpv_fullscreen_show_controls_on_move) {
@@ -1800,6 +1805,7 @@ void SgMediaPlayerWindow::handleVideoMouseMove() {
 void SgMediaPlayerWindow::enterFullscreenMode() {
 	if (_isCustomFullscreen) return;
 	_isCustomFullscreen = true;
+	_lastFullscreenCursorPos = QCursor::pos();
 	_preFsMaximized = isMaximized();
 	_preFsGeometry = normalGeometry().isValid() ? normalGeometry() : geometry();
 	_preFsPlaylistVisible = _playlistDrawer && _playlistDrawer->isVisible();

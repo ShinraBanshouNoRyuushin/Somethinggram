@@ -1610,24 +1610,35 @@ QStringList SgMpvPlayer::listAllOptionNames() const {
 	if (!_initialized.load() || !_handle || !_api) {
 		return names;
 	}
-	// libmpv exposes "option-list" as MPV_FORMAT_NODE_ARRAY of strings.
+	// libmpv exposes all top-level options & properties via "property-list" (MPV_FORMAT_NODE_ARRAY of strings).
 	if (_api->get_property && _api->free_node_contents) {
-		MpvNode node{};
-		if (_api->get_property(static_cast<mpv_handle*>(_handle), "option-list", kMpvFormatNode, &node) >= 0) {
-			if (node.format == kMpvFormatNodeArray && node.u.list && node.u.list->num > 0) {
-				names.reserve(node.u.list->num);
-				for (int i = 0; i < node.u.list->num; ++i) {
-					const auto &el = node.u.list->values[i];
-					if (el.format == kMpvFormatString && el.u.string && el.u.string[0] != '\0') {
-						names.push_back(QString::fromUtf8(el.u.string));
+		const char *listProps[] = { "property-list", "option-list" };
+		for (const char *propName : listProps) {
+			MpvNode node{};
+			if (_api->get_property(static_cast<mpv_handle*>(_handle), propName, kMpvFormatNode, &node) >= 0) {
+				if (node.format == kMpvFormatNodeArray && node.u.list && node.u.list->num > 0) {
+					names.reserve(node.u.list->num);
+					for (int i = 0; i < node.u.list->num; ++i) {
+						const auto &el = node.u.list->values[i];
+						if (el.format == kMpvFormatString && el.u.string && el.u.string[0] != '\0') {
+							const QString optName = QString::fromUtf8(el.u.string);
+							if (propName[0] == 'p' && _api->get_property_string) {
+								const QByteArray tKey = ("option-info/" + optName + "/type").toUtf8();
+								char *tVal = _api->get_property_string(static_cast<mpv_handle*>(_handle), tKey.constData());
+								if (!tVal) continue;
+								if (_api->free) _api->free(tVal);
+							}
+							names.push_back(optName);
+						}
 					}
 				}
+				_api->free_node_contents(&node);
+				if (!names.isEmpty()) break;
 			}
-			_api->free_node_contents(&node);
 		}
 	}
 	if (names.isEmpty() && _api->get_property_string) {
-		char *raw = _api->get_property_string(static_cast<mpv_handle*>(_handle), "option-list");
+		char *raw = _api->get_property_string(static_cast<mpv_handle*>(_handle), "property-list");
 		if (raw) {
 			const QString str = QString::fromUtf8(raw);
 			if (_api->free) _api->free(raw);

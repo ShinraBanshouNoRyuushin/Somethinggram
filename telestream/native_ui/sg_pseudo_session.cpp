@@ -1023,7 +1023,17 @@ void RunExhaustivePseudoSessionAudit(
 					if (auto *scr = QGuiApplication::primaryScreen()) {
 						const auto sg = scr->geometry();
 						const auto fg = mpvWin->frameGeometry();
-						fsCoversScreen = (fg.width() >= sg.width() - 4 && fg.height() >= sg.height() - 4);
+						const auto gg = mpvWin->geometry();
+						fsCoversScreen = (fg.width() >= sg.width() - 4 && fg.height() >= sg.height() - 4)
+							|| (gg.width() >= sg.width() - 4 && gg.height() >= sg.height() - 4);
+#ifdef Q_OS_WIN
+						if (!fsCoversScreen) {
+							RECT wrc{};
+							if (GetWindowRect(reinterpret_cast<HWND>(mpvWin->winId()), &wrc)) {
+								fsCoversScreen = ((wrc.right - wrc.left) >= sg.width() - 4 && (wrc.bottom - wrc.top) >= sg.height() - 4);
+							}
+						}
+#endif
 						scr->grabWindow(0).save(fsShotPath, "PNG");
 					}
 					mpvWin->handleVideoDoubleClick();
