@@ -1225,20 +1225,42 @@ void FillTeleStreamContent(
 	Ui::AddSkip(container);
 	Ui::AddDivider(container);
 	Ui::AddSkip(container);
-	Ui::AddSubsectionTitle(container, rpl::single(u"Internal Media Player (libmpv — gpu-next + libass)"_q));
+	Ui::AddSubsectionTitle(container, rpl::single(u"Video Player Engine (Somethinggram Native libmpv/MPC-HC vs Legacy Telegram)"_q));
 
-	AddButtonWithIcon(
-		container, rpl::single(u"Use Internal libmpv Player (Single Files & Playlists)"_q),
-		st::settingsButton, { &st::menuIconVideoChat }
-	)->toggleOn(rpl::single(rs.mpv_internal_player_enabled)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_internal_player_enabled = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"Internal libmpv player enabled"_q
-			: u"Internal libmpv player disabled (fallback to built-in Qt)"_q);
-	}, container->lifetime());
+	{
+		const auto engineLbl = container->lifetime().make_state<rpl::variable<QString>>(
+			rs.mpv_internal_player_enabled
+				? u"Somethinggram Native (libmpv / MPC-HC)"_q
+				: u"Legacy Telegram Player"_q);
+		AddButtonWithLabel(
+			container, rpl::single(u"Video Player Engine"_q), engineLbl->value(),
+			st::settingsButton, { &st::menuIconVideoChat }
+		)->setClickedCallback([=] {
+			const auto cur = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+			const std::vector<QString> opts = {
+				u"Somethinggram Native Player (libmpv / MPC-HC)"_q,
+				u"Legacy Telegram Player (Built-in)"_q,
+			};
+			window->show(Box([=](not_null<Ui::GenericBox*> box) {
+				SingleChoiceBox(box, {
+					.title = rpl::single(u"Select Video Player Engine"_q),
+					.options = opts,
+					.initialSelection = cur.mpv_internal_player_enabled ? 0 : 1,
+					.callback = [=](int idx) {
+						const bool useNative = (idx == 0);
+						auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+						next.mpv_internal_player_enabled = useNative;
+						*engineLbl = useNative
+							? u"Somethinggram Native (libmpv / MPC-HC)"_q
+							: u"Legacy Telegram Player"_q;
+						SaveRuntimeWithToast(window, next, useNative
+							? u"Player engine set to Somethinggram Native (libmpv / MPC-HC)"_q
+							: u"Player engine set to Legacy Telegram Player"_q);
+					},
+				});
+			}));
+		});
+	}
 
 	AddButtonWithIcon(
 		container, rpl::single(u"HDR10/HLG Tone-Mapping (libplacebo)"_q),
@@ -1660,6 +1682,12 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 				StartLbbdsaPseudoSession(window);
 			}
 		});
+		const QString lbbdsaPlaylist = qEnvironmentVariable("SOMETHINGGRAM_LBBDSA_OPEN_PLAYLIST").trimmed();
+		if (!lbbdsaPlaylist.isEmpty()) {
+			QTimer::singleShot(2800, app.get(), [lbbdsaPlaylist] {
+				OpenPlaylistInInternalPlayer(lbbdsaPlaylist, u"LBBDSA Live Playlist"_q);
+			});
+		}
 	} else if (::TeleStream::TeleStreamRuntime::instance().lbbdsaUiHarnessMode()) {
 		QTimer::singleShot(1400, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
