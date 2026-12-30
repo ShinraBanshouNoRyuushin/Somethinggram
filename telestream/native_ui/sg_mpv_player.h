@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QtCore/QHash>
 #include <QtCore/QObject>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
@@ -19,6 +20,9 @@ struct MpvTrack {
 	QString title;
 	QString lang;
 	QString codec;
+	int width = 0;
+	int height = 0;
+	int channels = 0;
 	bool selected = false;
 	bool external = false;
 };
@@ -42,7 +46,7 @@ enum class MpvRepeatMode {
 	One = 2,
 };
 
-// Dynamic libmpv C-API backend controller for Somethinggram.
+// Dynamic libmpv C-API backend controller for Somethinggram (MPC-HC + MPV full feature parity).
 // Uses runtime dynamic loading of libmpv-2.dll (zero fragile import-lib link dependency)
 // and dispatches all state updates safely onto the Qt main thread via QueuedConnection.
 class SgMpvPlayer final : public QObject {
@@ -88,7 +92,8 @@ public:
 	void setVolume(int volumePercent);
 	void setMute(bool muted);
 
-	// Tracks, sync, A-B loop & rendering
+	// Tracks, chapters, sync, A-B loop & MPC-HC video controls
+	void setVideoTrack(int64_t trackId);
 	void setAudioTrack(int64_t trackId);
 	void setSubtitleTrack(int64_t trackId); // 0 = disable
 	void loadExternalSubtitle(const QString &filePath);
@@ -96,8 +101,22 @@ public:
 	void cycleSubtitleTrack();
 	void setAudioDelay(double seconds);
 	void setSubDelay(double seconds);
+	void setSubScale(double scale);
+	void setChapter(int chapterIndex);
+	void nextChapter();
+	void prevChapter();
 	void toggleABLoop();
 	void clearABLoop();
+
+	// MPC-HC + MPV video & OSD controls
+	void setAspectRatio(const QString &aspectRatio); // "auto", "16:9", "4:3", "2.35:1", "16:10", "stretch"
+	void setVideoZoom(double log2Zoom);              // 0.0 = 100%, 0.14 = ~110%, 0.32 = ~125%, 0.58 = ~150%
+	void setVideoRotate(int degrees);                // 0, 90, 180, 270
+	void setDeinterlace(bool enabled);
+	void takeScreenshot(const QString &destPath = QString());
+	void showOsdMessage(const QString &text, int durationMs = 1600);
+	void toggleStatsOverlay();
+	[[nodiscard]] QString getMediaInfoSummary() const;
 
 	// Video backend options (safe at runtime or pre-init)
 	void setVo(const QString &vo);
@@ -112,19 +131,29 @@ public:
 	[[nodiscard]] bool isMuted() const { return _muted; }
 	[[nodiscard]] bool isBuffering() const { return _buffering; }
 	[[nodiscard]] bool isShuffle() const { return _shuffle; }
+	[[nodiscard]] bool isDeinterlace() const { return _deinterlace; }
 	[[nodiscard]] MpvRepeatMode repeatMode() const { return _repeatMode; }
 	[[nodiscard]] double position() const { return _position; }
 	[[nodiscard]] double duration() const { return _duration; }
+	[[nodiscard]] double cacheTime() const { return _cacheTime; }
 	[[nodiscard]] double speed() const { return _speed; }
 	[[nodiscard]] int volume() const { return _volume; }
 	[[nodiscard]] double audioDelay() const { return _audioDelay; }
 	[[nodiscard]] double subDelay() const { return _subDelay; }
+	[[nodiscard]] double subScale() const { return _subScale; }
+	[[nodiscard]] QString aspectRatio() const { return _aspectRatio; }
+	[[nodiscard]] double videoZoom() const { return _videoZoom; }
+	[[nodiscard]] int videoRotate() const { return _videoRotate; }
+	[[nodiscard]] QString hwdec() const { return _hwdec; }
+	[[nodiscard]] bool hdrToneMapping() const { return _hdrToneMap; }
 	[[nodiscard]] QString mediaTitle() const { return _mediaTitle; }
 	[[nodiscard]] QString currentUrl() const { return _currentUrl; }
 	[[nodiscard]] QString videoInfoBadge() const { return _videoInfoBadge; }
 	[[nodiscard]] QString shaderPreset() const { return _shaderPreset; }
 	[[nodiscard]] int playlistPos() const { return _playlistPos; }
+	[[nodiscard]] int currentChapter() const { return _currentChapter; }
 	[[nodiscard]] QVector<MpvPlaylistItem> playlist() const { return _playlist; }
+	[[nodiscard]] QVector<MpvTrack> videoTracks() const { return _videoTracks; }
 	[[nodiscard]] QVector<MpvTrack> audioTracks() const { return _audioTracks; }
 	[[nodiscard]] QVector<MpvTrack> subtitleTracks() const { return _subtitleTracks; }
 	[[nodiscard]] QVector<MpvChapter> chapters() const { return _chapters; }
@@ -135,10 +164,12 @@ public:
 	[[nodiscard]] static QVector<MpvPlaylistItem> parseM3uFileOrText(const QString &pathOrText);
 	[[nodiscard]] static bool probeLibraryAvailable(QString *resolvedPath = nullptr);
 	[[nodiscard]] static QString sanitizeResumeKey(const QString &urlOrPath);
+	[[nodiscard]] static QString sanitizeDisplayTitle(const QString &caption, const QString &fallbackUrlOrName = QString());
 
 Q_SIGNALS:
 	void positionChanged(double seconds);
 	void durationChanged(double seconds);
+	void cacheTimeChanged(double cacheSec);
 	void pauseChanged(bool paused);
 	void bufferingChanged(bool buffering);
 	void volumeChanged(int volumePercent);
@@ -148,7 +179,9 @@ Q_SIGNALS:
 	void videoInfoChanged(const QString &badge);
 	void playlistChanged(const QVector<Settings::MpvPlaylistItem> &items, int currentIndex);
 	void tracksChanged(const QVector<Settings::MpvTrack> &audio, const QVector<Settings::MpvTrack> &subs);
+	void videoTracksChanged(const QVector<Settings::MpvTrack> &video);
 	void chaptersChanged(const QVector<Settings::MpvChapter> &chapters);
+	void chapterIndexChanged(int chapterIndex);
 	void abLoopChanged(double aSec, double bSec);
 	void fileLoaded();
 	void playbackEnded(const QString &reason);
@@ -165,6 +198,8 @@ private:
 	void refreshPlaylist();
 	void refreshChapters();
 	void refreshVideoInfoBadge();
+	void rememberSanitizedTitle(const QString &url, const QString &title);
+	[[nodiscard]] QString lookupSanitizedTitle(const QString &url) const;
 	void saveResumePosition(const QString &url, double seconds, double duration);
 	[[nodiscard]] double loadResumePosition(const QString &url) const;
 	void applyShaderPresetInternal(const QString &preset);
@@ -172,6 +207,9 @@ private:
 	void setOptionStr(const char *name, const char *value);
 	void setPropertyStr(const char *name, const QString &value);
 	[[nodiscard]] QString getPropertyStr(const char *name) const;
+	[[nodiscard]] int64_t getPropertyInt(const char *name, int64_t fallback = 0) const;
+	[[nodiscard]] double getPropertyDouble(const char *name, double fallback = 0.0) const;
+	[[nodiscard]] bool getPropertyBool(const char *name, bool fallback = false) const;
 
 	Api *_api = nullptr;
 	void *_handle = nullptr; // mpv_handle*
@@ -179,6 +217,7 @@ private:
 	QString _lastError;
 	std::atomic<bool> _running{false};
 	std::atomic<bool> _initialized{false};
+	std::atomic<bool> _loadingPlaylistBatch{false};
 	std::thread _eventThread;
 
 	// Cached options
@@ -188,6 +227,11 @@ private:
 	QString _shaderPreset = u"none"_q;
 	bool _autoAdvance = true;
 	bool _rememberPosition = true;
+	QString _aspectRatio = u"auto"_q;
+	double _videoZoom = 0.0;
+	int _videoRotate = 0;
+	bool _deinterlace = false;
+	double _subScale = 1.0;
 
 	// Cached playback state
 	bool _paused = false;
@@ -197,6 +241,7 @@ private:
 	MpvRepeatMode _repeatMode = MpvRepeatMode::Off;
 	double _position = 0.0;
 	double _duration = 0.0;
+	double _cacheTime = 0.0;
 	double _speed = 1.0;
 	int _volume = 100;
 	double _audioDelay = 0.0;
@@ -209,10 +254,13 @@ private:
 	QString _currentUrl;
 	QString _videoInfoBadge;
 	int _playlistPos = -1;
+	int _currentChapter = -1;
 	QVector<MpvPlaylistItem> _playlist;
+	QVector<MpvTrack> _videoTracks;
 	QVector<MpvTrack> _audioTracks;
 	QVector<MpvTrack> _subtitleTracks;
 	QVector<MpvChapter> _chapters;
+	QHash<QString, QString> _sanitizedTitlesByUrl;
 	mutable std::mutex _mutex;
 };
 
