@@ -546,7 +546,7 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 	_cursorHideTimer = new QTimer(this);
 	_cursorHideTimer->setSingleShot(true);
 	connect(_cursorHideTimer, &QTimer::timeout, this, [this] {
-		if (_isCustomFullscreen && TeleStream::TeleStreamRuntime::instance().config().mpv_hide_cursor_fullscreen) {
+		if (_isCustomFullscreen && TeleStream::TeleStreamRuntime::instance().config().get_runtime().mpv_hide_cursor_fullscreen) {
 			hideFullscreenCursor();
 		}
 	});
@@ -1255,6 +1255,7 @@ void SgMediaPlayerWindow::openPlaylistUrl(const QString &playlistUrlOrLocalPath,
 }
 
 void SgMediaPlayerWindow::openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex, const QString &label, bool showDrawer) {
+	if (entries.isEmpty()) return;
 	applySomethinggramTheme();
 	_playlistLabel = label;
 	setPlaylistDrawerVisible(showDrawer);
@@ -1262,7 +1263,12 @@ void SgMediaPlayerWindow::openPlaylistEntries(const QVector<MpvPlaylistItem> &en
 	raise();
 	activateWindow();
 	ensureMpvInitialized();
+	const bool autoPlay = TeleStream::TeleStreamRuntime::instance().config().get_runtime().mpv_autoplay_on_playlist;
+	_player->setAutoPlayOnPlaylist(autoPlay);
 	_player->openPlaylistEntries(entries, startIndex);
+	if (!autoPlay) {
+		_player->setPaused(true);
+	}
 }
 
 void SgMediaPlayerWindow::setPlaylistDrawerVisible(bool visible) {
@@ -1673,11 +1679,11 @@ void SgMediaPlayerWindow::handleVideoSingleClick() {
 
 void SgMediaPlayerWindow::handleVideoDoubleClick() {
 	_singleClickTimer->stop();
-	const auto action = TeleStream::TeleStreamRuntime::instance().config().mpv_double_click_action;
+	const auto action = TeleStream::TeleStreamRuntime::instance().config().get_runtime().mpv_double_click_action;
 	if (action == "maximize") {
 		if (_isCustomFullscreen) exitFullscreenMode();
 		isMaximized() ? showNormal() : showMaximized();
-	} else if (action == "playpause") {
+	} else if (action == "play_pause" || action == "playpause") {
 		_player->togglePause();
 	} else {
 		toggleFullscreenMode();
@@ -1777,7 +1783,7 @@ void SgMediaPlayerWindow::restoreFullscreenCursor() {
 void SgMediaPlayerWindow::handleVideoMouseMove() {
 	if (_isCustomFullscreen) {
 		restoreFullscreenCursor();
-		const auto cfg = TeleStream::TeleStreamRuntime::instance().config();
+		const auto cfg = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		if (cfg.mpv_fullscreen_show_controls_on_move) {
 			if (_menuBar) _menuBar->show();
 			if (_topBar) _topBar->show();
@@ -1806,7 +1812,7 @@ void SgMediaPlayerWindow::enterFullscreenMode() {
 	if (_playlistDrawer) _playlistDrawer->hide();
 	_autoHideTimer->stop();
 
-	const auto cfg = TeleStream::TeleStreamRuntime::instance().config();
+	const auto cfg = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 	const bool isExclusive = (cfg.mpv_fullscreen_mode == "exclusive");
 	_player->setExclusiveFullscreenHint(isExclusive);
 
@@ -1914,7 +1920,7 @@ void SgMediaPlayerWindow::toggleAlwaysOnTop() {
 }
 
 void SgMediaPlayerWindow::handleSeekHover(double sec, const QPoint &globalPos) {
-	const auto cfg = TeleStream::TeleStreamRuntime::instance().config();
+	const auto cfg = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 	if (!cfg.mpv_seekbar_thumbnails) {
 		QToolTip::showText(globalPos + QPoint(0, -34), FormatTimeSec(sec), _seekBar);
 		return;
@@ -1949,38 +1955,9 @@ void SgMediaPlayerWindow::handleSeekHoverLeave() {
 	if (gThumbPopup) gThumbPopup->hide();
 }
 
-void SgMediaPlayerWindow::openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex, const QString &label, bool showDrawer) {
-	if (entries.isEmpty()) return;
-	_playlistLabel = label;
-	show();
-	raise();
-	activateWindow();
-	ensureMpvInitialized();
-	const bool autoPlay = TeleStream::TeleStreamRuntime::instance().config().mpv_autoplay_on_playlist;
-	_player->setAutoPlayOnPlaylist(autoPlay);
-	_player->playlistClear();
-	for (int i = 0; i < entries.size(); ++i) {
-		const auto &e = entries[i];
-		if (i == 0) {
-			_player->openUrl(e.url, e.title, false);
-		} else {
-			_player->openUrl(e.url, e.title, true);
-		}
-	}
-	const int idx = std::clamp(startIndex, 0, int(entries.size()) - 1);
-	if (idx > 0) {
-		_player->playlistPlayIndex(idx);
-	}
-	if (!autoPlay) {
-		_player->setPaused(true);
-	}
-	setPlaylistDrawerVisible(showDrawer);
-	_titleLabel->setText(label.isEmpty() ? entries[idx].title : label);
-}
-
 void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 	auto &rt = TeleStream::TeleStreamRuntime::instance();
-	auto cfg = rt.config();
+	auto cfg = rt.config().get_runtime();
 
 	QDialog dlg(this);
 	dlg.setWindowTitle(u"Options — Somethinggram Media Player (MPC-HC + MPV)"_q);
@@ -2026,10 +2003,10 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 	auto *cmbDblClick = new QComboBox(p1);
 	cmbDblClick->addItem(u"Toggle Fullscreen (Borderless / Exclusive)"_q, u"fullscreen"_q);
 	cmbDblClick->addItem(u"Maximize Window (Bordered Fullscreen)"_q, u"maximize"_q);
-	cmbDblClick->addItem(u"Play / Pause"_q, u"playpause"_q);
+	cmbDblClick->addItem(u"Play / Pause"_q, u"play_pause"_q);
 	cmbDblClick->setCurrentIndex(
 		cfg.mpv_double_click_action == "maximize" ? 1
-		: (cfg.mpv_double_click_action == "playpause" ? 2 : 0));
+		: ((cfg.mpv_double_click_action == "play_pause" || cfg.mpv_double_click_action == "playpause") ? 2 : 0));
 
 	auto *cbHideCursor = new QCheckBox(u"Auto-hide mouse pointer in Exclusive / Borderless Fullscreen"_q, p1);
 	cbHideCursor->setChecked(cfg.mpv_hide_cursor_fullscreen);
@@ -2060,7 +2037,7 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 	auto *spVol = new QSpinBox(p2);
 	spVol->setRange(0, 200);
 	spVol->setSuffix(u"%"_q);
-	spVol->setValue(cfg.mpv_volume);
+	spVol->setValue(_player ? std::clamp(int(_player->volume()), 0, 200) : 100);
 	f2->addRow(u"Hardware Decoder (hwdec):"_q, cmbHwdec);
 	f2->addRow(u"Default Volume:"_q, spVol);
 	pages->addWidget(p2);
@@ -2120,8 +2097,8 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 			if (!filter.isEmpty() || shown < 120 || hasCustom) {
 				const auto info = _player->getOptionInfo(name);
 				if (!info.type.isEmpty()) typeStr = info.type;
-				if (valStr.isEmpty()) valStr = info.currentValue;
-				infoStr = info.choicesOrRange;
+				if (valStr.isEmpty()) valStr = info.value;
+				infoStr = info.choices.join(u", "_q);
 			}
 			table->setItem(row, 1, new QTableWidgetItem(typeStr));
 			table->setItem(row, 2, new QTableWidgetItem(valStr));
@@ -2141,9 +2118,9 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 		const auto info = _player->getOptionInfo(name);
 		if (!info.type.isEmpty()) table->item(row, 1)->setText(info.type);
 		const std::string key = name.toStdString();
-		const QString val = customOpts.count(key) ? QString::fromStdString(customOpts[key]) : info.currentValue;
+		const QString val = customOpts.count(key) ? QString::fromStdString(customOpts[key]) : info.value;
 		table->item(row, 2)->setText(val);
-		if (!info.choicesOrRange.isEmpty()) table->item(row, 3)->setText(info.choicesOrRange);
+		if (!info.choices.isEmpty()) table->item(row, 3)->setText(info.choices.join(u", "_q));
 		optNameLbl->setText(name);
 		optValEdit->setText(val);
 	});
@@ -2166,8 +2143,8 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 		const QString name = table->item(row, 0)->text();
 		customOpts.erase(name.toStdString());
 		const auto info = _player->getOptionInfo(name);
-		table->item(row, 2)->setText(info.currentValue);
-		optValEdit->setText(info.currentValue);
+		table->item(row, 2)->setText(info.value);
+		optValEdit->setText(info.value);
 	});
 	pages->addWidget(p3);
 
@@ -2197,14 +2174,15 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 		cfg.mpv_cursor_hide_delay_ms = spCursorDelay->value();
 		cfg.mpv_fullscreen_show_controls_on_move = cbFsShowCtrl->isChecked();
 		cfg.mpv_hwdec = cmbHwdec->currentData().toString().toStdString();
-		cfg.mpv_volume = spVol->value();
 		cfg.mpv_custom_options = customOpts;
-		rt.updateConfig(cfg);
+		tsb::RuntimeSettings savedCfg{};
+		std::string saveErr;
+		rt.config().save_runtime(cfg, savedCfg, saveErr);
 		_player->setAutoPlayOnPlaylist(cfg.mpv_autoplay_on_playlist);
 		_player->setFastSeekKeyframes(cfg.mpv_fast_seek_keyframes);
-		_player->setHwdecMode(QString::fromStdString(cfg.mpv_hwdec));
-		_player->setVolume(cfg.mpv_volume);
-		_player->applyCustomMpvOptions();
+		_player->setHwdec(QString::fromStdString(cfg.mpv_hwdec));
+		_player->setVolume(spVol->value());
+		_player->applyCustomMpvOptions(cfg.mpv_custom_options);
 	}
 }
 
