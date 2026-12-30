@@ -3,6 +3,7 @@
 #include "telestream/tsb_runtime.hpp"
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
@@ -13,6 +14,7 @@
 #include <QtCore/QMetaObject>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTextStream>
+#include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtCore/QUrlQuery>
 
@@ -36,6 +38,8 @@ constexpr int kMpvEventNone = 0;
 constexpr int kMpvEventShutdown = 1;
 constexpr int kMpvEventLogMessage = 2;
 constexpr int kMpvEventEndFile = 7;
+constexpr int kMpvEventFileLoaded = 8;
+constexpr int kMpvEventPropertyChange = 22;
 
 struct MpvEventLogMessage {
 	const char *prefix;
@@ -43,8 +47,6 @@ struct MpvEventLogMessage {
 	const char *text;
 	int log_level;
 };
-constexpr int kMpvEventFileLoaded = 8;
-constexpr int kMpvEventPropertyChange = 22;
 
 struct MpvEvent {
 	int event_id;
@@ -74,15 +76,20 @@ constexpr uint64_t kObsVolume = 4;
 constexpr uint64_t kObsMute = 5;
 constexpr uint64_t kObsSpeed = 6;
 constexpr uint64_t kObsMediaTitle = 7;
-constexpr uint64_t kObsTrackList = 8;
-constexpr uint64_t kObsPlaylist = 9;
+constexpr uint64_t kObsTrackListCount = 8;
+constexpr uint64_t kObsPlaylistCount = 9;
 constexpr uint64_t kObsPlaylistPos = 10;
 constexpr uint64_t kObsPausedForCache = 11;
 constexpr uint64_t kObsAudioDelay = 12;
 constexpr uint64_t kObsSubDelay = 13;
-constexpr uint64_t kObsVideoParams = 14;
-constexpr uint64_t kObsChapterList = 15;
+constexpr uint64_t kObsVideoParamsW = 14;
+constexpr uint64_t kObsChapterListCount = 15;
 constexpr uint64_t kObsPath = 16;
+constexpr uint64_t kObsChapter = 17;
+constexpr uint64_t kObsAid = 18;
+constexpr uint64_t kObsSid = 19;
+constexpr uint64_t kObsVid = 20;
+constexpr uint64_t kObsCacheTime = 21;
 
 QString ResumeStorePath() {
 	const auto base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
@@ -122,6 +129,15 @@ QString EndFileReasonLabel(int reason) {
 	case 5: return u"redirect"_q;
 	default: return u"unknown"_q;
 	}
+}
+
+QString ExtractLeafFilename(const QString &urlOrPath) {
+	const QUrl u(urlOrPath);
+	const QString pathPart = (!u.scheme().isEmpty() && u.scheme() != u"file"_q && u.scheme().size() > 1)
+		? u.path()
+		: (u.isLocalFile() ? u.toLocalFile() : urlOrPath);
+	const QString leaf = QFileInfo(pathPart).fileName();
+	return leaf.isEmpty() ? urlOrPath : leaf;
 }
 
 } // namespace
@@ -228,6 +244,41 @@ bool SgMpvPlayer::isInitialized() const {
 	return _initialized.load();
 }
 
+QString SgMpvPlayer::sanitizeDisplayTitle(const QString &caption, const QString &fallbackUrlOrName) {
+	const QString leaf = fallbackUrlOrName.isEmpty() ? QString() : ExtractLeafFilename(fallbackUrlOrName);
+	const auto cleaned = ::TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+		caption.toUtf8().toStdString(),
+		leaf.toUtf8().toStdString());
+	return QString::fromUtf8(cleaned.data(), int(cleaned.size()));
+}
+
+void SgMpvPlayer::rememberSanitizedTitle(const QString &url, const QString &title) {
+	if (url.isEmpty() || title.isEmpty()) {
+		return;
+	}
+	_sanitizedTitlesByUrl.insert(url, title);
+	const auto key = sanitizeResumeKey(url);
+	if (!key.isEmpty()) {
+		_sanitizedTitlesByUrl.insert(key, title);
+	}
+}
+
+QString SgMpvPlayer::lookupSanitizedTitle(const QString &url) const {
+	if (url.isEmpty()) {
+		return QString();
+	}
+	auto it = _sanitizedTitlesByUrl.constFind(url);
+	if (it != _sanitizedTitlesByUrl.constEnd() && !it.value().isEmpty()) {
+		return it.value();
+	}
+	const auto key = sanitizeResumeKey(url);
+	it = _sanitizedTitlesByUrl.constFind(key);
+	if (it != _sanitizedTitlesByUrl.constEnd() && !it.value().isEmpty()) {
+		return it.value();
+	}
+	return QString();
+}
+
 bool SgMpvPlayer::loadLibrary() {
 	if (_api && _api->lib.isLoaded()) {
 		return true;
@@ -270,7 +321,6 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 		_vo = QString::fromUtf8(envVo);
 	}
 	if (_vo.isEmpty() || _vo == u"gpu-next"_q) {
-		// Default to vo=gpu + d3d11 for 100% reliable Win32 child HWND compositing
 		_vo = u"gpu"_q;
 	}
 	auto configureCtx = [&](mpv_handle *h, const QString &voChoice) {
@@ -285,18 +335,23 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 		setOptionStr("gpu-api", "d3d11");
 		setOptionStr("gpu-context", "d3d11");
 		setOptionStr("hwdec", _hwdec.toUtf8().constData());
-		setOptionStr("keep-open", "yes");
+		setOptionStr("keep-open", _autoAdvance ? "yes" : "always");
 		setOptionStr("idle", "yes");
 		setOptionStr("force-window", "yes");
 		setOptionStr("osc", "no");
-		setOptionStr("osd-bar", "no");
+		setOptionStr("osd-level", "1");
+		setOptionStr("osd-bar", "yes");
+		setOptionStr("osd-duration", "1600");
 		setOptionStr("input-default-bindings", "no");
 		setOptionStr("input-vo-keyboard", "no");
+		setOptionStr("input-cursor", "no");
+		setOptionStr("cursor-autohide", "no");
 		setOptionStr("volume-max", "200");
 		setOptionStr("cache", "yes");
-		setOptionStr("demuxer-max-bytes", "268435456");
+		setOptionStr("demuxer-max-bytes", "134217728");
 		setOptionStr("demuxer-max-back-bytes", "67108864");
-		setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5");
+		setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+		setOptionStr("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
 		setOptionStr("sub-auto", "fuzzy");
 		setOptionStr("slang", "en,eng,ja,jpn");
 		setOptionStr("alang", "ja,jpn,en,eng");
@@ -339,15 +394,20 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 	_api->observe_property(ctx, kObsMute, "mute", kMpvFormatFlag);
 	_api->observe_property(ctx, kObsSpeed, "speed", kMpvFormatDouble);
 	_api->observe_property(ctx, kObsMediaTitle, "media-title", kMpvFormatString);
-	_api->observe_property(ctx, kObsTrackList, "track-list", kMpvFormatString);
-	_api->observe_property(ctx, kObsPlaylist, "playlist", kMpvFormatString);
+	_api->observe_property(ctx, kObsTrackListCount, "track-list/count", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPlaylistCount, "playlist-count", kMpvFormatInt64);
 	_api->observe_property(ctx, kObsPlaylistPos, "playlist-pos", kMpvFormatInt64);
 	_api->observe_property(ctx, kObsPausedForCache, "paused-for-cache", kMpvFormatFlag);
 	_api->observe_property(ctx, kObsAudioDelay, "audio-delay", kMpvFormatDouble);
 	_api->observe_property(ctx, kObsSubDelay, "sub-delay", kMpvFormatDouble);
-	_api->observe_property(ctx, kObsVideoParams, "video-params", kMpvFormatString);
-	_api->observe_property(ctx, kObsChapterList, "chapter-list", kMpvFormatString);
+	_api->observe_property(ctx, kObsVideoParamsW, "video-params/w", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsChapterListCount, "chapter-list/count", kMpvFormatInt64);
 	_api->observe_property(ctx, kObsPath, "path", kMpvFormatString);
+	_api->observe_property(ctx, kObsChapter, "chapter", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsAid, "aid", kMpvFormatString);
+	_api->observe_property(ctx, kObsSid, "sid", kMpvFormatString);
+	_api->observe_property(ctx, kObsVid, "vid", kMpvFormatString);
+	_api->observe_property(ctx, kObsCacheTime, "demuxer-cache-time", kMpvFormatDouble);
 
 	applyShaderPresetInternal(_shaderPreset);
 	_initialized.store(true);
@@ -394,6 +454,37 @@ QString SgMpvPlayer::getPropertyStr(const char *name) const {
 	const auto out = QString::fromUtf8(raw);
 	_api->free(raw);
 	return out;
+}
+
+int64_t SgMpvPlayer::getPropertyInt(const char *name, int64_t fallback) const {
+	const auto s = getPropertyStr(name);
+	if (s.isEmpty()) {
+		return fallback;
+	}
+	bool ok = false;
+	const auto v = s.toLongLong(&ok);
+	return ok ? v : fallback;
+}
+
+double SgMpvPlayer::getPropertyDouble(const char *name, double fallback) const {
+	const auto s = getPropertyStr(name);
+	if (s.isEmpty()) {
+		return fallback;
+	}
+	bool ok = false;
+	const auto v = s.toDouble(&ok);
+	return (ok && std::isfinite(v)) ? v : fallback;
+}
+
+bool SgMpvPlayer::getPropertyBool(const char *name, bool fallback) const {
+	const auto s = getPropertyStr(name).trimmed().toLower();
+	if (s == u"yes"_q || s == u"true"_q || s == u"1"_q) {
+		return true;
+	}
+	if (s == u"no"_q || s == u"false"_q || s == u"0"_q) {
+		return false;
+	}
+	return fallback;
 }
 
 void SgMpvPlayer::commandAsync(const QStringList &args) {
@@ -508,6 +599,10 @@ void SgMpvPlayer::processEventLoop() {
 						_duration = val;
 						Q_EMIT durationChanged(val);
 						break;
+					case kObsCacheTime:
+						_cacheTime = val;
+						Q_EMIT cacheTimeChanged(val);
+						break;
 					case kObsVolume:
 						_volume = static_cast<int>(std::lround(val));
 						Q_EMIT volumeChanged(_volume);
@@ -549,34 +644,73 @@ void SgMpvPlayer::processEventLoop() {
 			} else if (prop->format == kMpvFormatInt64) {
 				const int64_t val = *static_cast<const int64_t*>(prop->data);
 				QMetaObject::invokeMethod(this, [this, ud, val] {
-					if (ud == kObsPlaylistPos) {
+					switch (ud) {
+					case kObsPlaylistPos:
 						_playlistPos = static_cast<int>(val);
-						refreshPlaylist();
+						if (_playlistPos >= 0 && _playlistPos < _playlist.size()) {
+							_currentUrl = _playlist[_playlistPos].url;
+							const auto knownTitle = lookupSanitizedTitle(_currentUrl);
+							_mediaTitle = !knownTitle.isEmpty() ? knownTitle : _playlist[_playlistPos].title;
+							Q_EMIT mediaTitleChanged(_mediaTitle);
+						}
+						if (!_loadingPlaylistBatch.load()) {
+							refreshPlaylist();
+						}
+						break;
+					case kObsPlaylistCount:
+						if (!_loadingPlaylistBatch.load()) {
+							refreshPlaylist();
+						}
+						break;
+					case kObsTrackListCount:
+						refreshTrackList();
+						break;
+					case kObsChapterListCount:
+						refreshChapters();
+						break;
+					case kObsChapter:
+						_currentChapter = static_cast<int>(val);
+						Q_EMIT chapterIndexChanged(_currentChapter);
+						break;
+					case kObsVideoParamsW:
+						refreshVideoInfoBadge();
+						break;
+					default:
+						break;
 					}
 				}, Qt::QueuedConnection);
 			} else if (prop->format == kMpvFormatString) {
 				const char *raw = *static_cast<const char* const*>(prop->data);
-				const auto str = raw ? QString::fromUtf8(raw) : QString();
-				QMetaObject::invokeMethod(this, [this, ud, str] {
+				const QString s = raw ? QString::fromUtf8(raw) : QString();
+				QMetaObject::invokeMethod(this, [this, ud, s] {
 					switch (ud) {
-					case kObsMediaTitle:
-						_mediaTitle = str;
-						Q_EMIT mediaTitleChanged(str);
+					case kObsMediaTitle: {
+						// Preserve sanitized caption if we have one for the active URL;
+						// otherwise sanitize mpv's media-title so raw uploaded filenames never leak.
+						const auto known = lookupSanitizedTitle(_currentUrl);
+						const auto resolved = !known.isEmpty()
+							? known
+							: (s.isEmpty() ? _mediaTitle : sanitizeDisplayTitle(s, _currentUrl));
+						if (!resolved.isEmpty() && resolved != _mediaTitle) {
+							_mediaTitle = resolved;
+							Q_EMIT mediaTitleChanged(_mediaTitle);
+						}
 						break;
+					}
 					case kObsPath:
-						_currentUrl = str;
+						if (!s.isEmpty()) {
+							_currentUrl = s;
+							const auto known = lookupSanitizedTitle(s);
+							if (!known.isEmpty() && known != _mediaTitle) {
+								_mediaTitle = known;
+								Q_EMIT mediaTitleChanged(_mediaTitle);
+							}
+						}
 						break;
-					case kObsTrackList:
+					case kObsAid:
+					case kObsSid:
+					case kObsVid:
 						refreshTrackList();
-						break;
-					case kObsPlaylist:
-						refreshPlaylist();
-						break;
-					case kObsChapterList:
-						refreshChapters();
-						break;
-					case kObsVideoParams:
-						refreshVideoInfoBadge();
 						break;
 					default:
 						break;
@@ -591,16 +725,19 @@ void SgMpvPlayer::openUrl(const QString &url, const QString &title, bool resumeI
 	if (url.isEmpty()) {
 		return;
 	}
+	const QString cleanTitle = sanitizeDisplayTitle(title, url);
+	rememberSanitizedTitle(url, cleanTitle);
+
 	_currentUrl = url;
 	_pendingResumeSec = (resumeIfSaved && _rememberPosition) ? loadResumePosition(url) : 0.0;
 	_lastSavedResumeSec = 0.0;
-	if (!title.isEmpty()) {
-		_mediaTitle = title;
-		Q_EMIT mediaTitleChanged(title);
-	}
-	_playlist = { MpvPlaylistItem{ url, title.isEmpty() ? QFileInfo(QUrl(url).path()).fileName() : title, true, true } };
+	_mediaTitle = cleanTitle;
+	Q_EMIT mediaTitleChanged(cleanTitle);
+
+	_playlist = { MpvPlaylistItem{ url, cleanTitle, true, true } };
 	_playlistPos = 0;
 	Q_EMIT playlistChanged(_playlist, 0);
+
 	if (_initialized.load()) {
 		commandAsync({ u"loadfile"_q, url, u"replace"_q });
 		setPaused(false);
@@ -622,6 +759,7 @@ void SgMpvPlayer::openPlaylistUrl(const QString &playlistUrlOrLocalPath, bool au
 	if (_initialized.load()) {
 		commandAsync({ u"loadlist"_q, playlistUrlOrLocalPath, u"replace"_q });
 		setPaused(!autoPlay);
+		QTimer::singleShot(450, this, [this] { refreshPlaylist(); });
 	}
 }
 
@@ -629,22 +767,44 @@ void SgMpvPlayer::openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, i
 	if (entries.isEmpty()) {
 		return;
 	}
-	_playlist = entries;
-	const int idx = std::clamp(startIndex, 0, int(entries.size()) - 1);
-	for (int i = 0; i < _playlist.size(); ++i) {
-		_playlist[i].current = (i == idx);
-		_playlist[i].playing = (i == idx);
+	QVector<MpvPlaylistItem> sanitized;
+	sanitized.reserve(entries.size());
+	for (const auto &rawItem : entries) {
+		if (rawItem.url.trimmed().isEmpty()) {
+			continue;
+		}
+		MpvPlaylistItem item = rawItem;
+		item.title = sanitizeDisplayTitle(rawItem.title, rawItem.url);
+		rememberSanitizedTitle(item.url, item.title);
+		sanitized.append(item);
 	}
+	if (sanitized.isEmpty()) {
+		return;
+	}
+
+	const int idx = std::clamp(startIndex, 0, int(sanitized.size()) - 1);
+	for (int i = 0; i < sanitized.size(); ++i) {
+		sanitized[i].current = (i == idx);
+		sanitized[i].playing = (i == idx);
+	}
+	_playlist = sanitized;
 	_playlistPos = idx;
 	_currentUrl = _playlist[idx].url;
 	_mediaTitle = _playlist[idx].title;
 	Q_EMIT mediaTitleChanged(_mediaTitle);
 	Q_EMIT playlistChanged(_playlist, idx);
 
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV", "Loading playlist batch (" + std::to_string(_playlist.size())
+		+ " items, start=" + std::to_string(idx) + ")");
+
 	if (!_initialized.load()) {
 		return;
 	}
+	_loadingPlaylistBatch.store(true);
 	_pendingResumeSec = _rememberPosition ? loadResumePosition(_playlist[idx].url) : 0.0;
+
+	// Queue item[idx] as replace, then append all remaining items in exact order.
 	commandAsync({ u"loadfile"_q, _playlist[idx].url, u"replace"_q });
 	for (int i = 0; i < _playlist.size(); ++i) {
 		if (i == idx) {
@@ -653,17 +813,31 @@ void SgMpvPlayer::openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, i
 		commandAsync({ u"loadfile"_q, _playlist[i].url, u"append"_q });
 	}
 	if (idx > 0) {
-		// Ensure exact order by moving the start item back into its original index.
 		commandAsync({ u"playlist-move"_q, u"0"_q, QString::number(idx + 1) });
 	}
 	setPaused(false);
+
+	// Release batch guard once mpv has processed all queued append commands.
+	QTimer::singleShot(450, this, [this] {
+		_loadingPlaylistBatch.store(false);
+		refreshPlaylist();
+	});
 }
 
 void SgMpvPlayer::playlistAdd(const QString &url, const QString &title, bool appendPlay) {
 	if (url.isEmpty()) {
 		return;
 	}
-	_playlist.append(MpvPlaylistItem{ url, title.isEmpty() ? QFileInfo(QUrl(url).path()).fileName() : title, false, false });
+	const QString cleanTitle = sanitizeDisplayTitle(title, url);
+	rememberSanitizedTitle(url, cleanTitle);
+	const bool wasEmpty = _playlist.isEmpty();
+	_playlist.append(MpvPlaylistItem{ url, cleanTitle, wasEmpty && appendPlay, wasEmpty && appendPlay });
+	if (wasEmpty && appendPlay) {
+		_playlistPos = 0;
+		_currentUrl = url;
+		_mediaTitle = cleanTitle;
+		Q_EMIT mediaTitleChanged(_mediaTitle);
+	}
 	Q_EMIT playlistChanged(_playlist, _playlistPos);
 	if (_initialized.load()) {
 		commandAsync({ u"loadfile"_q, url, appendPlay ? u"append-play"_q : u"append"_q });
@@ -675,6 +849,13 @@ void SgMpvPlayer::playlistRemove(int index) {
 		return;
 	}
 	_playlist.removeAt(index);
+	if (_playlist.isEmpty()) {
+		_playlistPos = -1;
+	} else if (index < _playlistPos) {
+		--_playlistPos;
+	} else if (index == _playlistPos) {
+		_playlistPos = std::min(_playlistPos, int(_playlist.size()) - 1);
+	}
 	if (_initialized.load()) {
 		commandAsync({ u"playlist-remove"_q, QString::number(index) });
 	}
@@ -689,6 +870,13 @@ void SgMpvPlayer::playlistMove(int fromIndex, int toIndex) {
 	}
 	const auto item = _playlist.takeAt(fromIndex);
 	_playlist.insert(toIndex, item);
+	if (_playlistPos == fromIndex) {
+		_playlistPos = toIndex;
+	} else if (fromIndex < _playlistPos && toIndex >= _playlistPos) {
+		--_playlistPos;
+	} else if (fromIndex > _playlistPos && toIndex <= _playlistPos) {
+		++_playlistPos;
+	}
 	if (_initialized.load()) {
 		const int mpvTarget = (toIndex > fromIndex) ? (toIndex + 1) : toIndex;
 		commandAsync({ u"playlist-move"_q, QString::number(fromIndex), QString::number(mpvTarget) });
@@ -703,6 +891,10 @@ void SgMpvPlayer::playlistPlayIndex(int index) {
 	_playlistPos = index;
 	_currentUrl = _playlist[index].url;
 	_mediaTitle = _playlist[index].title;
+	for (int i = 0; i < _playlist.size(); ++i) {
+		_playlist[i].current = (i == index);
+		_playlist[i].playing = (i == index);
+	}
 	Q_EMIT mediaTitleChanged(_mediaTitle);
 	if (_initialized.load()) {
 		setPropertyStr("playlist-pos", QString::number(index));
@@ -736,6 +928,7 @@ void SgMpvPlayer::setShuffle(bool enabled) {
 	_shuffle = enabled;
 	if (_initialized.load()) {
 		commandAsync({ enabled ? u"playlist-shuffle"_q : u"playlist-unshuffle"_q });
+		QTimer::singleShot(150, this, [this] { refreshPlaylist(); });
 	}
 }
 
@@ -776,11 +969,20 @@ void SgMpvPlayer::stop() {
 	if (_initialized.load()) {
 		commandAsync({ u"stop"_q });
 	}
+	_paused = true;
+	_position = 0.0;
+	Q_EMIT pauseChanged(true);
+	Q_EMIT positionChanged(0.0);
 }
 
 void SgMpvPlayer::seekAbsolute(double seconds) {
+	const double clamped = (_duration > 0.0)
+		? std::clamp(seconds, 0.0, _duration)
+		: std::max(0.0, seconds);
+	_position = clamped;
+	Q_EMIT positionChanged(clamped);
 	if (_initialized.load()) {
-		commandAsync({ u"seek"_q, QString::number(std::max(0.0, seconds), 'f', 2), u"absolute"_q });
+		commandAsync({ u"seek"_q, QString::number(clamped, 'f', 2), u"absolute+exact"_q });
 	}
 }
 
@@ -807,6 +1009,7 @@ void SgMpvPlayer::setSpeed(double speed) {
 	_speed = clamped;
 	if (_initialized.load()) {
 		setPropertyStr("speed", QString::number(clamped, 'f', 2));
+		showOsdMessage(QString("Speed: %1x").arg(clamped, 0, 'f', 2));
 	}
 	Q_EMIT speedChanged(clamped);
 }
@@ -816,6 +1019,7 @@ void SgMpvPlayer::setVolume(int volumePercent) {
 	_volume = clamped;
 	if (_initialized.load()) {
 		setPropertyStr("volume", QString::number(clamped));
+		showOsdMessage(QString("Volume: %1%").arg(clamped), 1000);
 	}
 	Q_EMIT volumeChanged(clamped);
 }
@@ -824,37 +1028,54 @@ void SgMpvPlayer::setMute(bool muted) {
 	_muted = muted;
 	if (_initialized.load()) {
 		setPropertyStr("mute", muted ? u"yes"_q : u"no"_q);
+		showOsdMessage(muted ? u"Muted"_q : u"Unmuted"_q, 1000);
 	}
 	Q_EMIT muteChanged(muted);
+}
+
+void SgMpvPlayer::setVideoTrack(int64_t trackId) {
+	if (_initialized.load()) {
+		setPropertyStr("vid", trackId <= 0 ? u"no"_q : QString::number(trackId));
+		showOsdMessage(trackId <= 0 ? u"Video: Off"_q : QString("Video Track #%1").arg(trackId));
+		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
+	}
 }
 
 void SgMpvPlayer::setAudioTrack(int64_t trackId) {
 	if (_initialized.load()) {
 		setPropertyStr("aid", trackId <= 0 ? u"no"_q : QString::number(trackId));
+		showOsdMessage(trackId <= 0 ? u"Audio: Off"_q : QString("Audio Track #%1").arg(trackId));
+		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
 	}
 }
 
 void SgMpvPlayer::setSubtitleTrack(int64_t trackId) {
 	if (_initialized.load()) {
 		setPropertyStr("sid", trackId <= 0 ? u"no"_q : QString::number(trackId));
+		showOsdMessage(trackId <= 0 ? u"Subtitles: Off"_q : QString("Subtitle Track #%1").arg(trackId));
+		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
 	}
 }
 
 void SgMpvPlayer::loadExternalSubtitle(const QString &filePath) {
 	if (_initialized.load() && !filePath.isEmpty()) {
 		commandAsync({ u"sub-add"_q, filePath, u"select"_q });
+		showOsdMessage(u"Loaded subtitle: "_q + QFileInfo(filePath).fileName());
+		QTimer::singleShot(200, this, [this] { refreshTrackList(); });
 	}
 }
 
 void SgMpvPlayer::cycleAudioTrack() {
 	if (_initialized.load()) {
 		commandAsync({ u"cycle"_q, u"audio"_q });
+		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
 	}
 }
 
 void SgMpvPlayer::cycleSubtitleTrack() {
 	if (_initialized.load()) {
 		commandAsync({ u"cycle"_q, u"sub"_q });
+		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
 	}
 }
 
@@ -862,6 +1083,7 @@ void SgMpvPlayer::setAudioDelay(double seconds) {
 	_audioDelay = seconds;
 	if (_initialized.load()) {
 		setPropertyStr("audio-delay", QString::number(seconds, 'f', 3));
+		showOsdMessage(QString("Audio Delay: %1 ms").arg(int(std::lround(seconds * 1000.0))));
 	}
 }
 
@@ -869,6 +1091,54 @@ void SgMpvPlayer::setSubDelay(double seconds) {
 	_subDelay = seconds;
 	if (_initialized.load()) {
 		setPropertyStr("sub-delay", QString::number(seconds, 'f', 3));
+		showOsdMessage(QString("Subtitle Delay: %1 ms").arg(int(std::lround(seconds * 1000.0))));
+	}
+}
+
+void SgMpvPlayer::setSubScale(double scale) {
+	const double clamped = std::clamp(scale, 0.3, 3.0);
+	_subScale = clamped;
+	if (_initialized.load()) {
+		setPropertyStr("sub-scale", QString::number(clamped, 'f', 2));
+		showOsdMessage(QString("Subtitle Scale: %1%").arg(int(std::lround(clamped * 100.0))));
+	}
+}
+
+void SgMpvPlayer::setChapter(int chapterIndex) {
+	if (!_initialized.load() || _chapters.isEmpty()) {
+		return;
+	}
+	const int clamped = std::clamp(chapterIndex, 0, int(_chapters.size()) - 1);
+	_currentChapter = clamped;
+	setPropertyStr("chapter", QString::number(clamped));
+	showOsdMessage(QString("Chapter %1/%2: %3")
+		.arg(clamped + 1)
+		.arg(_chapters.size())
+		.arg(_chapters[clamped].title.isEmpty() ? QString("Chapter %1").arg(clamped + 1) : _chapters[clamped].title));
+	Q_EMIT chapterIndexChanged(clamped);
+}
+
+void SgMpvPlayer::nextChapter() {
+	if (!_initialized.load()) {
+		return;
+	}
+	if (!_chapters.isEmpty()) {
+		const int nextIdx = std::min(int(_chapters.size()) - 1, std::max(0, _currentChapter + 1));
+		setChapter(nextIdx);
+	} else {
+		commandAsync({ u"add"_q, u"chapter"_q, u"1"_q });
+	}
+}
+
+void SgMpvPlayer::prevChapter() {
+	if (!_initialized.load()) {
+		return;
+	}
+	if (!_chapters.isEmpty()) {
+		const int prevIdx = std::max(0, _currentChapter - 1);
+		setChapter(prevIdx);
+	} else {
+		commandAsync({ u"add"_q, u"chapter"_q, u"-1"_q });
 	}
 }
 
@@ -877,11 +1147,13 @@ void SgMpvPlayer::toggleABLoop() {
 		_abLoopA = _position;
 		if (_initialized.load()) {
 			setPropertyStr("ab-loop-a", QString::number(_abLoopA, 'f', 2));
+			showOsdMessage(QString("A-B Loop: Set A (%1s)").arg(_abLoopA, 0, 'f', 1));
 		}
 	} else if (_abLoopB < 0.0) {
 		_abLoopB = std::max(_position, _abLoopA + 0.5);
 		if (_initialized.load()) {
 			setPropertyStr("ab-loop-b", QString::number(_abLoopB, 'f', 2));
+			showOsdMessage(QString("A-B Loop: Active (%1s - %2s)").arg(_abLoopA, 0, 'f', 1).arg(_abLoopB, 0, 'f', 1));
 		}
 	} else {
 		clearABLoop();
@@ -896,8 +1168,111 @@ void SgMpvPlayer::clearABLoop() {
 	if (_initialized.load()) {
 		setPropertyStr("ab-loop-a", u"no"_q);
 		setPropertyStr("ab-loop-b", u"no"_q);
+		showOsdMessage(u"A-B Loop: Cleared"_q);
 	}
 	Q_EMIT abLoopChanged(-1.0, -1.0);
+}
+
+void SgMpvPlayer::setAspectRatio(const QString &aspectRatio) {
+	_aspectRatio = aspectRatio;
+	if (!_initialized.load()) {
+		return;
+	}
+	if (aspectRatio == u"auto"_q || aspectRatio.isEmpty()) {
+		setPropertyStr("video-aspect-override", u"-1"_q);
+		setPropertyStr("keepaspect", u"yes"_q);
+		showOsdMessage(u"Aspect Ratio: Auto"_q);
+	} else if (aspectRatio == u"stretch"_q) {
+		setPropertyStr("video-aspect-override", u"-1"_q);
+		setPropertyStr("keepaspect", u"no"_q);
+		showOsdMessage(u"Aspect Ratio: Stretch to Window"_q);
+	} else {
+		setPropertyStr("keepaspect", u"yes"_q);
+		setPropertyStr("video-aspect-override", aspectRatio);
+		showOsdMessage(u"Aspect Ratio: "_q + aspectRatio);
+	}
+}
+
+void SgMpvPlayer::setVideoZoom(double log2Zoom) {
+	_videoZoom = std::clamp(log2Zoom, -1.0, 2.0);
+	if (_initialized.load()) {
+		setPropertyStr("video-zoom", QString::number(_videoZoom, 'f', 3));
+		const int pct = int(std::lround(std::pow(2.0, _videoZoom) * 100.0));
+		showOsdMessage(QString("Zoom: %1%").arg(pct));
+	}
+}
+
+void SgMpvPlayer::setVideoRotate(int degrees) {
+	const int norm = ((degrees % 360) + 360) % 360;
+	_videoRotate = norm;
+	if (_initialized.load()) {
+		setPropertyStr("video-rotate", QString::number(norm));
+		showOsdMessage(QString("Rotate: %1 deg").arg(norm));
+	}
+}
+
+void SgMpvPlayer::setDeinterlace(bool enabled) {
+	_deinterlace = enabled;
+	if (_initialized.load()) {
+		setPropertyStr("deinterlace", enabled ? u"yes"_q : u"no"_q);
+		showOsdMessage(enabled ? u"Deinterlace: On"_q : u"Deinterlace: Off"_q);
+	}
+}
+
+void SgMpvPlayer::takeScreenshot(const QString &destPath) {
+	if (!_initialized.load()) {
+		return;
+	}
+	QString outPath = destPath;
+	if (outPath.isEmpty()) {
+		const auto picDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+		const auto sgDir = QDir(picDir.isEmpty() ? QDir::homePath() : picDir).filePath(u"Somethinggram Screenshots"_q);
+		QDir().mkpath(sgDir);
+		const auto ts = QDateTime::currentDateTime().toString(u"yyyyMMdd_HHmmss"_q);
+		outPath = QDir(sgDir).filePath(QString("Somethinggram_%1.png").arg(ts));
+	}
+	commandAsync({ u"screenshot-to-file"_q, outPath, u"subtitles"_q });
+	showOsdMessage(u"Screenshot saved: "_q + QFileInfo(outPath).fileName(), 2200);
+}
+
+void SgMpvPlayer::showOsdMessage(const QString &text, int durationMs) {
+	if (_initialized.load() && !text.isEmpty()) {
+		commandAsync({ u"show-text"_q, text, QString::number(std::max(300, durationMs)) });
+	}
+}
+
+void SgMpvPlayer::toggleStatsOverlay() {
+	if (_initialized.load()) {
+		commandAsync({ u"script-binding"_q, u"stats/display-stats-toggle"_q });
+	}
+}
+
+QString SgMpvPlayer::getMediaInfoSummary() const {
+	QStringList lines;
+	lines << QString("Title: %1").arg(_mediaTitle.isEmpty() ? u"(none)"_q : _mediaTitle);
+	lines << QString("Source: %1").arg(sanitizeResumeKey(_currentUrl));
+	if (_initialized.load()) {
+		const auto fmt = getPropertyStr("file-format");
+		const auto vcodec = getPropertyStr("video-codec");
+		const auto acodec = getPropertyStr("audio-codec");
+		const auto w = getPropertyInt("video-params/w");
+		const auto h = getPropertyInt("video-params/h");
+		const auto fps = getPropertyDouble("container-fps");
+		const auto hwCur = getPropertyStr("hwdec-current");
+		const auto voCur = getPropertyStr("current-vo");
+		const auto sr = getPropertyInt("audio-params/samplerate");
+		const auto ch = getPropertyStr("audio-params/channels");
+		if (!fmt.isEmpty()) lines << QString("Container: %1").arg(fmt);
+		if (w > 0 && h > 0) lines << QString("Resolution: %1 x %2 @ %3 fps").arg(w).arg(h).arg(fps, 0, 'f', 2);
+		if (!vcodec.isEmpty()) lines << QString("Video Codec: %1").arg(vcodec);
+		if (!voCur.isEmpty() || !hwCur.isEmpty()) lines << QString("Renderer / HWDec: %1 / %2").arg(voCur.isEmpty() ? _vo : voCur, hwCur.isEmpty() ? u"software"_q : hwCur);
+		if (!acodec.isEmpty()) lines << QString("Audio Codec: %1 (%2 Hz, %3)").arg(acodec).arg(sr).arg(ch);
+	}
+	lines << QString("Tracks: %1 Video, %2 Audio, %3 Subtitles")
+		.arg(_videoTracks.size()).arg(_audioTracks.size()).arg(_subtitleTracks.size());
+	lines << QString("Chapters: %1").arg(_chapters.size());
+	lines << QString("Playlist: %1 item(s) (active #%2)").arg(_playlist.size()).arg(_playlistPos + 1);
+	return lines.join(QLatin1Char('\n'));
 }
 
 void SgMpvPlayer::setVo(const QString &vo) {
@@ -911,6 +1286,7 @@ void SgMpvPlayer::setHwdec(const QString &hwdec) {
 	_hwdec = hwdec;
 	if (_initialized.load()) {
 		setPropertyStr("hwdec", hwdec);
+		showOsdMessage(u"Hardware Decode: "_q + hwdec);
 	}
 }
 
@@ -919,6 +1295,7 @@ void SgMpvPlayer::setHdrToneMapping(bool enabled) {
 	if (_initialized.load()) {
 		setPropertyStr("tone-mapping", enabled ? u"auto"_q : u"clip"_q);
 		setPropertyStr("target-colorspace-hint", enabled ? u"yes"_q : u"no"_q);
+		showOsdMessage(enabled ? u"HDR Tone-Mapping: On"_q : u"HDR Tone-Mapping: Off"_q);
 	}
 }
 
@@ -926,6 +1303,7 @@ void SgMpvPlayer::setShaderPreset(const QString &preset) {
 	_shaderPreset = preset;
 	if (_initialized.load()) {
 		applyShaderPresetInternal(preset);
+		showOsdMessage(u"Shader Preset: "_q + preset);
 	}
 }
 
@@ -937,7 +1315,7 @@ void SgMpvPlayer::applyShaderPresetInternal(const QString &preset) {
 	}
 	setPropertyStr("deband", u"no"_q);
 	const auto shadersDir = QDir(QCoreApplication::applicationDirPath()).filePath(u"shaders"_q);
-	if (preset == u"anime4k-fast"_q && QFileInfo::exists(QDir(shadersDir).filePath(u"Anime4K_Clamp_Highlights.glsl"_q))) {
+	if (preset == u"anime4k-fast"_q && QFileInfo::exists(QDir(shadersDir).filePath(u"Anime4K_Restore_CNN_M.glsl"_q))) {
 		setPropertyStr("glsl-shaders", QDir(shadersDir).filePath(u"Anime4K_Restore_CNN_M.glsl"_q));
 	} else if (preset == u"anime4k-hq"_q && QFileInfo::exists(QDir(shadersDir).filePath(u"Anime4K_Upscale_CNN_x2_VL.glsl"_q))) {
 		setPropertyStr("glsl-shaders", QDir(shadersDir).filePath(u"Anime4K_Upscale_CNN_x2_VL.glsl"_q));
@@ -949,7 +1327,7 @@ void SgMpvPlayer::applyShaderPresetInternal(const QString &preset) {
 void SgMpvPlayer::setAutoAdvance(bool enabled) {
 	_autoAdvance = enabled;
 	if (_initialized.load()) {
-		setPropertyStr("keep-open", enabled ? u"no"_q : u"yes"_q);
+		setPropertyStr("keep-open", enabled ? u"yes"_q : u"always"_q);
 	}
 }
 
@@ -958,65 +1336,75 @@ void SgMpvPlayer::setRememberPosition(bool enabled) {
 }
 
 void SgMpvPlayer::refreshTrackList() {
-	const auto jsonStr = getPropertyStr("track-list");
-	if (jsonStr.isEmpty()) {
+	if (!_initialized.load()) {
 		return;
 	}
-	const auto doc = QJsonDocument::fromJson(jsonStr.toUtf8());
-	if (!doc.isArray()) {
-		return;
-	}
+	const int count = static_cast<int>(getPropertyInt("track-list/count", 0));
+	QVector<MpvTrack> video;
 	QVector<MpvTrack> audio;
 	QVector<MpvTrack> subs;
-	for (const auto &v : doc.array()) {
-		const auto o = v.toObject();
+	for (int i = 0; i < count; ++i) {
+		const QByteArray pfx = QString("track-list/%1/").arg(i).toUtf8();
 		MpvTrack t;
-		t.id = o.value(u"id"_q).toInteger();
-		t.type = o.value(u"type"_q).toString();
-		t.title = o.value(u"title"_q).toString();
-		t.lang = o.value(u"lang"_q).toString();
-		t.codec = o.value(u"codec"_q).toString();
-		t.selected = o.value(u"selected"_q).toBool();
-		t.external = o.value(u"external"_q).toBool();
-		if (t.type == u"audio"_q) {
+		t.id = getPropertyInt((pfx + "id").constData(), 0);
+		t.type = getPropertyStr((pfx + "type").constData());
+		t.title = getPropertyStr((pfx + "title").constData());
+		t.lang = getPropertyStr((pfx + "lang").constData());
+		t.codec = getPropertyStr((pfx + "codec").constData());
+		t.width = static_cast<int>(getPropertyInt((pfx + "demux-w").constData(), 0));
+		t.height = static_cast<int>(getPropertyInt((pfx + "demux-h").constData(), 0));
+		t.channels = static_cast<int>(getPropertyInt((pfx + "demux-channel-count").constData(), 0));
+		t.selected = getPropertyBool((pfx + "selected").constData(), false);
+		t.external = getPropertyBool((pfx + "external").constData(), false);
+		if (t.type == u"video"_q) {
+			video.append(t);
+		} else if (t.type == u"audio"_q) {
 			audio.append(t);
 		} else if (t.type == u"sub"_q) {
 			subs.append(t);
 		}
 	}
+	_videoTracks = video;
 	_audioTracks = audio;
 	_subtitleTracks = subs;
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV", "Tracks refreshed: video=" + std::to_string(video.size())
+		+ ", audio=" + std::to_string(audio.size())
+		+ ", sub=" + std::to_string(subs.size()));
+	Q_EMIT videoTracksChanged(video);
 	Q_EMIT tracksChanged(audio, subs);
 }
 
 void SgMpvPlayer::refreshPlaylist() {
-	const auto jsonStr = getPropertyStr("playlist");
-	if (jsonStr.isEmpty()) {
+	if (!_initialized.load() || _loadingPlaylistBatch.load()) {
 		return;
 	}
-	const auto doc = QJsonDocument::fromJson(jsonStr.toUtf8());
-	if (!doc.isArray()) {
+	const int count = static_cast<int>(getPropertyInt("playlist/count", 0));
+	if (count <= 0) {
 		return;
 	}
 	QVector<MpvPlaylistItem> items;
-	int curIdx = -1;
-	int idx = 0;
-	for (const auto &v : doc.array()) {
-		const auto o = v.toObject();
+	items.reserve(count);
+	int curIdx = static_cast<int>(getPropertyInt("playlist-pos", -1));
+	for (int i = 0; i < count; ++i) {
+		const QByteArray pfx = QString("playlist/%1/").arg(i).toUtf8();
 		MpvPlaylistItem item;
-		item.url = o.value(u"filename"_q).toString();
-		item.title = o.value(u"title"_q).toString();
-		if (item.title.isEmpty()) {
-			const auto base = QFileInfo(QUrl(item.url).path()).fileName();
-			item.title = base.isEmpty() ? item.url : base;
+		item.url = getPropertyStr((pfx + "filename").constData());
+		const QString mpvTitle = getPropertyStr((pfx + "title").constData());
+		const QString known = lookupSanitizedTitle(item.url);
+		if (!known.isEmpty()) {
+			item.title = known;
+		} else if (!mpvTitle.isEmpty()) {
+			item.title = sanitizeDisplayTitle(mpvTitle, item.url);
+		} else {
+			item.title = sanitizeDisplayTitle(QString(), item.url);
 		}
-		item.current = o.value(u"current"_q).toBool();
-		item.playing = o.value(u"playing"_q).toBool();
+		item.current = getPropertyBool((pfx + "current").constData(), i == curIdx);
+		item.playing = getPropertyBool((pfx + "playing").constData(), i == curIdx);
 		if (item.current) {
-			curIdx = idx;
+			curIdx = i;
 		}
 		items.append(item);
-		++idx;
 	}
 	if (!items.isEmpty()) {
 		_playlist = items;
@@ -1026,41 +1414,45 @@ void SgMpvPlayer::refreshPlaylist() {
 }
 
 void SgMpvPlayer::refreshChapters() {
-	const auto jsonStr = getPropertyStr("chapter-list");
-	if (jsonStr.isEmpty()) {
+	if (!_initialized.load()) {
 		return;
 	}
-	const auto doc = QJsonDocument::fromJson(jsonStr.toUtf8());
-	if (!doc.isArray()) {
-		return;
-	}
+	const int count = static_cast<int>(getPropertyInt("chapter-list/count", 0));
 	QVector<MpvChapter> chs;
-	int i = 0;
-	for (const auto &v : doc.array()) {
-		const auto o = v.toObject();
+	chs.reserve(count);
+	for (int i = 0; i < count; ++i) {
+		const QByteArray pfx = QString("chapter-list/%1/").arg(i).toUtf8();
 		MpvChapter ch;
-		ch.index = i++;
-		ch.title = o.value(u"title"_q).toString();
-		ch.timeSec = o.value(u"time"_q).toDouble();
+		ch.index = i;
+		ch.title = getPropertyStr((pfx + "title").constData());
+		if (ch.title.isEmpty()) {
+			ch.title = QString("Chapter %1").arg(i + 1);
+		}
+		ch.timeSec = getPropertyDouble((pfx + "time").constData(), 0.0);
 		chs.append(ch);
 	}
 	_chapters = chs;
+	_currentChapter = static_cast<int>(getPropertyInt("chapter", chs.isEmpty() ? -1 : 0));
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV", "Chapters refreshed: count=" + std::to_string(chs.size())
+		+ ", active=" + std::to_string(_currentChapter));
 	Q_EMIT chaptersChanged(chs);
+	Q_EMIT chapterIndexChanged(_currentChapter);
 }
 
 void SgMpvPlayer::refreshVideoInfoBadge() {
-	const auto jsonStr = getPropertyStr("video-params");
-	if (jsonStr.isEmpty()) {
+	if (!_initialized.load()) {
 		return;
 	}
-	const auto o = QJsonDocument::fromJson(jsonStr.toUtf8()).object();
-	const int w = o.value(u"w"_q).toInt();
-	const int h = o.value(u"h"_q).toInt();
-	const auto prim = o.value(u"primaries"_q).toString();
+	const int w = static_cast<int>(getPropertyInt("video-params/w", 0));
+	const int h = static_cast<int>(getPropertyInt("video-params/h", 0));
+	const auto prim = getPropertyStr("video-params/primaries");
 	const auto codec = getPropertyStr("video-codec").split(QLatin1Char(' ')).value(0).toUpper();
+	const auto acodec = getPropertyStr("audio-codec-name").toUpper();
 	QStringList parts;
 	if (w > 0 && h > 0) parts.append(QString("%1x%2").arg(w).arg(h));
 	if (!codec.isEmpty()) parts.append(codec);
+	if (!acodec.isEmpty()) parts.append(acodec);
 	if (prim.contains(u"2020"_q)) parts.append(u"HDR"_q);
 	_videoInfoBadge = parts.join(u" · "_q);
 	Q_EMIT videoInfoChanged(_videoInfoBadge);
@@ -1145,9 +1537,7 @@ QVector<MpvPlaylistItem> SgMpvPlayer::parseM3uFileOrText(const QString &pathOrTe
 		}
 		MpvPlaylistItem item;
 		item.url = line;
-		item.title = pendingTitle.isEmpty()
-			? QFileInfo(QUrl(line).path()).fileName()
-			: pendingTitle;
+		item.title = sanitizeDisplayTitle(pendingTitle, line);
 		if (item.title.isEmpty()) {
 			item.title = QString("Item %1").arg(out.size() + 1);
 		}
