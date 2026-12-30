@@ -104,6 +104,7 @@ private:
 	bool _seeking = false;
 	bool _alwaysOnTop = false;
 	bool _isCustomFullscreen = false;
+	QPoint _lastFullscreenCursorPos;
 	bool _preFsMaximized = false;
 	bool _preFsPlaylistVisible = false;
 	bool _win32CursorHidden = false;
