@@ -41,7 +41,9 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
 #include <QtCore/QString>
-#include <QtCore/QTimer>
+#include "base/call_delayed.h"
+#include "base/timer.h"
+#include "crl/crl_on_main.h"
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
@@ -1571,7 +1573,7 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 	// v5.6.1 (#96): Wire Split-NIC local SOCKS5 adapter relays directly into Core::App() MTProto proxy
 	::TeleStream::TeleStreamRuntime::instance().setProxyApplyCallback(
 		[appPtr = app.get()](bool enabled, uint16_t port, const std::string &ifaceName) {
-			QMetaObject::invokeMethod(appPtr, [enabled, port, ifaceName] {
+			crl::on_main(appPtr, [enabled, port, ifaceName] {
 				if (enabled && port != 0) {
 					MTP::ProxyData proxy;
 					proxy.type = MTP::ProxyData::Type::Socks5;
@@ -1590,10 +1592,10 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 							"Cleared local Split-NIC SOCKS5 relay from Core::App() (restored System proxy).");
 					}
 				}
-			}, Qt::QueuedConnection);
+			});
 		});
 	// v5.7.2 (#107): Re-assert active Split-NIC SOCKS5 relay after Core::App() finishes loading saved proxy settings
-	QTimer::singleShot(3500, app.get(), [] {
+	base::call_delayed(3500, app.get(), [] {
 		const uint16_t activePort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
 		if (activePort != 0) {
 			MTP::ProxyData proxy;
@@ -1609,25 +1611,25 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 	});
 	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()
 		|| ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().offline_gui_test_mode) {
-		QTimer::singleShot(1200, app.get(), [] {
+		base::call_delayed(1200, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
 				StartLbbdsaPseudoSession(window);
 			}
 		});
 		const QString lbbdsaPlaylist = qEnvironmentVariable("SOMETHINGGRAM_LBBDSA_OPEN_PLAYLIST").trimmed();
 		if (!lbbdsaPlaylist.isEmpty()) {
-			QTimer::singleShot(2800, app.get(), [lbbdsaPlaylist] {
+			base::call_delayed(2800, app.get(), [lbbdsaPlaylist] {
 				OpenPlaylistInInternalPlayer(lbbdsaPlaylist, u"LBBDSA Live Playlist"_q);
 			});
 		}
 	} else if (::TeleStream::TeleStreamRuntime::instance().lbbdsaUiHarnessMode()) {
-		QTimer::singleShot(1400, app.get(), [] {
+		base::call_delayed(1400, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
 				ShowLoggedInUiHarnessBox(window);
 			}
 		});
 	} else if (::TeleStream::TeleStreamRuntime::instance().showPanelOnStart()) {
-		QTimer::singleShot(1200, app.get(), [] {
+		base::call_delayed(1200, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
 				if (const auto session = window->sessionController()) {
 					session->showSettings(TeleStreamId());
@@ -1680,10 +1682,8 @@ public:
 		_prevUpBytes = _snap.upload.bytes_tx + _snap.download.bytes_tx;
 		_prevDlBytes = _snap.download.bytes_rx + _snap.upload.bytes_rx;
 
-		_timer = new QTimer(this);
-		_timer->setInterval(500);
-		connect(_timer, &QTimer::timeout, this, [=] { sampleNow(); });
-		_timer->start();
+		_timer.setCallback([=] { sampleNow(); });
+		_timer.callEach(500);
 	}
 
 	void refreshImmediately() {
@@ -1869,7 +1869,7 @@ private:
 			Qt::AlignRight | Qt::AlignVCenter, u"\u25BC Down"_q);
 	}
 
-	QTimer *_timer = nullptr;
+	base::Timer _timer;
 	std::chrono::steady_clock::time_point _lastTick;
 	::TeleStream::AdapterTelemetrySnapshot _snap;
 	uint64_t _prevUpBytes = 0;

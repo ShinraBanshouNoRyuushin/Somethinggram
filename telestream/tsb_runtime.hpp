@@ -1,5 +1,7 @@
 #pragma once
 
+#include "base/flat_map.h"
+
 #include "config.hpp"
 #include "console_hub.hpp"
 #include "crypto_utils.hpp"
@@ -303,12 +305,12 @@ private:
     // Registered media stream targets for /stream/<id>/<name>?token=...
     mutable std::mutex stream_mu_;
     uint64_t next_stream_id_{1};
-    std::unordered_map<uint64_t, StreamTarget> stream_targets_;
+    base::flat_map<uint64_t, StreamTarget> stream_targets_;
 
     // Persistent Transaction Resume Ledger
     mutable std::mutex tx_mu_;
     std::string tx_file_path_ = "somethinggram_transactions.json";
-    std::unordered_map<std::string, TransactionRecord> active_transactions_;
+    base::flat_map<std::string, TransactionRecord> active_transactions_;
     std::vector<TransactionRecord> loaded_pending_transactions_;
     std::atomic<bool> tx_dirty_{false};
 
@@ -320,9 +322,9 @@ private:
     mutable std::mutex queue_mu_;
     uint64_t next_upload_id_{1};
     std::vector<UploadQueueItem> upload_queue_;
-    std::unordered_map<uint64_t, uint64_t> native_upload_key_to_id_;
-    std::unordered_map<uint64_t, std::function<void()>> native_upload_cancel_cb_; // id -> cancel callback
-    std::unordered_map<uint64_t, std::pair<uint64_t, int64_t>> native_upload_speed_track_; // id -> (last_bytes, last_ms)
+    base::flat_map<uint64_t, uint64_t> native_upload_key_to_id_;
+    base::flat_map<uint64_t, std::function<void()>> native_upload_cancel_cb_; // id -> cancel callback
+    base::flat_map<uint64_t, std::pair<uint64_t, int64_t>> native_upload_speed_track_; // id -> (last_bytes, last_ms)
     std::atomic<uint64_t> upload_revision_{1};
     std::atomic<uint64_t> special_revision_{1};
     mutable std::mutex filter_mu_;

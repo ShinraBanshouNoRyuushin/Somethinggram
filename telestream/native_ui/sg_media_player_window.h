@@ -1,31 +1,36 @@
 #pragma once
 
+#include "base/timer.h"
+#include "base/unique_qptr.h"
+#include "rpl/lifetime.h"
 #include "settings/sections/sg_mpv_player.h"
+#include "ui/rp_widget.h"
 
+#include <QtCore/QPoint>
+#include <QtCore/QRect>
 #include <QtCore/QString>
 #include <QtCore/QVector>
-#include <QtWidgets/QWidget>
 
-class QLabel;
-class QLineEdit;
-class QListWidget;
-class QMenu;
-class QMenuBar;
-class QPushButton;
-class QSlider;
-class QTimer;
+namespace Ui {
+class PopupMenu;
+} // namespace Ui
 
 namespace Settings {
 
-class SgSeekBar;
-class SgWin32VideoMouseFilter;
+class SgAngleVideoViewport;
+class SgAngleTopMenuBar;
+class SgAngleControlBar;
+class SgAnglePlaylistDrawer;
+class SgAngleThumbPreview;
+class SgAngleResizeHandle;
+class SgAngleSettingsSheet;
 
-// Somethinggram-themed internal media player window powered by libmpv (D3D11 + libass)
-// with full MPC-HC + MPV GUI, Win32 click-through over the native video HWND,
-// custom chapter-aware seekbar, and collapsible multi-select playlist drawer.
-class SgMediaPlayerWindow final : public QWidget {
-	Q_OBJECT
-
+// Somethinggram Media Player — Built from scratch on Telegram Desktop's native
+// ANGLE OpenGL ES (4x MSAA) + lib_ui (Ui::RpWidget, Ui::PopupMenu, PainterHighQualityEnabler,
+// Ui::Animations::Simple, style::palette) + lib_base/lib_crl/lib_rpl foundation.
+// ZERO raw Qt Widgets (QPushButton/QMenuBar/QMenu/QListWidget/QDialog/QSlider),
+// ZERO setStyleSheet(), ZERO QTimer, ZERO raw Win32 child HWND overlays.
+class SgMediaPlayerWindow final : public Ui::RpWidget {
 public:
 	static SgMediaPlayerWindow *instance();
 
@@ -43,14 +48,14 @@ public:
 
 	void applySomethinggramTheme();
 
-	// Called by Win32 native event filter for mouse input over the embedded mpv HWND.
+	// Video viewport interaction entry points (composited directly via ANGLE QOpenGLWidget).
 	void handleVideoSingleClick();
 	void handleVideoDoubleClick();
 	void handleVideoContextMenu(const QPoint &globalPos);
 	void handleVideoMiddleClick();
 	void handleVideoWheel(int delta, bool shiftHeld, bool ctrlHeld);
 	void handleVideoXButton(bool isForward);
-	void handleVideoMouseMove();
+	void handleVideoMouseMove(const QPoint &windowLocalPos);
 
 protected:
 	void closeEvent(QCloseEvent *event) override;
@@ -58,146 +63,86 @@ protected:
 	void showEvent(QShowEvent *event) override;
 	void mouseMoveEvent(QMouseEvent *event) override;
 	void resizeEvent(QResizeEvent *event) override;
-	bool eventFilter(QObject *watched, QEvent *event) override;
+	void paintEvent(QPaintEvent *event) override;
 
 private:
 	explicit SgMediaPlayerWindow(QWidget *parent = nullptr);
 	~SgMediaPlayerWindow() override;
 
 	void buildUi();
-	void buildMenuBar();
-	void connectPlayerSignals();
-	void ensureMpvInitialized();
-	void rebuildPlaylistView();
-	void removeSelectedPlaylistItems();
-	void updateTimeLabel();
-	void updateStatusBar();
-	void updateFallbackBanner();
-	void populateVideoMenu(QMenu *menu);
-	void populateAudioMenu(QMenu *menu);
-	void populateSubtitleMenu(QMenu *menu);
-	void populateChaptersMenu(QMenu *menu);
-	void showVideoMenu();
-	void showAudioMenu();
-	void showSubtitleMenu();
-	void showChaptersMenu();
-	void showSpeedMenu();
-	void showJumpToTimeDialog();
-	void showOpenUrlDialog();
-	void showMediaInfoDialog();
-	void showPlaylistContextMenu(const QPoint &pos);
-	void addFilesDialog();
-	void openPlaylistFileDialog();
+	void connectPlayerEvents();
+	void layoutChildren();
+	void updateFullscreenHoverOverlays(const QPoint &localPos);
+	void hideAllFullscreenOverlays();
 	void enterFullscreenMode();
 	void exitFullscreenMode();
 	void toggleFullscreenMode();
 	void hideFullscreenCursor();
 	void restoreFullscreenCursor();
-	void handleSeekHover(double sec, const QPoint &globalPos);
-	void handleSeekHoverLeave();
 	void toggleAlwaysOnTop();
 	void openExternalCurrent();
 	void cycleRepeatMode();
-	void updateAbLoopButton();
-	void bringToForegroundWin32(const char *reason);
-	void buildFloatingOscOverlay();
-	void positionAndShowFloatingOsc();
-	void applyUiStyle(const QString &style);
+	void bringToForegroundClean(const char *reason);
+	void handleSeekHover(double sec, const QPoint &globalPos);
+	void handleSeekHoverLeave();
+	void showMenuAt(const QString &menuKey, const QPoint &globalPos);
+	void showPlaylistContextMenu(int row, const QPoint &globalPos);
+	void removeSelectedPlaylistItems();
+	void addFilesDialog();
+	void openPlaylistFileDialog();
+	void showJumpToTimePrompt();
+	void showOpenUrlPrompt();
+	void showMediaInfoToast();
 	void shutdownForQuit();
 
+	static constexpr int kTopMenuHeight = 32;
+	static constexpr int kMinControlBarHeight = 108;
+	static constexpr int kMaxControlBarHeight = 168;
+	static constexpr int kMinPlaylistWidth = 230;
+	static constexpr int kMaxPlaylistWidth = 560;
+	static constexpr int kResizeHandleThickness = 5;
+
 	SgMpvPlayer *_player = nullptr;
-	SgWin32VideoMouseFilter *_nativeMouseFilter = nullptr;
-	bool _mpvAttempted = false;
-	bool _seeking = false;
 	bool _alwaysOnTop = false;
 	bool _isCustomFullscreen = false;
 	bool _shutdownDone = false;
-	QString _uiStyle = u"mpc-hc"_q;
-	QWidget *_fsOscOverlay = nullptr;
-	QPushButton *_oscPlayBtn = nullptr;
-	QLabel *_oscTimeLabel = nullptr;
-	QPushButton *_oscFsBtn = nullptr;
-	QPoint _lastFullscreenCursorPos;
+	bool _playlistVisible = true;
 	bool _preFsMaximized = false;
-	bool _preFsPlaylistVisible = false;
+	bool _preFsPlaylistVisible = true;
+	bool _contextMenuOpen = false;
 	bool _win32CursorHidden = false;
+	bool _fsTopHoverVisible = false;
+	bool _fsRightHoverVisible = false;
+	bool _fsBottomHoverVisible = false;
+
+	int _controlBarHeight = kMinControlBarHeight;
+	int _playlistWidth = 300;
 	QRect _preFsGeometry;
-	quintptr _preFsWinStyle = 0;
-	quintptr _preFsWinExStyle = 0;
+	QPoint _lastCursorPos;
 	QString _playlistLabel;
 
-	// Layout containers
-	QMenuBar *_menuBar = nullptr;
-	QMenu *_navigateMenu = nullptr;
-	QMenu *_audioMenu = nullptr;
-	QMenu *_subtitleMenu = nullptr;
-	QMenu *_videoMenu = nullptr;
-	QWidget *_topBar = nullptr;
-	QWidget *_videoSurface = nullptr;
-	QWidget *_fallbackBanner = nullptr;
-	QLabel *_fallbackLabel = nullptr;
-	QWidget *_bottomBar = nullptr;
-	QWidget *_statusBar = nullptr;
-	QWidget *_playlistDrawer = nullptr;
+	SgAngleVideoViewport *_videoViewport = nullptr;
+	SgAngleTopMenuBar *_topMenuBar = nullptr;
+	SgAngleControlBar *_controlBar = nullptr;
+	SgAnglePlaylistDrawer *_playlistDrawer = nullptr;
+	SgAngleResizeHandle *_playlistResizeHandle = nullptr;
+	SgAngleResizeHandle *_controlBarResizeHandle = nullptr;
+	SgAngleThumbPreview *_thumbPreview = nullptr;
+	SgAngleSettingsSheet *_settingsSheet = nullptr;
+	base::unique_qptr<Ui::PopupMenu> _activePopupMenu;
 
-	// Top bar widgets
-	QLabel *_titleLabel = nullptr;
-	QLabel *_badgeLabel = nullptr;
-	QPushButton *_pinBtn = nullptr;
-	QPushButton *_playlistToggleBtn = nullptr;
-	QPushButton *_externalBtn = nullptr;
-
-	// Bottom transport widgets
-	SgSeekBar *_seekBar = nullptr;
-	QLabel *_timeLabel = nullptr;
-	QPushButton *_prevBtn = nullptr;
-	QPushButton *_playPauseBtn = nullptr;
-	QPushButton *_stopBtn = nullptr;
-	QPushButton *_nextBtn = nullptr;
-	QPushButton *_prevChapterBtn = nullptr;
-	QPushButton *_nextChapterBtn = nullptr;
-	QPushButton *_frameBackBtn = nullptr;
-	QPushButton *_frameFwdBtn = nullptr;
-	QPushButton *_muteBtn = nullptr;
-	QSlider *_volumeSlider = nullptr;
-	QLabel *_volumePctLabel = nullptr;
-	QPushButton *_playlistCloseBtn = nullptr;
-	bool _fsControlsVisible = false;
-	QPushButton *_speedBtn = nullptr;
-	QPushButton *_chaptersBtn = nullptr;
-	QPushButton *_audioBtn = nullptr;
-	QPushButton *_subBtn = nullptr;
-	QPushButton *_abLoopBtn = nullptr;
-	QPushButton *_videoBtn = nullptr;
-	QPushButton *_settingsBtn = nullptr;
-	QPushButton *_fullscreenBtn = nullptr;
-	QTimer *_cursorHideTimer = nullptr;
-	QTimer *_seekDebounceTimer = nullptr;
-	double _pendingSeekSec = -1.0;
-	QTimer *_thumbDebounceTimer = nullptr;
+	base::Timer _cursorHideTimer;
+	base::Timer _fsOverlayHideTimer;
+	base::Timer _telemetryTimer;
+	base::Timer _singleClickTimer;
+	base::Timer _thumbDebounceTimer;
 	double _pendingThumbSec = -1.0;
-	QPoint _pendingThumbPos;
+	QPoint _pendingThumbGlobalPos;
+	uint64_t _thumbReqGen = 0;
 
-	// Status bar labels
-	QLabel *_statusStateLabel = nullptr;
-	QLabel *_statusChapterLabel = nullptr;
-	QLabel *_statusCodecLabel = nullptr;
-
-	// Playlist drawer widgets
-	QLabel *_playlistHeaderLabel = nullptr;
-	QLineEdit *_playlistSearch = nullptr;
-	QListWidget *_playlistWidget = nullptr;
-	QPushButton *_shuffleBtn = nullptr;
-	QPushButton *_repeatBtn = nullptr;
-	QPushButton *_addFileBtn = nullptr;
-	QPushButton *_moveUpBtn = nullptr;
-	QPushButton *_moveDownBtn = nullptr;
-	QPushButton *_removeItemBtn = nullptr;
-
-	QTimer *_autoHideTimer = nullptr;
-	QTimer *_singleClickTimer = nullptr;
 	QVector<MpvPlaylistItem> _cachedItems;
 	int _cachedCurrentIndex = -1;
+	rpl::lifetime _lifetime;
 };
 
 // Convenience entry points callable from anywhere in Somethinggram UI/patches.

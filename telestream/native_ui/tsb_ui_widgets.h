@@ -11,7 +11,8 @@ Somethinggram Version/Release Info Box).
 #include "data/data_msg_id.h"
 #include "ui/rp_widget.h"
 
-#include <QtCore/QTimer>
+#include "base/flat_set.h"
+#include "base/timer.h"
 #include <functional>
 #include <vector>
 #include <unordered_set>
@@ -69,7 +70,7 @@ private:
 	void pollRuntime();
 
 	not_null<Window::SessionController*> _controller;
-	QTimer _pollTimer;
+	base::Timer _pollTimer;
 	uint64 _lastRevision = 0;
 	int _activeCount = 0;
 	int _queuedCount = 0;
@@ -155,7 +156,7 @@ private:
 	void triggerPerChatTagSearch(uint64 chatId, const QString &tag);
 
 	not_null<Window::SessionController*> _controller;
-	QTimer _pollTimer;
+	base::Timer _pollTimer;
 	uint64 _lastRevision = 0;
 	std::vector<RowItem> _rows;
 	std::vector<TagHitRect> _tagHits;
@@ -164,7 +165,7 @@ private:
 	int _customHeight = 0; // 0 = auto, >0 = user-dragged height persisted to settings
 	bool _resizing = false;
 	bool _hoverResizer = false;
-	std::unordered_set<uint64_t> _hydrateRequested;
+	base::flat_set<uint64_t> _hydrateRequested;
 	int _resizeStartGlobalY = 0;
 	int _resizeStartH = 0;
 	int _scrollOffset = 0;
