@@ -182,6 +182,7 @@ struct RuntimeSettings {
     bool mpv_hide_cursor_fullscreen = true;  // v5.7.6: Auto-hide pointer in exclusive/borderless fullscreen
     int mpv_cursor_hide_delay_ms = 1200;     // v5.7.6: Cursor auto-hide delay in ms (0..10000)
     bool mpv_fullscreen_show_controls_on_move = true; // v5.7.6: Reveal transport controls on pointer move in fullscreen
+    bool mpv_fullscreen_simple_controls = false;      // v5.7.8 (#134): Opt-in simplified floating OSC in fullscreen (disabled by default)
     bool mpv_seekbar_thumbnails = true;      // v5.7.6: Live seekbar hover thumbnail preview
     bool mpv_fast_seek_keyframes = true;     // v5.7.6: Keyframe-snapped fast seek to eliminate seek lag
     std::map<std::string, std::string> mpv_custom_options; // v5.7.6: User-modified libmpv options (100% MPV option parity)
@@ -341,6 +342,7 @@ struct RuntimeSettings {
             {"mpv_hide_cursor_fullscreen", mpv_hide_cursor_fullscreen},
             {"mpv_cursor_hide_delay_ms", mpv_cursor_hide_delay_ms},
             {"mpv_fullscreen_show_controls_on_move", mpv_fullscreen_show_controls_on_move},
+            {"mpv_fullscreen_simple_controls", mpv_fullscreen_simple_controls},
             {"mpv_seekbar_thumbnails", mpv_seekbar_thumbnails},
             {"mpv_fast_seek_keyframes", mpv_fast_seek_keyframes},
             {"mpv_custom_options", mpv_custom_options},
@@ -467,6 +469,8 @@ struct RuntimeSettings {
             base.mpv_cursor_hide_delay_ms = j["mpv_cursor_hide_delay_ms"].get<int>();
         if (j.contains("mpv_fullscreen_show_controls_on_move") && j["mpv_fullscreen_show_controls_on_move"].is_boolean())
             base.mpv_fullscreen_show_controls_on_move = j["mpv_fullscreen_show_controls_on_move"].get<bool>();
+        if (j.contains("mpv_fullscreen_simple_controls") && j["mpv_fullscreen_simple_controls"].is_boolean())
+            base.mpv_fullscreen_simple_controls = j["mpv_fullscreen_simple_controls"].get<bool>();
         if (j.contains("mpv_seekbar_thumbnails") && j["mpv_seekbar_thumbnails"].is_boolean())
             base.mpv_seekbar_thumbnails = j["mpv_seekbar_thumbnails"].get<bool>();
         if (j.contains("mpv_fast_seek_keyframes") && j["mpv_fast_seek_keyframes"].is_boolean())

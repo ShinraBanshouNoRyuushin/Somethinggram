@@ -1628,6 +1628,7 @@ QStringList SgMpvPlayer::listAllOptionNames() const {
 						const auto &el = node.u.list->values[i];
 						if (el.format == kMpvFormatString && el.u.string && el.u.string[0] != '\0') {
 							const QString optName = QString::fromUtf8(el.u.string);
+							if (optName.startsWith(u"vo-sixel-"_q) || optName.startsWith(u"vo-tct-"_q) || optName.startsWith(u"vo-caca-"_q)) continue;
 							if (propName[0] == 'p' && _api->get_property_string) {
 								const QByteArray tKey = ("option-info/" + optName + "/type").toUtf8();
 								char *tVal = _api->get_property_string(static_cast<mpv_handle*>(_handle), tKey.constData());
@@ -1739,6 +1740,135 @@ void SgMpvPlayer::applyCustomMpvOptions(const std::map<std::string, std::string>
 				QString::fromUtf8(v.data(), int(v.size())));
 		}
 	}
+}
+
+
+void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries) {
+	if (entries.isEmpty()) {
+		return;
+	}
+	if (_playlist.isEmpty()) {
+		openPlaylistEntries(entries, 0);
+		return;
+	}
+	for (const auto &rawItem : entries) {
+		if (rawItem.url.trimmed().isEmpty()) {
+			continue;
+		}
+		MpvPlaylistItem item = rawItem;
+		item.title = sanitizeDisplayTitle(rawItem.title, rawItem.url);
+		item.current = false;
+		item.playing = false;
+		rememberSanitizedTitle(item.url, item.title);
+		_playlist.append(item);
+		if (_initialized.load()) {
+			commandAsync({ u"loadfile"_q, item.url, u"append"_q });
+		}
+	}
+	Q_EMIT playlistChanged(_playlist, _playlistPos);
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV", "Appended " + std::to_string(entries.size())
+		+ " item(s) to playlist (total=" + std::to_string(_playlist.size()) + ")");
+}
+
+bool SgMpvPlayer::extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath) {
+	if (url.isEmpty() || outJpgPath.isEmpty()) {
+		return false;
+	}
+	// Resolve libmpv-2.dll symbols dynamically so hover thumbnails work with ZERO external ffmpeg.exe
+	QLibrary lib;
+	const QString appDir = QCoreApplication::applicationDirPath();
+	const QStringList candidates = {
+		appDir + u"/libmpv-2.dll"_q,
+		appDir + u"/mpv-2.dll"_q,
+		u"libmpv-2.dll"_q,
+		u"mpv-2.dll"_q,
+	};
+	bool loaded = false;
+	for (const auto &cand : candidates) {
+		lib.setFileName(cand);
+		if (lib.load()) {
+			loaded = true;
+			break;
+		}
+	}
+	if (!loaded) {
+		return false;
+	}
+	using FnCreate = mpv_handle* (*)();
+	using FnSetOpt = int (*)(mpv_handle*, const char*, const char*);
+	using FnInit = int (*)(mpv_handle*);
+	using FnCmd = int (*)(mpv_handle*, const char**);
+	using FnWait = MpvEvent* (*)(mpv_handle*, double);
+	using FnDestroy = void (*)(mpv_handle*);
+
+	auto fnCreate = reinterpret_cast<FnCreate>(lib.resolve("mpv_create"));
+	auto fnSetOpt = reinterpret_cast<FnSetOpt>(lib.resolve("mpv_set_option_string"));
+	auto fnInit = reinterpret_cast<FnInit>(lib.resolve("mpv_initialize"));
+	auto fnCmd = reinterpret_cast<FnCmd>(lib.resolve("mpv_command"));
+	auto fnWait = reinterpret_cast<FnWait>(lib.resolve("mpv_wait_event"));
+	auto fnDestroy = reinterpret_cast<FnDestroy>(lib.resolve("mpv_terminate_destroy"));
+	if (!fnCreate || !fnSetOpt || !fnInit || !fnCmd || !fnWait || !fnDestroy) {
+		return false;
+	}
+
+	const QString workDir = QFileInfo(outJpgPath).absolutePath()
+		+ QString("/sg_mpv_thumb_%1_%2").arg(QCoreApplication::applicationPid()).arg(int(std::max(0.0, sec)));
+	QDir().mkpath(workDir);
+
+	mpv_handle *h = fnCreate();
+	if (!h) {
+		QDir(workDir).removeRecursively();
+		return false;
+	}
+
+	fnSetOpt(h, "vo", "image");
+	fnSetOpt(h, "vo-image-format", "jpg");
+	fnSetOpt(h, "vo-image-jpeg-quality", "80");
+	fnSetOpt(h, "vo-image-outdir", workDir.toUtf8().constData());
+	fnSetOpt(h, "ao", "null");
+	fnSetOpt(h, "aid", "no");
+	fnSetOpt(h, "sid", "no");
+	fnSetOpt(h, "vid", "auto");
+	fnSetOpt(h, "hwdec", "no");
+	fnSetOpt(h, "vf", "scale=220:-2");
+	fnSetOpt(h, "frames", "1");
+	fnSetOpt(h, "hr-seek", "no");
+	fnSetOpt(h, "cache", "no");
+	fnSetOpt(h, "network-timeout", "4");
+	fnSetOpt(h, "msg-level", "all=no");
+	fnSetOpt(h, "terminal", "no");
+	const QByteArray startStr = QByteArray::number(std::max(0.0, sec), 'f', 2);
+	fnSetOpt(h, "start", startStr.constData());
+
+	bool ok = false;
+	if (fnInit(h) >= 0) {
+		const QByteArray urlUtf8 = url.toUtf8();
+		const char *cmd[] = { "loadfile", urlUtf8.constData(), "replace", nullptr };
+		if (fnCmd(h, cmd) >= 0) {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+			while (std::chrono::steady_clock::now() < deadline) {
+				MpvEvent *ev = fnWait(h, 0.15);
+				if (!ev) break;
+				if (ev->event_id == kMpvEventEndFile || ev->event_id == kMpvEventShutdown) {
+					break;
+				}
+				const QString produced = workDir + u"/00000001.jpg"_q;
+				if (QFileInfo::exists(produced) && QFileInfo(produced).size() > 512) {
+					break;
+				}
+			}
+		}
+	}
+	fnDestroy(h);
+
+	const QString produced = workDir + u"/00000001.jpg"_q;
+	if (QFileInfo::exists(produced) && QFileInfo(produced).size() > 256) {
+		QFile::remove(outJpgPath);
+		ok = QFile::copy(produced, outJpgPath);
+	}
+	QDir(workDir).removeRecursively();
+	return ok;
 }
 
 } // namespace Settings

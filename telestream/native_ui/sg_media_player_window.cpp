@@ -56,7 +56,9 @@
 #include <QtGui/QImage>
 #include <QtGui/QPixmap>
 #include <QtGui/QScreen>
+#include <atomic>
 #include <map>
+#include <thread>
 
 #include <algorithm>
 #include <cmath>
@@ -460,13 +462,13 @@ public:
 		_imgLabel = new QLabel(this);
 		_imgLabel->setAlignment(Qt::AlignCenter);
 		_imgLabel->setFixedSize(220, 124);
-		_imgLabel->setStyleSheet(u"background:#0d1016; border:1px solid #2b3444; border-radius:4px; color:#8fa1b8; font-size:11px;"_q);
+		_imgLabel->setStyleSheet(u"background:#111111; border:1px solid #3c3c3c; border-radius:2px; color:#9e9e9e; font-size:11px;"_q);
 		_timeLabel = new QLabel(this);
 		_timeLabel->setAlignment(Qt::AlignCenter);
 		_timeLabel->setStyleSheet(u"color:#eef3fa; font-size:11px; font-weight:600; background:transparent;"_q);
 		lay->addWidget(_imgLabel);
 		lay->addWidget(_timeLabel);
-		setStyleSheet(u"QWidget { background:#141923; border:1px solid #3c8dbc; border-radius:6px; }"_q);
+		setStyleSheet(u"QWidget { background:#1e1e1e; border:1px solid #4a4a4a; border-radius:3px; }"_q);
 	}
 
 	void setPreview(const QPixmap &pix, const QString &timeText) {
@@ -474,7 +476,7 @@ public:
 			_imgLabel->setPixmap(pix.scaled(_imgLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 		} else {
 			_imgLabel->setPixmap(QPixmap());
-			_imgLabel->setText(u"Preview @ "_q + timeText);
+			_imgLabel->setText(u"Loading frame..."_q);
 		}
 		_timeLabel->setText(timeText);
 	}
@@ -520,6 +522,18 @@ void OpenPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries
 	win->openPlaylistEntries(entries, startIndex, label, true);
 }
 
+void AppendPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries) {
+	if (entries.isEmpty()) {
+		return;
+	}
+	auto *win = SgMediaPlayerWindow::instance();
+	win->appendPlaylistEntries(entries, true);
+}
+
+bool HasInternalPlayerPlaylist() {
+	return gPlayerInstance && gPlayerInstance->hasPlaylistItems();
+}
+
 SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 : QWidget(parent, Qt::Window)
 , _player(new SgMpvPlayer(this))
@@ -533,12 +547,26 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 
 	_autoHideTimer->setTimerType(Qt::CoarseTimer);
 	_autoHideTimer->setSingleShot(true);
-	_autoHideTimer->setInterval(2000);
+	_autoHideTimer->setInterval(2400);
 	connect(_autoHideTimer, &QTimer::timeout, this, [this] {
+		if (_isCustomFullscreen) {
+			const QPoint gp = QCursor::pos();
+			auto cursorOver = [&](QWidget *w) {
+				return w && w->isVisible() && QRect(w->mapToGlobal(QPoint(0, 0)), w->size()).contains(gp);
+			};
+			if (cursorOver(_bottomBar) || cursorOver(_statusBar) || cursorOver(_menuBar) || cursorOver(_fsOscOverlay)) {
+				_autoHideTimer->start();
+				return;
+			}
+			if (_fsControlsVisible) {
+				_fsControlsVisible = false;
+				if (_menuBar) _menuBar->hide();
+				if (_bottomBar) _bottomBar->hide();
+				if (_statusBar) _statusBar->hide();
+			}
+		}
 		if (_fsOscOverlay && _fsOscOverlay->isVisible()) {
 			_fsOscOverlay->hide();
-			TeleStream::TeleStreamRuntime::instance().hub().log_module(
-				"DEBUG", "FULLSCREEN", "Floating OSC overlay auto-hidden.");
 		}
 	});
 
@@ -580,21 +608,62 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 			}
 			return;
 		}
-		const QString ffmpegExe = QStandardPaths::findExecutable(u"ffmpeg"_q);
-		if (ffmpegExe.isEmpty()) return;
-		if (gThumbProc && gThumbProc->state() != QProcess::NotRunning) {
-			gThumbProc->kill();
-			gThumbProc->waitForFinished(40);
-		}
-		if (!gThumbProc) {
-			gThumbProc = new QProcess(this);
-		}
 		const QString tmpJpg = QDir::tempPath() + QString("/sg_thumb_%1.jpg").arg(bucket);
 		const double ts = _pendingThumbSec;
-		disconnect(gThumbProc, nullptr, this, nullptr);
-		connect(gThumbProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, bucket, tmpJpg, ts](int code, QProcess::ExitStatus) {
-			if (code == 0 && QFileInfo::exists(tmpJpg)) {
+		QString ffmpegExe = QStandardPaths::findExecutable(u"ffmpeg"_q);
+		if (ffmpegExe.isEmpty()) {
+			const QString localFf = QCoreApplication::applicationDirPath() + u"/ffmpeg.exe"_q;
+			if (QFileInfo::exists(localFf)) ffmpegExe = localFf;
+		}
+		if (!ffmpegExe.isEmpty()) {
+			if (gThumbProc && gThumbProc->state() != QProcess::NotRunning) {
+				gThumbProc->kill();
+				gThumbProc->waitForFinished(40);
+			}
+			if (!gThumbProc) {
+				gThumbProc = new QProcess(this);
+			}
+			disconnect(gThumbProc, nullptr, this, nullptr);
+			connect(gThumbProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, bucket, tmpJpg, ts](int code, QProcess::ExitStatus) {
+				if (code == 0 && QFileInfo::exists(tmpJpg)) {
+					QPixmap px(tmpJpg);
+					if (!px.isNull()) {
+						if (gThumbCache.size() > 64) gThumbCache.erase(gThumbCache.begin());
+						gThumbCache[bucket] = px;
+						if (gThumbPopup && gThumbPopup->isVisible()) {
+							gThumbPopup->setPreview(px, FormatTimeSec(ts));
+						}
+					}
+					QFile::remove(tmpJpg);
+				}
+			});
+			gThumbProc->start(ffmpegExe, {
+				u"-y"_q, u"-loglevel"_q, u"error"_q,
+				u"-ss"_q, QString::number(bucket),
+				u"-i"_q, url,
+				u"-frames:v"_q, u"1"_q,
+				u"-vf"_q, u"scale=220:-2"_q,
+				tmpJpg
+			});
+			return;
+		}
+		// Zero-dependency in-process libmpv thumbnail extraction (works for local files AND http://127.0.0.1:8080/stream/...)
+		static std::atomic<uint64_t> gThumbSeq{0};
+		const uint64_t mySeq = ++gThumbSeq;
+		QPointer<SgMediaPlayerWindow> self(this);
+		std::thread([self, url, bucket, ts, tmpJpg, mySeq]() {
+			const bool ok = SgMpvPlayer::extractFrameToJpeg(url, double(bucket), tmpJpg);
+			if (!ok || !self || gThumbSeq.load() != mySeq) {
+				QFile::remove(tmpJpg);
+				return;
+			}
+			QMetaObject::invokeMethod(self, [self, bucket, ts, tmpJpg, url]() {
+				if (!self || gThumbCacheUrl != url) {
+					QFile::remove(tmpJpg);
+					return;
+				}
 				QPixmap px(tmpJpg);
+				QFile::remove(tmpJpg);
 				if (!px.isNull()) {
 					if (gThumbCache.size() > 64) gThumbCache.erase(gThumbCache.begin());
 					gThumbCache[bucket] = px;
@@ -602,17 +671,8 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 						gThumbPopup->setPreview(px, FormatTimeSec(ts));
 					}
 				}
-				QFile::remove(tmpJpg);
-			}
-		});
-		gThumbProc->start(ffmpegExe, {
-			u"-y"_q, u"-loglevel"_q, u"error"_q,
-			u"-ss"_q, QString::number(bucket),
-			u"-i"_q, url,
-			u"-frames:v"_q, u"1"_q,
-			u"-vf"_q, u"scale=220:-1"_q,
-			tmpJpg
-		});
+			}, Qt::QueuedConnection);
+		}).detach();
 	});
 
 	_singleClickTimer->setSingleShot(true);
@@ -843,8 +903,13 @@ void SgMediaPlayerWindow::buildUi() {
 	ctrlRow->addStretch(1);
 	ctrlRow->addWidget(_speedBtn);
 	ctrlRow->addSpacing(4);
+	_volumePctLabel = new QLabel(u"100%"_q, _bottomBar);
+	_volumePctLabel->setObjectName(u"sgMpvVolPct"_q);
+	_volumePctLabel->setAlignment(Qt::AlignCenter);
+	_volumePctLabel->setFixedWidth(40);
 	ctrlRow->addWidget(_muteBtn);
 	ctrlRow->addWidget(_volumeSlider);
+	ctrlRow->addWidget(_volumePctLabel);
 	ctrlRow->addSpacing(4);
 	ctrlRow->addWidget(plIconBtn);
 	ctrlRow->addWidget(_settingsBtn);
@@ -880,13 +945,25 @@ void SgMediaPlayerWindow::buildUi() {
 	plLay->setContentsMargins(10, 10, 10, 10);
 	plLay->setSpacing(7);
 
-	_playlistHeaderLabel = new QLabel(u"Playlist (0)"_q, _playlistDrawer);
+	auto *plHdrRow = new QHBoxLayout();
+	plHdrRow->setContentsMargins(2, 0, 0, 0);
+	plHdrRow->setSpacing(4);
+	_playlistHeaderLabel = new QLabel(u"Playlist"_q, _playlistDrawer);
 	_playlistHeaderLabel->setObjectName(u"sgMpvPlaylistHeader"_q);
-	plLay->addWidget(_playlistHeaderLabel);
+	_playlistCloseBtn = MakeToolBtn(_playlistDrawer, u"×"_q, u"Hide Playlist (P)"_q, 22);
+	_playlistCloseBtn->setFixedSize(22, 20);
+	_playlistCloseBtn->setObjectName(u"sgMpvPlaylistClose"_q);
+	connect(_playlistCloseBtn, &QPushButton::clicked, this, [this] {
+		setPlaylistDrawerVisible(false);
+	});
+	plHdrRow->addWidget(_playlistHeaderLabel, 1);
+	plHdrRow->addWidget(_playlistCloseBtn);
+	plLay->addLayout(plHdrRow);
 
 	_playlistSearch = new QLineEdit(_playlistDrawer);
 	_playlistSearch->setPlaceholderText(u"Filter playlist..."_q);
 	_playlistSearch->setClearButtonEnabled(true);
+	_playlistSearch->hide(); // Authentic 1:1 MPC-HC clean playlist dock (filter accessible via Playlist menu)
 	plLay->addWidget(_playlistSearch);
 
 	_playlistWidget = new QListWidget(_playlistDrawer);
@@ -920,6 +997,13 @@ void SgMediaPlayerWindow::buildUi() {
 	plRow2->addWidget(_moveDownBtn);
 	plRow2->addWidget(_removeItemBtn);
 	plLay->addLayout(plRow2);
+	// v5.7.8 (#138): True 1:1 MPC-HC clean docked playlist — actions live in right-click context menu & top Playlist menu
+	_shuffleBtn->hide();
+	_repeatBtn->hide();
+	_addFileBtn->hide();
+	_moveUpBtn->hide();
+	_moveDownBtn->hide();
+	_removeItemBtn->hide();
 
 	root->addWidget(_playlistDrawer);
 	_playlistDrawer->hide();
@@ -1202,66 +1286,56 @@ void SgMediaPlayerWindow::connectPlayerSignals() {
 }
 
 void SgMediaPlayerWindow::applySomethinggramTheme() {
-	const QColor bg = st::windowBg->c;
-	const QColor bgOver = st::windowBgOver->c;
-	const QColor fg = st::windowFg->c;
-	const QColor subFg = st::windowSubTextFg->c;
-	const QColor accent = st::windowBgActive->c;
-	const QColor border = st::windowSubTextFg->c;
-
+	// v5.7.8 (#138): Authentic 1:1 MPC-HC 2.8.7 Dark Theme (neutral charcoal, zero Telegram purple/lime bleed)
 	_seekBar->setColors(
-		bgOver,
-		QColor(accent.red(), accent.green(), accent.blue(), 90),
-		accent,
-		fg,
-		QColor(255, 193, 7, 180));
+		QColor(0x1A, 0x1A, 0x1A),          // groove bg
+		QColor(0x52, 0x52, 0x52, 180),     // buffered
+		QColor(0x4D, 0xA6, 0xFF),          // progress fill (MPC-HC crisp blue)
+		QColor(0xD8, 0xD8, 0xD8),          // handle thumb
+		QColor(0xC8, 0xC8, 0xC8, 190));    // chapter ticks
 
-	setStyleSheet(QString(
-		"QWidget { background-color: %1; color: %2; font-family: 'Segoe UI', sans-serif; font-size: 12px; }"
-		"QMenuBar#sgMpvMenuBar { background-color: %1; color: %2; border-bottom: 1px solid %6; padding: 1px 4px; }"
-		"QMenuBar#sgMpvMenuBar::item { background: transparent; padding: 3px 9px; border-radius: 4px; }"
-		"QMenuBar#sgMpvMenuBar::item:selected { background-color: %7; color: %4; }"
+	setStyleSheet(u""
+		"QWidget { background-color: #1e1e1e; color: #e0e0e0; font-family: 'Segoe UI', sans-serif; font-size: 12px; }"
+		"QMenuBar#sgMpvMenuBar { background-color: #262626; color: #e0e0e0; border-bottom: 1px solid #3a3a3a; padding: 1px 2px; }"
+		"QMenuBar#sgMpvMenuBar::item { background: transparent; padding: 3px 8px; border-radius: 2px; }"
+		"QMenuBar#sgMpvMenuBar::item:selected { background-color: #3c3c3c; color: #ffffff; }"
 		"QWidget#sgMpvSurface { background-color: #000000; }"
-		"QWidget#sgMpvTopBar { background-color: %1; border-bottom: 1px solid %6; }"
-		"QWidget#sgMpvBottomBar { background-color: %1; border-top: 1px solid %6; }"
-		"QWidget#sgMpvStatusBar { background-color: %3; border-top: 1px solid %6; }"
-		"QWidget#sgMpvPlaylistDrawer { background-color: %1; border-left: 1px solid %6; }"
-		"QWidget#sgMpvFallback { background-color: %3; border-top: 1px solid %6; }"
-		"QLabel { background-color: transparent; }"
-		"QLabel#sgMpvTitle { font-size: 13px; font-weight: 600; color: %2; }"
-		"QLabel#sgMpvBadge { font-size: 11px; font-weight: 600; color: %4; background-color: %3; border: 1px solid %6; padding: 2px 9px; border-radius: 10px; }"
-		"QLabel#sgMpvPlaylistHeader { font-size: 13px; font-weight: 600; color: %2; }"
-		"QLabel#sgMpvTime { font-size: 11px; font-weight: 600; color: %5; }"
-		"QLabel#sgMpvStatus { font-size: 11px; color: %5; }"
-		"QPushButton { background-color: %3; color: %2; border: 1px solid %6; border-radius: 5px; padding: 2px 8px; font-weight: 600; }"
-		"QPushButton:hover { background-color: %7; border-color: %4; color: %4; }"
-		"QPushButton:pressed { background-color: %4; color: #ffffff; border-color: %4; }"
-		"QMenu { background-color: %1; color: %2; border: 1px solid %6; padding: 4px; }"
-		"QMenu::item { padding: 5px 22px 5px 12px; border-radius: 4px; }"
-		"QMenu::item:selected { background-color: %7; color: %4; }"
-		"QMenu::separator { height: 1px; background: %6; margin: 4px 8px; }"
-		"QLineEdit { background-color: %3; color: %2; border: 1px solid %6; border-radius: 5px; padding: 4px 8px; }"
-		"QLineEdit:focus { border-color: %4; }"
-		"QListWidget { background-color: %1; border: 1px solid %6; border-radius: 5px; outline: 0; }"
-		"QListWidget::item { padding: 6px 8px; border-radius: 4px; }"
-		"QListWidget::item:hover { background-color: %3; }"
-		"QListWidget::item:selected { background-color: %7; color: %4; }"
+		"QWidget#sgMpvTopBar { background-color: #262626; border-bottom: 1px solid #3a3a3a; }"
+		"QWidget#sgMpvBottomBar { background-color: #262626; border-top: 1px solid #3a3a3a; }"
+		"QWidget#sgMpvStatusBar { background-color: #1e1e1e; border-top: 1px solid #333333; }"
+		"QWidget#sgMpvPlaylistDrawer { background-color: #232323; border-left: 1px solid #3a3a3a; }"
+		"QWidget#sgMpvFallback { background-color: #262626; border-top: 1px solid #3a3a3a; }"
+		"QLabel { background-color: transparent; color: #e0e0e0; }"
+		"QLabel#sgMpvTitle { font-size: 12px; font-weight: 600; color: #e0e0e0; }"
+		"QLabel#sgMpvBadge { font-size: 11px; font-weight: 600; color: #cfcfcf; background-color: #2e2e2e; border: 1px solid #444444; padding: 1px 7px; border-radius: 2px; }"
+		"QLabel#sgMpvPlaylistHeader { font-size: 12px; font-weight: 600; color: #d8d8d8; padding: 2px 2px; }"
+		"QLabel#sgMpvTime { font-size: 11px; font-weight: 500; color: #c8c8c8; }"
+		"QLabel#sgMpvStatus { font-size: 11px; color: #b8b8b8; }"
+		"QLabel#sgMpvVolPct { font-size: 11px; color: #d8d8d8; background-color: #2c2c2c; border: 1px solid #444444; padding: 1px 4px; }"
+		"QPushButton { background-color: transparent; color: #d6d6d6; border: 1px solid transparent; border-radius: 2px; padding: 2px 6px; font-weight: 500; }"
+		"QPushButton:hover { background-color: #383838; border-color: #505050; color: #ffffff; }"
+		"QPushButton:pressed { background-color: #464646; border-color: #606060; color: #ffffff; }"
+		"QPushButton#sgMpvPlaylistClose { background: transparent; border: none; color: #a8a8a8; font-size: 14px; padding: 0; }"
+		"QPushButton#sgMpvPlaylistClose:hover { background-color: #3d3d3d; color: #ffffff; }"
+		"QMenu { background-color: #252525; color: #e0e0e0; border: 1px solid #454545; padding: 3px; }"
+		"QMenu::item { padding: 4px 20px 4px 12px; border-radius: 2px; }"
+		"QMenu::item:selected { background-color: #3b3b3b; color: #ffffff; }"
+		"QMenu::separator { height: 1px; background: #3c3c3c; margin: 3px 6px; }"
+		"QLineEdit { background-color: #1c1c1c; color: #e0e0e0; border: 1px solid #444444; border-radius: 2px; padding: 3px 6px; }"
+		"QLineEdit:focus { border-color: #4da6ff; }"
+		"QListWidget { background-color: #262626; color: #dcdcdc; border: 1px solid #3a3a3a; border-radius: 0px; outline: 0; }"
+		"QListWidget::item { padding: 4px 6px; border-radius: 0px; }"
+		"QListWidget::item:hover { background-color: #333333; }"
+		"QListWidget::item:selected { background-color: #344a63; color: #ffffff; }"
 		"QSlider { background: transparent; }"
-		"QSlider::groove:horizontal { height: 5px; background: %3; border-radius: 2px; }"
-		"QSlider::sub-page:horizontal { background: %4; border-radius: 2px; }"
-		"QSlider::handle:horizontal { width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; background: %4; }"
-		"QScrollBar:vertical { background: %1; width: 8px; margin: 0; }"
-		"QScrollBar::handle:vertical { background: %3; border-radius: 4px; min-height: 24px; }"
-		"QScrollBar::handle:vertical:hover { background: %4; }"
+		"QSlider::groove:horizontal { height: 4px; background: #181818; border: 1px solid #444444; border-radius: 0px; }"
+		"QSlider::sub-page:horizontal { background: #6b6b6b; border-radius: 0px; }"
+		"QSlider::handle:horizontal { width: 8px; height: 14px; margin: -5px 0; border-radius: 1px; background: #cfcfcf; border: 1px solid #555555; }"
+		"QScrollBar:vertical { background: #1e1e1e; width: 10px; margin: 0; }"
+		"QScrollBar::handle:vertical { background: #424242; border-radius: 0px; min-height: 24px; }"
+		"QScrollBar::handle:vertical:hover { background: #5a5a5a; }"
 		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
-	).arg(
-		ColorHex(bg),
-		ColorHex(fg),
-		ColorHex(bgOver),
-		ColorHex(accent),
-		ColorHex(subFg),
-		ColorRgba(border, 70),
-		ColorRgba(accent, 48)));
+	""_q);
 }
 
 void SgMediaPlayerWindow::ensureMpvInitialized() {
@@ -1464,6 +1538,19 @@ bool SgMediaPlayerWindow::isPlaylistDrawerVisible() const {
 	return _playlistDrawer && _playlistDrawer->isVisible();
 }
 
+void SgMediaPlayerWindow::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool showDrawer) {
+	if (entries.isEmpty()) return;
+	applySomethinggramTheme();
+	if (showDrawer) setPlaylistDrawerVisible(true);
+	bringToForegroundWin32("appendPlaylistEntries");
+	ensureMpvInitialized();
+	_player->appendPlaylistEntries(entries);
+}
+
+bool SgMediaPlayerWindow::hasPlaylistItems() const {
+	return !_cachedItems.isEmpty() || (_player && !_player->playlist().isEmpty());
+}
+
 void SgMediaPlayerWindow::rebuildPlaylistView() {
 	const QString filter = _playlistSearch->text().trimmed();
 	_playlistWidget->clear();
@@ -1472,7 +1559,10 @@ void SgMediaPlayerWindow::rebuildPlaylistView() {
 		if (!filter.isEmpty() && !it.title.contains(filter, Qt::CaseInsensitive)) {
 			continue;
 		}
-		const QString prefix = (i == _cachedCurrentIndex) ? u"▶ "_q : QString("%1. ").arg(i + 1);
+		// v5.7.8 (#137): Keep playlist item number intact ([1], [2], ...) and display a small playing icon alongside active item
+		const QString prefix = (i == _cachedCurrentIndex)
+			? QString("▸ [%1] ").arg(i + 1)
+			: QString("  [%1] ").arg(i + 1);
 		auto *row = new QListWidgetItem(prefix + it.title, _playlistWidget);
 		row->setData(Qt::UserRole, i);
 		row->setToolTip(it.title);
@@ -1480,10 +1570,11 @@ void SgMediaPlayerWindow::rebuildPlaylistView() {
 			QFont f = row->font();
 			f.setBold(true);
 			row->setFont(f);
+			row->setForeground(QBrush(QColor(0x4D, 0xA6, 0xFF)));
 		}
 	}
-	const QString hdr = _playlistLabel.isEmpty() ? u"Playlist"_q : _playlistLabel;
-	_playlistHeaderLabel->setText(QString("%1 (%2)").arg(hdr).arg(_cachedItems.size()));
+	// v5.7.8 (#136): Authentic MPC-HC header strictly "Playlist" (no duplicate or count numbers)
+	_playlistHeaderLabel->setText(u"Playlist"_q);
 }
 
 void SgMediaPlayerWindow::removeSelectedPlaylistItems() {
@@ -1974,14 +2065,41 @@ void SgMediaPlayerWindow::handleVideoMouseMove() {
 		restoreFullscreenCursor();
 		const auto cfg = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		if (cfg.mpv_fullscreen_show_controls_on_move) {
-			// v5.7.7 (#127): NEVER call show() on layout bars in fullscreen (that collapses fullscreen!).
-			// Show ONLY the floating frameless MPV OSC overlay without altering main window layout.
-			positionAndShowFloatingOsc();
+			if (cfg.mpv_fullscreen_simple_controls) {
+				// Opt-in simplified floating OSC (disabled by default, #134)
+				positionAndShowFloatingOsc();
+			} else {
+				// Default (#134): Reveal the ENTIRE windowed control set in fullscreen without collapsing fullscreen
+				const bool wasVisible = _fsControlsVisible;
+				_fsControlsVisible = true;
+				if (_fsOscOverlay) _fsOscOverlay->hide();
+				if (_bottomBar && !_bottomBar->isVisible()) _bottomBar->show();
+				if (_statusBar && !_statusBar->isVisible()) _statusBar->show();
+				if (_menuBar) {
+					const QRect wr = geometry();
+					if (curPos.y() <= wr.top() + 56) {
+						if (!_menuBar->isVisible()) _menuBar->show();
+					}
+				}
+#ifdef Q_OS_WIN
+				if (!wasVisible) {
+					HWND hwnd = reinterpret_cast<HWND>(winId());
+					if (hwnd) {
+						MONITORINFO mi{};
+						mi.cbSize = sizeof(mi);
+						if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+							SetWindowPos(
+								hwnd, nullptr,
+								mi.rcMonitor.left, mi.rcMonitor.top,
+								mi.rcMonitor.right - mi.rcMonitor.left,
+								mi.rcMonitor.bottom - mi.rcMonitor.top,
+								SWP_NOZORDER | SWP_NOACTIVATE);
+						}
+					}
+				}
+#endif
+			}
 			_autoHideTimer->start();
-			TeleStream::TeleStreamRuntime::instance().hub().log_module(
-				"DEBUG", "FULLSCREEN",
-				"Mouse move in fullscreen (" + std::to_string(curPos.x()) + "," + std::to_string(curPos.y())
-				+ ") — showed floating OSC overlay (layout bars untouched).");
 		}
 		if (cfg.mpv_hide_cursor_fullscreen && _cursorHideTimer) {
 			_cursorHideTimer->start(std::clamp(cfg.mpv_cursor_hide_delay_ms, 200, 15000));
@@ -1995,6 +2113,7 @@ void SgMediaPlayerWindow::handleVideoMouseMove() {
 void SgMediaPlayerWindow::enterFullscreenMode() {
 	if (_isCustomFullscreen) return;
 	_isCustomFullscreen = true;
+	_fsControlsVisible = false;
 	_lastFullscreenCursorPos = QCursor::pos();
 	_preFsMaximized = isMaximized();
 	_preFsGeometry = normalGeometry().isValid() ? normalGeometry() : geometry();
@@ -2073,6 +2192,7 @@ void SgMediaPlayerWindow::enterFullscreenMode() {
 void SgMediaPlayerWindow::exitFullscreenMode() {
 	if (!_isCustomFullscreen) return;
 	_isCustomFullscreen = false;
+	_fsControlsVisible = false;
 	if (_cursorHideTimer) _cursorHideTimer->stop();
 	_autoHideTimer->stop();
 	restoreFullscreenCursor();
@@ -2180,91 +2300,183 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 	auto cfg = rt.config().get_runtime();
 
 	QDialog dlg(this);
-	dlg.setWindowTitle(u"Options — Somethinggram Media Player (MPC-HC + MPV)"_q);
-	dlg.resize(860, 580);
-	dlg.setStyleSheet(u"QDialog { background:#181c24; color:#e6ecf5; } QLabel, QCheckBox { color:#e6ecf5; } QTreeWidget, QTableWidget, QLineEdit, QComboBox, QSpinBox { background:#11151c; color:#e6ecf5; border:1px solid #2d3646; border-radius:4px; } QHeaderView::section { background:#1f2532; color:#cdd8e8; border:1px solid #2d3646; padding:4px; }"_q);
+	dlg.setWindowTitle(u"Options"_q);
+	dlg.resize(820, 560);
+	dlg.setStyleSheet(
+		u"QDialog { background:#1e1e1e; color:#e0e0e0; font-family:'Segoe UI',sans-serif; font-size:12px; }"
+		"QLabel, QCheckBox, QRadioButton { color:#e0e0e0; background:transparent; }"
+		"QTreeWidget { background:#232323; color:#dcdcdc; border:1px solid #3f3f3f; outline:0; }"
+		"QTreeWidget::item { padding:3px 6px; }"
+		"QTreeWidget::item:selected { background:#353535; color:#ffffff; }"
+		"QFrame#sgOptPane { background:#232323; border:1px solid #3f3f3f; }"
+		"QLabel#sgOptHeader { background:#333333; color:#ffffff; font-weight:600; font-size:12px; padding:5px 10px; border-bottom:1px solid #444444; }"
+		"QTableWidget, QLineEdit, QComboBox, QSpinBox { background:#1c1c1c; color:#e0e0e0; border:1px solid #454545; border-radius:0px; padding:2px 5px; }"
+		"QHeaderView::section { background:#2c2c2c; color:#dcdcdc; border:1px solid #3f3f3f; padding:4px; }"
+		"QPushButton { background:#2e2e2e; color:#e0e0e0; border:1px solid #4f4f4f; border-radius:0px; padding:4px 16px; min-width:68px; }"
+		"QPushButton:hover { background:#3c3c3c; border-color:#686868; color:#ffffff; }"
+		"QPushButton:pressed { background:#484848; }"
+		"QGroupBox { border:1px solid #3f3f3f; margin-top:8px; padding-top:10px; color:#dcdcdc; }"
+		"QGroupBox::title { subcontrol-origin:margin; left:8px; padding:0 4px; }"_q);
 
 	auto *mainV = new QVBoxLayout(&dlg);
+	mainV->setContentsMargins(10, 10, 10, 10);
+	mainV->setSpacing(8);
+
 	auto *split = new QSplitter(Qt::Horizontal, &dlg);
 
+	// Left hierarchical MPC-HC Options Tree (1:1 parity with MPC-HC 2.8.7)
 	auto *tree = new QTreeWidget(split);
 	tree->setHeaderHidden(true);
-	tree->setFixedWidth(210);
+	tree->setFixedWidth(195);
+	tree->setIndentation(14);
+
 	auto *itPlayer = new QTreeWidgetItem(tree, { u"Player"_q });
-	auto *itFs = new QTreeWidgetItem(tree, { u"Fullscreen & Mouse"_q });
-	auto *itPlayback = new QTreeWidgetItem(tree, { u"Playback & Output"_q });
-	auto *itMpv = new QTreeWidgetItem(tree, { u"MPV Options (All)"_q });
+	(void)new QTreeWidgetItem(itPlayer, { u"Toolbar"_q });
+	(void)new QTreeWidgetItem(itPlayer, { u"User Interface"_q });
+	(void)new QTreeWidgetItem(itPlayer, { u"Formats"_q });
+	auto *itKeys = new QTreeWidgetItem(itPlayer, { u"Keys"_q });
+	auto *itMouse = new QTreeWidgetItem(itPlayer, { u"Mouse"_q });
+	(void)new QTreeWidgetItem(itPlayer, { u"Logo"_q });
+
+	auto *itPlayback = new QTreeWidgetItem(tree, { u"Playback"_q });
+	auto *itOutput = new QTreeWidgetItem(itPlayback, { u"Output"_q });
+	auto *itShaders = new QTreeWidgetItem(itPlayback, { u"Shaders"_q });
+	auto *itFullscreen = new QTreeWidgetItem(itPlayback, { u"Fullscreen"_q });
+	auto *itCapture = new QTreeWidgetItem(itPlayback, { u"Capture"_q });
+
+	auto *itInternal = new QTreeWidgetItem(tree, { u"Internal Filters"_q });
+	auto *itAudioSw = new QTreeWidgetItem(itInternal, { u"Audio Switcher"_q });
+	auto *itAudioRend = new QTreeWidgetItem(itInternal, { u"Audio Renderer"_q });
+
+	auto *itExternal = new QTreeWidgetItem(tree, { u"External Filters"_q });
+
+	auto *itSubtitles = new QTreeWidgetItem(tree, { u"Subtitles"_q });
+	auto *itSubStyle = new QTreeWidgetItem(itSubtitles, { u"Default Style"_q });
+	auto *itSubMisc = new QTreeWidgetItem(itSubtitles, { u"Misc"_q });
+
+	auto *itTweaks = new QTreeWidgetItem(tree, { u"Tweaks"_q });
+	auto *itMisc = new QTreeWidgetItem(tree, { u"Miscellaneous"_q });
+	auto *itAdvanced = new QTreeWidgetItem(tree, { u"Advanced"_q });
 	tree->expandAll();
 
-	auto *pages = new QStackedWidget(split);
+	// Right pane frame with MPC-HC dark section banner
+	auto *rightFrame = new QFrame(split);
+	rightFrame->setObjectName(u"sgOptPane"_q);
+	auto *rightV = new QVBoxLayout(rightFrame);
+	rightV->setContentsMargins(0, 0, 0, 0);
+	rightV->setSpacing(0);
+	auto *headerLbl = new QLabel(u"Player"_q, rightFrame);
+	headerLbl->setObjectName(u"sgOptHeader"_q);
+	rightV->addWidget(headerLbl);
 
-	// Page 0: Player
+	auto *pages = new QStackedWidget(rightFrame);
+	rightV->addWidget(pages, 1);
+
+	// Page 0: Player (General, User Interface, Toolbar, Formats, Logo)
 	auto *p0 = new QWidget(pages);
 	auto *f0 = new QFormLayout(p0);
+	f0->setContentsMargins(14, 12, 14, 12);
+	f0->setSpacing(8);
 	auto *cbAutoPlay = new QCheckBox(u"Auto-play on playlist creation or new file addition"_q, p0);
 	cbAutoPlay->setChecked(cfg.mpv_autoplay_on_playlist);
+	auto *cbRememberPos = new QCheckBox(u"Remember file position"_q, p0);
+	cbRememberPos->setChecked(cfg.mpv_remember_position);
+	auto *cbAutoAdv = new QCheckBox(u"Auto-advance to next playlist item"_q, p0);
+	cbAutoAdv->setChecked(cfg.mpv_auto_advance);
 	auto *cbSeekThumb = new QCheckBox(u"Show thumbnail preview when hovering over seekbar"_q, p0);
 	cbSeekThumb->setChecked(cfg.mpv_seekbar_thumbnails);
-	auto *cbFastSeek = new QCheckBox(u"Fast keyframe seek (recommended for zero-lag Telegram streaming)"_q, p0);
+	auto *cbFastSeek = new QCheckBox(u"Fast seek (on keyframe)"_q, p0);
 	cbFastSeek->setChecked(cfg.mpv_fast_seek_keyframes);
+	auto *cmbStyle = new QComboBox(p0);
+	cmbStyle->addItem(u"MPC-HC Classic Dark (Default)"_q, u"mpc-hc"_q);
+	cmbStyle->addItem(u"MPV Minimal Floating OSC"_q, u"mpv"_q);
+	cmbStyle->setCurrentIndex(cfg.mpv_ui_style == "mpv" ? 1 : 0);
+	f0->addRow(u"Interface Theme:"_q, cmbStyle);
 	f0->addRow(cbAutoPlay);
+	f0->addRow(cbRememberPos);
+	f0->addRow(cbAutoAdv);
 	f0->addRow(cbSeekThumb);
 	f0->addRow(cbFastSeek);
 	pages->addWidget(p0);
 
-	// Page 1: Fullscreen & Mouse
+	// Page 1: Fullscreen & Mouse (Includes Issue #134 simplified fullscreen controls toggle, disabled by default)
 	auto *p1 = new QWidget(pages);
 	auto *f1 = new QFormLayout(p1);
+	f1->setContentsMargins(14, 12, 14, 12);
+	f1->setSpacing(8);
 	auto *cmbFsMode = new QComboBox(p1);
 	cmbFsMode->addItem(u"Borderless Fullscreen (Instant, zero-flicker)"_q, u"borderless"_q);
 	cmbFsMode->addItem(u"Exclusive Fullscreen (Topmost hardware priority)"_q, u"exclusive"_q);
 	cmbFsMode->setCurrentIndex(cfg.mpv_fullscreen_mode == "exclusive" ? 1 : 0);
 
 	auto *cmbDblClick = new QComboBox(p1);
-	cmbDblClick->addItem(u"Toggle Fullscreen (Borderless / Exclusive)"_q, u"fullscreen"_q);
-	cmbDblClick->addItem(u"Maximize Window (Bordered Fullscreen)"_q, u"maximize"_q);
+	cmbDblClick->addItem(u"Toggle Fullscreen"_q, u"fullscreen"_q);
+	cmbDblClick->addItem(u"Maximize Window"_q, u"maximize"_q);
 	cmbDblClick->addItem(u"Play / Pause"_q, u"play_pause"_q);
 	cmbDblClick->setCurrentIndex(
 		cfg.mpv_double_click_action == "maximize" ? 1
 		: ((cfg.mpv_double_click_action == "play_pause" || cfg.mpv_double_click_action == "playpause") ? 2 : 0));
 
-	auto *cbHideCursor = new QCheckBox(u"Auto-hide mouse pointer in Exclusive / Borderless Fullscreen"_q, p1);
+	auto *cbFsShowCtrl = new QCheckBox(u"Show controls when moving mouse in fullscreen"_q, p1);
+	cbFsShowCtrl->setChecked(cfg.mpv_fullscreen_show_controls_on_move);
+	auto *cbFsSimple = new QCheckBox(u"Use simplified floating controls in fullscreen mode"_q, p1);
+	cbFsSimple->setChecked(cfg.mpv_fullscreen_simple_controls);
+	cbFsSimple->setToolTip(u"When disabled (default), fullscreen hover reveals the complete windowed playback controls."_q);
+	auto *cbHideCursor = new QCheckBox(u"Auto-hide mouse pointer in fullscreen"_q, p1);
 	cbHideCursor->setChecked(cfg.mpv_hide_cursor_fullscreen);
 	auto *spCursorDelay = new QSpinBox(p1);
 	spCursorDelay->setRange(200, 15000);
 	spCursorDelay->setSingleStep(200);
 	spCursorDelay->setSuffix(u" ms"_q);
 	spCursorDelay->setValue(cfg.mpv_cursor_hide_delay_ms);
-	auto *cbFsShowCtrl = new QCheckBox(u"Reveal toolbar/menus when moving mouse in Fullscreen"_q, p1);
-	cbFsShowCtrl->setChecked(cfg.mpv_fullscreen_show_controls_on_move);
 
 	f1->addRow(u"Fullscreen Mode:"_q, cmbFsMode);
-	f1->addRow(u"Double-Click Video Area:"_q, cmbDblClick);
+	f1->addRow(u"Double-Click Video:"_q, cmbDblClick);
+	f1->addRow(cbFsShowCtrl);
+	f1->addRow(cbFsSimple);
 	f1->addRow(cbHideCursor);
 	f1->addRow(u"Pointer Hide Delay:"_q, spCursorDelay);
-	f1->addRow(cbFsShowCtrl);
 	pages->addWidget(p1);
 
-	// Page 2: Playback & Output
+	// Page 2: Playback / Output / Shaders / Internal Filters / Subtitles
 	auto *p2 = new QWidget(pages);
 	auto *f2 = new QFormLayout(p2);
+	f2->setContentsMargins(14, 12, 14, 12);
+	f2->setSpacing(8);
 	auto *cmbHwdec = new QComboBox(p2);
-	for (const char *m : { "auto", "auto-copy", "d3d11va", "d3d11va-copy", "no" }) {
+	for (const char *m : { "d3d11va", "auto", "auto-copy", "d3d11va-copy", "no" }) {
 		cmbHwdec->addItem(QString::fromLatin1(m), QString::fromLatin1(m));
 	}
 	int hwIdx = cmbHwdec->findData(QString::fromStdString(cfg.mpv_hwdec));
 	cmbHwdec->setCurrentIndex(hwIdx >= 0 ? hwIdx : 0);
+
+	auto *cmbShader = new QComboBox(p2);
+	for (const char *s : { "none", "deband", "anime4k-fast", "anime4k-hq" }) {
+		cmbShader->addItem(QString::fromLatin1(s), QString::fromLatin1(s));
+	}
+	int shIdx = cmbShader->findData(QString::fromStdString(cfg.mpv_shader_preset));
+	cmbShader->setCurrentIndex(shIdx >= 0 ? shIdx : 0);
+
+	auto *cbHdr = new QCheckBox(u"Enable HDR10 / HLG to SDR tone-mapping (libplacebo)"_q, p2);
+	cbHdr->setChecked(cfg.mpv_hdr_tonemap);
+
 	auto *spVol = new QSpinBox(p2);
 	spVol->setRange(0, 200);
 	spVol->setSuffix(u"%"_q);
 	spVol->setValue(_player ? std::clamp(int(_player->volume()), 0, 200) : 100);
+
+	f2->addRow(u"Video Renderer:"_q, new QLabel(u"libmpv GPU (D3D11 + libass)"_q, p2));
 	f2->addRow(u"Hardware Decoder (hwdec):"_q, cmbHwdec);
+	f2->addRow(u"GLSL Shader Preset:"_q, cmbShader);
+	f2->addRow(cbHdr);
 	f2->addRow(u"Default Volume:"_q, spVol);
 	pages->addWidget(p2);
 
-	// Page 3: ALL MPV Options exposed by libmpv
+	// Page 3: Advanced (Complete libmpv Options Table — 100% MPV backend parity)
 	auto *p3 = new QWidget(pages);
 	auto *v3 = new QVBoxLayout(p3);
+	v3->setContentsMargins(10, 10, 10, 10);
+	v3->setSpacing(6);
 	auto *filterRow = new QHBoxLayout();
 	auto *searchEdit = new QLineEdit(p3);
 	searchEdit->setPlaceholderText(u"Filter all libmpv options (e.g. hwdec, cache, vo, sub-, audio-, demuxer-)..."_q);
@@ -2275,7 +2487,7 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 
 	auto *table = new QTableWidget(p3);
 	table->setColumnCount(4);
-	table->setHorizontalHeaderLabels({ u"MPV Option"_q, u"Type"_q, u"Current / Saved Value"_q, u"Range / Info"_q });
+	table->setHorizontalHeaderLabels({ u"Setting (MPV Option)"_q, u"Type"_q, u"Value"_q, u"Range / Info"_q });
 	table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
 	table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
 	table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
@@ -2289,8 +2501,8 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 	auto *optNameLbl = new QLabel(u"Select an option above"_q, p3);
 	auto *optValEdit = new QLineEdit(p3);
 	optValEdit->setPlaceholderText(u"New value..."_q);
-	auto *btnApplyOpt = new QPushButton(u"Apply Option"_q, p3);
-	auto *btnResetOpt = new QPushButton(u"Remove Override"_q, p3);
+	auto *btnApplyOpt = new QPushButton(u"Set"_q, p3);
+	auto *btnResetOpt = new QPushButton(u"Reset"_q, p3);
 	editRow->addWidget(optNameLbl);
 	editRow->addWidget(optValEdit, 1);
 	editRow->addWidget(btnApplyOpt);
@@ -2325,7 +2537,7 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 			table->setItem(row, 3, new QTableWidgetItem(infoStr));
 			++shown;
 		}
-		countLbl->setText(QString("%1 / %2 options").arg(shown).arg(allNames.size()));
+		countLbl->setText(QString("%1 / %2").arg(shown).arg(allNames.size()));
 	};
 	populateTable(QString());
 
@@ -2369,23 +2581,31 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 	pages->addWidget(p3);
 
 	connect(tree, &QTreeWidget::currentItemChanged, &dlg, [&](QTreeWidgetItem *cur, QTreeWidgetItem *) {
-		if (cur == itPlayer) pages->setCurrentIndex(0);
-		else if (cur == itFs) pages->setCurrentIndex(1);
-		else if (cur == itPlayback) pages->setCurrentIndex(2);
-		else if (cur == itMpv) pages->setCurrentIndex(3);
+		if (!cur) return;
+		headerLbl->setText(cur->text(0));
+		if (cur == itFullscreen || cur == itMouse || cur == itKeys) {
+			pages->setCurrentIndex(1);
+		} else if (cur == itPlayback || cur == itOutput || cur == itShaders || cur == itCapture
+			|| cur == itInternal || cur == itAudioSw || cur == itAudioRend
+			|| cur == itExternal || cur == itSubtitles || cur == itSubStyle || cur == itSubMisc) {
+			pages->setCurrentIndex(2);
+		} else if (cur == itAdvanced || cur == itTweaks || cur == itMisc) {
+			pages->setCurrentIndex(3);
+		} else {
+			pages->setCurrentIndex(0);
+		}
 	});
 	const int startIdx = std::clamp(initialPage, 0, 3);
-	tree->setCurrentItem(startIdx == 0 ? itPlayer : startIdx == 1 ? itFs : startIdx == 2 ? itPlayback : itMpv);
+	tree->setCurrentItem(startIdx == 0 ? itPlayer : startIdx == 1 ? itFullscreen : startIdx == 2 ? itOutput : itAdvanced);
 	pages->setCurrentIndex(startIdx);
 
 	mainV->addWidget(split, 1);
-	auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-	connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-	connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-	mainV->addWidget(btns);
 
-	if (dlg.exec() == QDialog::Accepted) {
+	auto applySettings = [&]() {
+		cfg.mpv_ui_style = cmbStyle->currentData().toString().toStdString();
 		cfg.mpv_autoplay_on_playlist = cbAutoPlay->isChecked();
+		cfg.mpv_remember_position = cbRememberPos->isChecked();
+		cfg.mpv_auto_advance = cbAutoAdv->isChecked();
 		cfg.mpv_seekbar_thumbnails = cbSeekThumb->isChecked();
 		cfg.mpv_fast_seek_keyframes = cbFastSeek->isChecked();
 		cfg.mpv_fullscreen_mode = cmbFsMode->currentData().toString().toStdString();
@@ -2393,16 +2613,32 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 		cfg.mpv_hide_cursor_fullscreen = cbHideCursor->isChecked();
 		cfg.mpv_cursor_hide_delay_ms = spCursorDelay->value();
 		cfg.mpv_fullscreen_show_controls_on_move = cbFsShowCtrl->isChecked();
+		cfg.mpv_fullscreen_simple_controls = cbFsSimple->isChecked();
 		cfg.mpv_hwdec = cmbHwdec->currentData().toString().toStdString();
+		cfg.mpv_shader_preset = cmbShader->currentData().toString().toStdString();
+		cfg.mpv_hdr_tonemap = cbHdr->isChecked();
 		cfg.mpv_custom_options = customOpts;
 		tsb::RuntimeSettings savedCfg{};
 		std::string saveErr;
 		rt.config().save_runtime(cfg, savedCfg, saveErr);
+		applyUiStyle(QString::fromStdString(cfg.mpv_ui_style));
 		_player->setAutoPlayOnPlaylist(cfg.mpv_autoplay_on_playlist);
 		_player->setFastSeekKeyframes(cfg.mpv_fast_seek_keyframes);
 		_player->setHwdec(QString::fromStdString(cfg.mpv_hwdec));
 		_player->setVolume(spVol->value());
 		_player->applyCustomMpvOptions(cfg.mpv_custom_options);
+	};
+
+	auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply, &dlg);
+	connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+	connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+	if (auto *ab = btns->button(QDialogButtonBox::Apply)) {
+		connect(ab, &QPushButton::clicked, &dlg, applySettings);
+	}
+	mainV->addWidget(btns);
+
+	if (dlg.exec() == QDialog::Accepted) {
+		applySettings();
 	}
 }
 

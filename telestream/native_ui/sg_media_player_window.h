@@ -32,6 +32,8 @@ public:
 	void openSingleUrl(const QString &url, const QString &title = QString());
 	void openPlaylistUrl(const QString &playlistUrlOrLocalPath, const QString &label = QString(), bool showDrawer = true);
 	void openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex = 0, const QString &label = QString(), bool showDrawer = true);
+	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool showDrawer = true);
+	[[nodiscard]] bool hasPlaylistItems() const;
 
 	void setPlaylistDrawerVisible(bool visible);
 	[[nodiscard]] bool isPlaylistDrawerVisible() const;
@@ -158,6 +160,9 @@ private:
 	QPushButton *_frameFwdBtn = nullptr;
 	QPushButton *_muteBtn = nullptr;
 	QSlider *_volumeSlider = nullptr;
+	QLabel *_volumePctLabel = nullptr;
+	QPushButton *_playlistCloseBtn = nullptr;
+	bool _fsControlsVisible = false;
 	QPushButton *_speedBtn = nullptr;
 	QPushButton *_chaptersBtn = nullptr;
 	QPushButton *_audioBtn = nullptr;
@@ -199,5 +204,7 @@ private:
 void OpenMediaInInternalPlayer(const QString &url, const QString &title = QString());
 void OpenPlaylistInInternalPlayer(const QString &playlistUrlOrLocalPath, const QString &label = QString());
 void OpenPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries, int startIndex = 0, const QString &label = QString());
+void AppendPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries);
+[[nodiscard]] bool HasInternalPlayerPlaylist();
 
 } // namespace Settings
