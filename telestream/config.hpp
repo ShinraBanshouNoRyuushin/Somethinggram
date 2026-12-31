@@ -17,7 +17,7 @@ namespace tsb {
 
 using json = nlohmann::json;
 
-inline constexpr const char* kVersionString = "5.4.0";
+inline constexpr const char* kVersionString = "5.7.7";
 inline constexpr const char* kRuntimeSettingsFile = "telestreambot.settings.json";
 
 inline std::string trim_copy(std::string s) {
@@ -170,7 +170,8 @@ struct RuntimeSettings {
     bool offline_gui_test_mode = false;      // v5.6.1 #94: No-Login Offline GUI & Feature Test Mode (Pseudo-Session)
     bool mpv_internal_player_enabled = true; // v5.7.0: Embedded libmpv internal media player
     std::string mpv_vo = "gpu";              // v5.7.4: libmpv video output (gpu+d3d11 default for Win32 child HWND stability; gpu-next|gpu|d3d11)
-    std::string mpv_hwdec = "auto";     // v5.7.4: libmpv hardware decode (auto-safe|d3d11va-copy|d3d11va|no)
+    std::string mpv_hwdec = "d3d11va";  // v5.7.7 (#132): zero-copy D3D11VA default with auto-safe fallback
+    std::string mpv_ui_style = "mpc-hc"; // v5.7.7 (#130): "mpc-hc" (1:1 classic chrome) | "mpv" (1:1 floating OSC HUD)
     bool mpv_hdr_tonemap = true;             // v5.7.0: libplacebo HDR10/HLG-to-SDR tone-mapping
     std::string mpv_shader_preset = "none";  // v5.7.0: GLSL preset (none|deband|anime4k-fast|anime4k-hq)
     bool mpv_auto_advance = true;            // v5.7.0: Auto-advance playlist queue
@@ -329,6 +330,7 @@ struct RuntimeSettings {
             {"mpv_internal_player_enabled", mpv_internal_player_enabled},
             {"mpv_vo", mpv_vo},
             {"mpv_hwdec", mpv_hwdec},
+            {"mpv_ui_style", mpv_ui_style},
             {"mpv_hdr_tonemap", mpv_hdr_tonemap},
             {"mpv_shader_preset", mpv_shader_preset},
             {"mpv_auto_advance", mpv_auto_advance},
@@ -443,6 +445,8 @@ struct RuntimeSettings {
             base.mpv_vo = j["mpv_vo"].get<std::string>();
         if (j.contains("mpv_hwdec") && j["mpv_hwdec"].is_string())
             base.mpv_hwdec = j["mpv_hwdec"].get<std::string>();
+        if (j.contains("mpv_ui_style") && j["mpv_ui_style"].is_string())
+            base.mpv_ui_style = j["mpv_ui_style"].get<std::string>();
         if (j.contains("mpv_hdr_tonemap") && j["mpv_hdr_tonemap"].is_boolean())
             base.mpv_hdr_tonemap = j["mpv_hdr_tonemap"].get<bool>();
         if (j.contains("mpv_shader_preset") && j["mpv_shader_preset"].is_string())

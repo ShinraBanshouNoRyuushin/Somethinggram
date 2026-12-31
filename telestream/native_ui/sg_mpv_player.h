@@ -242,7 +242,7 @@ private:
 
 	// Cached options
 	QString _vo = u"gpu"_q;
-	QString _hwdec = u"auto"_q;
+	QString _hwdec = u"d3d11va"_q;
 	bool _hdrToneMap = true;
 	QString _shaderPreset = u"none"_q;
 	bool _autoAdvance = true;

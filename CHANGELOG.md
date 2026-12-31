@@ -2,6 +2,37 @@
 
 All notable changes to **Somethinggram** are documented in this file.
 
+## [v5.7.7-tdesktop-7.5.3] - 2026-12-30
+
+### Fixed
+- **Multi-File Playback Foreground Focus (#126)**: Added `bringToForegroundWin32()` using `AllowSetForegroundWindow(ASFW_ANY)`, `AttachThreadInput`, `SetWindowPos(HWND_TOPMOST -> HWND_NOTOPMOST)`, and `SetForegroundWindow` with `0ms`/`120ms` follow-up timers so launching single or multi-file playback always raises and focuses the media player window above Somethinggram.
+- **Fullscreen Collapse on Mouse Movement (#127)**: Eliminated layout-bar `show()` calls inside `handleVideoMouseMove()` during fullscreen. Fullscreen now keeps `_videoSurface` edge-to-edge and reveals only a frameless translucent floating MPV OSC overlay (`_fsOscOverlay`) without altering window layout or fullscreen flags.
+- **Carved Selection-Order Badge (#128)**: Upgraded selection-order badge painting in `history_view_message.cpp` to a carved metallic-enamel beveled ring with specular highlight and engraved drop-shadow numeral across selected messages.
+- **Windows Explorer `Ctrl+Click` / `Shift+Click` Selection (#129)**: Added automatic selection anchor fallback from `_selected` when `reg.anchor() == 0` so `Shift+Click` contiguous range selection and `Ctrl+Click` individual toggles work reliably, with `[SELECTION]` diagnostics.
+- **1:1 MPC-HC Classic Chrome & Switchable 1:1 MPV Floating OSC HUD (#130)**: Removed the non-authentic 40 px custom `_topBar` and noisy bottom text-pill buttons, delivering authentic 1:1 MPC-HC Classic Chrome (menu bar + full-bleed video + classic seekbar/icon transport + status bar) plus a switchable `View -> Player UI Style -> MPV Floating OSC HUD` mode; removed deprecated `stream-lavf-o` libmpv option.
+- **Win32 Exit Crash `0xC0000005` (#131)**: Connected `QCoreApplication::aboutToQuit` to `SgMediaPlayerWindow::shutdownForQuit()`, cleanly stopping timers, destroying floating overlays, removing the native Win32 mouse event filter, and shutting down `libmpv` before `QApplication` tears down HWNDs.
+- **Zero-Copy D3D11VA Hardware Decoding (#132)**: Defaulted `mpv_hwdec` to `d3d11va` with `hwdec-codecs=all` and clean stream-stop abort guard before loading a new URL.
+
+### Added
+- **Deepest-Level Diagnostic Logging & Win32 SEH Crash Minidumps (#133)**: Added dynamic `dbghelp.dll` symbolized stack backtrace + `MiniDumpWriteDump` (`.dmp`) capture in `ConsoleHub::win32_unhandled_exception_filter`, structured `[WIN32_FOCUS]`, `[FULLSCREEN]`, `[SELECTION]`, and `[MPV_DEEP]` log categories, and synced `CHANGELOG.md` through `v5.7.7`.
+
+## [v5.7.6-tdesktop-7.5.3] - 2026-12-29
+
+### Added
+- Instant borderless & exclusive fullscreen modes, seekbar thumbnail previews, fast keyframe seek, and 100% MPV option parity dialog (`O`).
+- Auto-play on playlist creation, mouse wheel seek/volume, and Win32 click-through native mouse filter over embedded `libmpv` HWND.
+
+## [v5.7.0 – v5.7.5-tdesktop-7.5.3] - 2026-12-20 to 2026-12-28
+
+### Added
+- Native C++23 Somethinggram fork based on Telegram Desktop `v7.5.3` with embedded `libmpv-2.dll` internal media player (`gpu` + `d3d11`), M3U/M3U8 livestream playlist dock, Selection-Order Registry (`1..N`), Special Messages resizable dock, and unified async logger (`logs/somethinggram_log_*.log`).
+- Offline Post-Auth Pseudo-Session DC Mimicry (`--sg-lbbdsa-pseudo-session`) and Pseudo-Interactive Live Windows VM LBBDSA verification.
+
+## [v4.45.0 – v5.6.1] - 2026-12-05 to 2026-12-19
+
+### Added
+- Cross-group pipelined Fair-Share 32 MiB MTProto uploads, hardened loopback-only (`127.0.0.1`) streaming media server, smart MTU auto-fix guard, resizable Proxy Settings popup, and centralized logging consolidation.
+
 ## [v4.44.0] - 2026-12-04
 
 ### Added

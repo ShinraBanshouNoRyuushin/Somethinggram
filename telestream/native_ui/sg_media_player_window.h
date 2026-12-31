@@ -97,6 +97,11 @@ private:
 	void openExternalCurrent();
 	void cycleRepeatMode();
 	void updateAbLoopButton();
+	void bringToForegroundWin32(const char *reason);
+	void buildFloatingOscOverlay();
+	void positionAndShowFloatingOsc();
+	void applyUiStyle(const QString &style);
+	void shutdownForQuit();
 
 	SgMpvPlayer *_player = nullptr;
 	SgWin32VideoMouseFilter *_nativeMouseFilter = nullptr;
@@ -104,6 +109,12 @@ private:
 	bool _seeking = false;
 	bool _alwaysOnTop = false;
 	bool _isCustomFullscreen = false;
+	bool _shutdownDone = false;
+	QString _uiStyle = u"mpc-hc"_q;
+	QWidget *_fsOscOverlay = nullptr;
+	QPushButton *_oscPlayBtn = nullptr;
+	QLabel *_oscTimeLabel = nullptr;
+	QPushButton *_oscFsBtn = nullptr;
 	QPoint _lastFullscreenCursorPos;
 	bool _preFsMaximized = false;
 	bool _preFsPlaylistVisible = false;

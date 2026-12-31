@@ -535,11 +535,10 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 	_autoHideTimer->setSingleShot(true);
 	_autoHideTimer->setInterval(2000);
 	connect(_autoHideTimer, &QTimer::timeout, this, [this] {
-		if (_isCustomFullscreen && !_playlistDrawer->isVisible()) {
-			if (_menuBar) _menuBar->hide();
-			_topBar->hide();
-			_bottomBar->hide();
-			if (_statusBar) _statusBar->hide();
+		if (_fsOscOverlay && _fsOscOverlay->isVisible()) {
+			_fsOscOverlay->hide();
+			TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"DEBUG", "FULLSCREEN", "Floating OSC overlay auto-hidden.");
 		}
 	});
 
@@ -625,16 +624,43 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 
 	buildUi();
 	buildMenuBar();
+	buildFloatingOscOverlay();
 	connectPlayerSignals();
 	applySomethinggramTheme();
+
+	const auto initCfg = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+	applyUiStyle(QString::fromStdString(initCfg.mpv_ui_style));
 
 	_nativeMouseFilter = new SgWin32VideoMouseFilter(this, _videoSurface);
 	if (qApp) {
 		qApp->installNativeEventFilter(_nativeMouseFilter);
+		connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+			shutdownForQuit();
+		});
 	}
 }
 
-SgMediaPlayerWindow::~SgMediaPlayerWindow() {
+void SgMediaPlayerWindow::shutdownForQuit() {
+	if (_shutdownDone) return;
+	_shutdownDone = true;
+	TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV_DEEP", "SgMediaPlayerWindow::shutdownForQuit() — releasing timers, overlays, native filter, and libmpv.");
+	if (_autoHideTimer) _autoHideTimer->stop();
+	if (_cursorHideTimer) _cursorHideTimer->stop();
+	if (_seekDebounceTimer) _seekDebounceTimer->stop();
+	if (_thumbDebounceTimer) _thumbDebounceTimer->stop();
+	if (_singleClickTimer) _singleClickTimer->stop();
+	restoreFullscreenCursor();
+	if (_fsOscOverlay) {
+		_fsOscOverlay->hide();
+		_fsOscOverlay->deleteLater();
+		_fsOscOverlay = nullptr;
+	}
+	if (gThumbPopup) {
+		gThumbPopup->hide();
+		gThumbPopup->deleteLater();
+		gThumbPopup = nullptr;
+	}
 	if (_nativeMouseFilter) {
 		if (qApp) {
 			qApp->removeNativeEventFilter(_nativeMouseFilter);
@@ -642,9 +668,17 @@ SgMediaPlayerWindow::~SgMediaPlayerWindow() {
 		delete _nativeMouseFilter;
 		_nativeMouseFilter = nullptr;
 	}
+	if (_player) {
+		_player->shutdown();
+	}
+	hide();
 	if (gPlayerInstance == this) {
 		gPlayerInstance = nullptr;
 	}
+}
+
+SgMediaPlayerWindow::~SgMediaPlayerWindow() {
+	shutdownForQuit();
 }
 
 void SgMediaPlayerWindow::buildUi() {
@@ -694,6 +728,8 @@ void SgMediaPlayerWindow::buildUi() {
 	topLay->addWidget(_pinBtn);
 	topLay->addWidget(_playlistToggleBtn);
 	topLay->addWidget(_externalBtn);
+	// v5.7.7 (#130): Authentic 1:1 MPC-HC Classic Chrome has no custom 40px top bar; keep hidden
+	_topBar->hide();
 	mainLayout->addWidget(_topBar);
 
 	// Native video surface HWND
@@ -780,28 +816,37 @@ void SgMediaPlayerWindow::buildUi() {
 	_settingsBtn = MakeToolBtn(_bottomBar, u"⚙"_q, u"Player Options & MPV Settings (O)"_q, 34);
 	_fullscreenBtn = MakeToolBtn(_bottomBar, u"⛶"_q, u"Fullscreen (F / Double-Click)"_q, 34);
 
-	ctrlRow->addWidget(_prevBtn);
+	// v5.7.7 (#130): Authentic 1:1 MPC-HC classic icon transport bar (text pills moved into top MPC-HC menus)
+	_prevChapterBtn->hide();
+	_nextChapterBtn->hide();
+	_chaptersBtn->hide();
+	_audioBtn->hide();
+	_subBtn->hide();
+	_abLoopBtn->hide();
+	_videoBtn->hide();
+
+	auto *plIconBtn = MakeToolBtn(_bottomBar, u"☰"_q, u"Toggle Playlist Drawer (P)"_q, 30);
+	connect(plIconBtn, &QPushButton::clicked, this, [this] {
+		setPlaylistDrawerVisible(!isPlaylistDrawerVisible());
+	});
+
 	ctrlRow->addWidget(_playPauseBtn);
 	ctrlRow->addWidget(_stopBtn);
+	ctrlRow->addSpacing(4);
+	ctrlRow->addWidget(_prevBtn);
 	ctrlRow->addWidget(_nextBtn);
-	ctrlRow->addSpacing(3);
-	ctrlRow->addWidget(_prevChapterBtn);
-	ctrlRow->addWidget(_nextChapterBtn);
-	ctrlRow->addSpacing(3);
+	ctrlRow->addSpacing(4);
 	ctrlRow->addWidget(_frameBackBtn);
 	ctrlRow->addWidget(_frameFwdBtn);
-	ctrlRow->addSpacing(6);
+	ctrlRow->addSpacing(8);
 	ctrlRow->addWidget(_timeLabel);
 	ctrlRow->addStretch(1);
+	ctrlRow->addWidget(_speedBtn);
+	ctrlRow->addSpacing(4);
 	ctrlRow->addWidget(_muteBtn);
 	ctrlRow->addWidget(_volumeSlider);
 	ctrlRow->addSpacing(4);
-	ctrlRow->addWidget(_speedBtn);
-	ctrlRow->addWidget(_chaptersBtn);
-	ctrlRow->addWidget(_audioBtn);
-	ctrlRow->addWidget(_subBtn);
-	ctrlRow->addWidget(_abLoopBtn);
-	ctrlRow->addWidget(_videoBtn);
+	ctrlRow->addWidget(plIconBtn);
 	ctrlRow->addWidget(_settingsBtn);
 	ctrlRow->addWidget(_fullscreenBtn);
 	botLay->addLayout(ctrlRow);
@@ -958,6 +1003,23 @@ void SgMediaPlayerWindow::buildMenuBar() {
 	});
 	viewMenu->addAction(u"Fullscreen (Borderless / Exclusive)\tF"_q, this, [this] { toggleFullscreenMode(); });
 	viewMenu->addAction(u"Always on Top\tCtrl+T"_q, this, [this] { toggleAlwaysOnTop(); });
+	auto *styleSub = viewMenu->addMenu(u"Player UI Style"_q);
+	styleSub->addAction(u"MPC-HC Classic (1:1 Chrome)"_q, this, [this] {
+		applyUiStyle(u"mpc-hc"_q);
+		auto &rt = TeleStream::TeleStreamRuntime::instance();
+		auto cfg = rt.config().get_runtime();
+		cfg.mpv_ui_style = "mpc-hc";
+		tsb::RuntimeSettings saved{}; std::string err;
+		rt.config().save_runtime(cfg, saved, err);
+	});
+	styleSub->addAction(u"MPV Floating OSC HUD (1:1)"_q, this, [this] {
+		applyUiStyle(u"mpv"_q);
+		auto &rt = TeleStream::TeleStreamRuntime::instance();
+		auto cfg = rt.config().get_runtime();
+		cfg.mpv_ui_style = "mpv";
+		tsb::RuntimeSettings saved{}; std::string err;
+		rt.config().save_runtime(cfg, saved, err);
+	});
 	auto *presetsSub = viewMenu->addMenu(u"Presets"_q);
 	presetsSub->addAction(u"Minimal\t1"_q, this, [this] {
 		if (_topBar) _topBar->hide();
@@ -970,7 +1032,7 @@ void SgMediaPlayerWindow::buildMenuBar() {
 	});
 	presetsSub->addAction(u"Normal\t3"_q, this, [this] {
 		if (_menuBar) _menuBar->show();
-		if (_topBar) _topBar->show();
+		if (_topBar) _topBar->hide();
 		if (_bottomBar) _bottomBar->show();
 		if (_statusBar) _statusBar->show();
 	});
@@ -1232,13 +1294,139 @@ void SgMediaPlayerWindow::updateFallbackBanner() {
 	}
 }
 
+void SgMediaPlayerWindow::bringToForegroundWin32(const char *reason) {
+	show();
+	raise();
+	activateWindow();
+#ifdef Q_OS_WIN
+	auto forceFocusOnce = [this, reason](const char *stage) {
+		if (_shutdownDone || !isVisible()) return;
+		HWND hwnd = reinterpret_cast<HWND>(winId());
+		if (!hwnd) return;
+		HWND fgBefore = ::GetForegroundWindow();
+		::AllowSetForegroundWindow(ASFW_ANY);
+		if (::IsIconic(hwnd)) {
+			::ShowWindow(hwnd, SW_RESTORE);
+		}
+		DWORD fgTid = fgBefore ? ::GetWindowThreadProcessId(fgBefore, nullptr) : 0;
+		DWORD myTid = ::GetCurrentThreadId();
+		bool attached = false;
+		if (fgTid && fgTid != myTid) {
+			attached = (::AttachThreadInput(fgTid, myTid, TRUE) != 0);
+		}
+		::SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+		if (!_alwaysOnTop) {
+			::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+		}
+		::BringWindowToTop(hwnd);
+		::SetForegroundWindow(hwnd);
+		::SetActiveWindow(hwnd);
+		if (attached) {
+			::AttachThreadInput(fgTid, myTid, FALSE);
+		}
+		HWND fgAfter = ::GetForegroundWindow();
+		TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"DEBUG", "WIN32_FOCUS",
+			std::string("bringToForegroundWin32(") + reason + "/" + stage
+			+ ") hwnd=" + std::to_string(reinterpret_cast<uintptr_t>(hwnd))
+			+ " fg_before=" + std::to_string(reinterpret_cast<uintptr_t>(fgBefore))
+			+ " fg_after=" + std::to_string(reinterpret_cast<uintptr_t>(fgAfter))
+			+ " matched=" + std::string(fgAfter == hwnd ? "1" : "0"));
+	};
+	forceFocusOnce("sync");
+	QTimer::singleShot(0, this, [forceFocusOnce] { forceFocusOnce("t0ms"); });
+	QTimer::singleShot(120, this, [forceFocusOnce] { forceFocusOnce("t120ms"); });
+#else
+	Q_UNUSED(reason);
+#endif
+}
+
+void SgMediaPlayerWindow::buildFloatingOscOverlay() {
+	if (_fsOscOverlay) return;
+	_fsOscOverlay = new QWidget(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+	_fsOscOverlay->setObjectName(u"sgMpvFloatingOsc"_q);
+	_fsOscOverlay->setAttribute(Qt::WA_ShowWithoutActivating, true);
+	_fsOscOverlay->setAttribute(Qt::WA_TranslucentBackground, false);
+	_fsOscOverlay->setStyleSheet(
+		u"QWidget#sgMpvFloatingOsc { background-color: rgba(18, 22, 30, 232); border: 1px solid rgba(255, 255, 255, 42); border-radius: 10px; }"
+		"QPushButton { background-color: rgba(255, 255, 255, 18); color: #f0f4fa; border: none; border-radius: 5px; padding: 4px 10px; font-weight: 600; }"
+		"QPushButton:hover { background-color: rgba(56, 152, 236, 180); color: #ffffff; }"
+		"QLabel { color: #e2eaf4; font-family: 'Segoe UI', sans-serif; font-size: 12px; font-weight: 600; background: transparent; }"_q);
+
+	auto *lay = new QHBoxLayout(_fsOscOverlay);
+	lay->setContentsMargins(14, 8, 14, 8);
+	lay->setSpacing(8);
+
+	auto *btnPrev = new QPushButton(u"|◀"_q, _fsOscOverlay);
+	_oscPlayBtn = new QPushButton(u"❚❚"_q, _fsOscOverlay);
+	auto *btnNext = new QPushButton(u"▶|"_q, _fsOscOverlay);
+	_oscTimeLabel = new QLabel(u"00:00 / 00:00"_q, _fsOscOverlay);
+	auto *btnBack = new QPushButton(u"-5s"_q, _fsOscOverlay);
+	auto *btnFwd = new QPushButton(u"+5s"_q, _fsOscOverlay);
+	_oscFsBtn = new QPushButton(u"⛶"_q, _fsOscOverlay);
+
+	connect(btnPrev, &QPushButton::clicked, this, [this] { _player->playlistPrev(); });
+	connect(_oscPlayBtn, &QPushButton::clicked, this, [this] { _player->togglePause(); });
+	connect(btnNext, &QPushButton::clicked, this, [this] { _player->playlistNext(); });
+	connect(btnBack, &QPushButton::clicked, this, [this] { _player->seekRelative(-5.0); });
+	connect(btnFwd, &QPushButton::clicked, this, [this] { _player->seekRelative(5.0); });
+	connect(_oscFsBtn, &QPushButton::clicked, this, [this] { toggleFullscreenMode(); });
+
+	lay->addWidget(btnPrev);
+	lay->addWidget(_oscPlayBtn);
+	lay->addWidget(btnNext);
+	lay->addWidget(btnBack);
+	lay->addWidget(btnFwd);
+	lay->addSpacing(8);
+	lay->addWidget(_oscTimeLabel, 1);
+	lay->addWidget(_oscFsBtn);
+
+	_fsOscOverlay->setFixedSize(460, 44);
+	_fsOscOverlay->hide();
+}
+
+void SgMediaPlayerWindow::positionAndShowFloatingOsc() {
+	if (!_fsOscOverlay || _shutdownDone) return;
+	if (_oscPlayBtn) _oscPlayBtn->setText(_player->isPaused() ? u"▶"_q : u"❚❚"_q);
+	if (_oscTimeLabel) {
+		_oscTimeLabel->setText(QString("%1 / %2").arg(
+			FormatTimeSec(_player->position()),
+			FormatTimeSec(_player->duration())));
+	}
+	QRect targetRect = geometry();
+	if (_isCustomFullscreen) {
+		if (auto *scr = screen() ? screen() : QGuiApplication::primaryScreen()) {
+			targetRect = scr->geometry();
+		}
+	}
+	const int x = targetRect.center().x() - (_fsOscOverlay->width() / 2);
+	const int y = targetRect.bottom() - _fsOscOverlay->height() - 28;
+	_fsOscOverlay->move(x, y);
+	if (!_fsOscOverlay->isVisible()) {
+		_fsOscOverlay->show();
+	}
+	_fsOscOverlay->raise();
+}
+
+void SgMediaPlayerWindow::applyUiStyle(const QString &style) {
+	_uiStyle = (style == u"mpv"_q) ? u"mpv"_q : u"mpc-hc"_q;
+	if (_topBar) _topBar->hide(); // Never show legacy 40px _topBar in either style
+	if (!_isCustomFullscreen) {
+		const bool isMpv = (_uiStyle == u"mpv"_q);
+		if (_menuBar) _menuBar->setVisible(!isMpv);
+		if (_bottomBar) _bottomBar->setVisible(!isMpv);
+		if (_statusBar) _statusBar->setVisible(!isMpv);
+		if (!isMpv && _fsOscOverlay) _fsOscOverlay->hide();
+	}
+	TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV_DEEP", "Applied player UI style: " + _uiStyle.toUtf8().toStdString());
+}
+
 void SgMediaPlayerWindow::openSingleUrl(const QString &url, const QString &title) {
 	applySomethinggramTheme();
 	_playlistLabel.clear();
 	setPlaylistDrawerVisible(false);
-	show();
-	raise();
-	activateWindow();
+	bringToForegroundWin32("openSingleUrl");
 	ensureMpvInitialized();
 	_player->openUrl(url, title, true);
 }
@@ -1247,9 +1435,7 @@ void SgMediaPlayerWindow::openPlaylistUrl(const QString &playlistUrlOrLocalPath,
 	applySomethinggramTheme();
 	_playlistLabel = label;
 	setPlaylistDrawerVisible(showDrawer);
-	show();
-	raise();
-	activateWindow();
+	bringToForegroundWin32("openPlaylistUrl");
 	ensureMpvInitialized();
 	_player->openPlaylistUrl(playlistUrlOrLocalPath, true);
 }
@@ -1259,9 +1445,7 @@ void SgMediaPlayerWindow::openPlaylistEntries(const QVector<MpvPlaylistItem> &en
 	applySomethinggramTheme();
 	_playlistLabel = label;
 	setPlaylistDrawerVisible(showDrawer);
-	show();
-	raise();
-	activateWindow();
+	bringToForegroundWin32("openPlaylistEntries");
 	ensureMpvInitialized();
 	const bool autoPlay = TeleStream::TeleStreamRuntime::instance().config().get_runtime().mpv_autoplay_on_playlist;
 	_player->setAutoPlayOnPlaylist(autoPlay);
@@ -1790,15 +1974,21 @@ void SgMediaPlayerWindow::handleVideoMouseMove() {
 		restoreFullscreenCursor();
 		const auto cfg = TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		if (cfg.mpv_fullscreen_show_controls_on_move) {
-			if (_menuBar) _menuBar->show();
-			if (_topBar) _topBar->show();
-			if (_bottomBar) _bottomBar->show();
-			if (_statusBar) _statusBar->show();
+			// v5.7.7 (#127): NEVER call show() on layout bars in fullscreen (that collapses fullscreen!).
+			// Show ONLY the floating frameless MPV OSC overlay without altering main window layout.
+			positionAndShowFloatingOsc();
 			_autoHideTimer->start();
+			TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"DEBUG", "FULLSCREEN",
+				"Mouse move in fullscreen (" + std::to_string(curPos.x()) + "," + std::to_string(curPos.y())
+				+ ") — showed floating OSC overlay (layout bars untouched).");
 		}
 		if (cfg.mpv_hide_cursor_fullscreen && _cursorHideTimer) {
 			_cursorHideTimer->start(std::clamp(cfg.mpv_cursor_hide_delay_ms, 200, 15000));
 		}
+	} else if (_uiStyle == u"mpv"_q) {
+		positionAndShowFloatingOsc();
+		_autoHideTimer->start();
 	}
 }
 
@@ -1870,9 +2060,14 @@ void SgMediaPlayerWindow::enterFullscreenMode() {
 	showFullScreen();
 #endif
 
+	if (_fsOscOverlay) _fsOscOverlay->hide();
 	if (cfg.mpv_hide_cursor_fullscreen) {
 		hideFullscreenCursor();
 	}
+	TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "FULLSCREEN",
+		"Entered fullscreen (mode=" + cfg.mpv_fullscreen_mode
+		+ ", geom=" + std::to_string(width()) + "x" + std::to_string(height()) + ").");
 }
 
 void SgMediaPlayerWindow::exitFullscreenMode() {
@@ -1906,11 +2101,15 @@ void SgMediaPlayerWindow::exitFullscreenMode() {
 	_preFsMaximized ? showMaximized() : showNormal();
 #endif
 
-	if (_menuBar) _menuBar->show();
-	if (_topBar) _topBar->show();
-	if (_bottomBar) _bottomBar->show();
-	if (_statusBar) _statusBar->show();
+	if (_fsOscOverlay) _fsOscOverlay->hide();
+	const bool isMpv = (_uiStyle == u"mpv"_q);
+	if (_menuBar) _menuBar->setVisible(!isMpv);
+	if (_topBar) _topBar->hide();
+	if (_bottomBar) _bottomBar->setVisible(!isMpv);
+	if (_statusBar) _statusBar->setVisible(!isMpv);
 	if (_playlistDrawer && _preFsPlaylistVisible) _playlistDrawer->show();
+	TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "FULLSCREEN", "Exited fullscreen cleanly (ui_style=" + _uiStyle.toUtf8().toStdString() + ").");
 }
 
 void SgMediaPlayerWindow::toggleFullscreenMode() {

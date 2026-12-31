@@ -363,7 +363,9 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 		setOptionStr("vo", voChoice.toUtf8().constData());
 		setOptionStr("gpu-api", "d3d11");
 		setOptionStr("gpu-context", "d3d11");
-		setOptionStr("hwdec", _hwdec.toUtf8().constData());
+		const QString effHwdec = _hwdec.isEmpty() ? u"d3d11va"_q : _hwdec;
+		setOptionStr("hwdec", effHwdec.toUtf8().constData());
+		setOptionStr("hwdec-codecs", "all");
 		setOptionStr("keep-open", _autoAdvance ? "yes" : "always");
 		setOptionStr("idle", "yes");
 		setOptionStr("force-window", "yes");
@@ -380,7 +382,6 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 		setOptionStr("demuxer-max-bytes", "134217728");
 		setOptionStr("demuxer-max-back-bytes", "67108864");
 		setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
-		setOptionStr("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
 		setOptionStr("sub-auto", "fuzzy");
 		setOptionStr("slang", "en,eng,ja,jpn");
 		setOptionStr("alang", "ja,jpn,en,eng");
@@ -450,9 +451,14 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 	applyShaderPresetInternal(_shaderPreset);
 	_initialized.store(true);
 	startEventThread();
+	const auto activeHwdec = getPropertyStr("hwdec-current").toUtf8().toStdString();
+	const auto activeVo = getPropertyStr("current-vo").toUtf8().toStdString();
 	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-		"INFO", "MPV", "Initialized libmpv player (vo=" + _vo.toUtf8().toStdString()
-		+ ", hwdec=" + _hwdec.toUtf8().toStdString() + ")");
+		"INFO", "MPV_DEEP", "Initialized libmpv player (vo=" + _vo.toUtf8().toStdString()
+		+ ", current_vo=" + activeVo
+		+ ", hwdec_req=" + _hwdec.toUtf8().toStdString()
+		+ ", hwdec_current=" + activeHwdec
+		+ ", wid=" + std::to_string(static_cast<unsigned long long>(windowId)) + ")");
 	return true;
 }
 
