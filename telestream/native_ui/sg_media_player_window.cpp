@@ -211,7 +211,7 @@ protected:
 
 	void mouseMoveEvent(QMouseEvent *e) override {
 		if (_owner) {
-			_owner->handleVideoPointerMove(e->globalPosition().toPoint());
+			_owner->handleVideoMouseMove(_owner->mapFromGlobal(e->globalPosition().toPoint()));
 		}
 		Ui::RpWidget::mouseMoveEvent(e);
 	}
@@ -246,7 +246,11 @@ protected:
 
 	void wheelEvent(QWheelEvent *e) override {
 		if (_owner) {
-			_owner->handleVideoWheel(e->angleDelta().y());
+			const auto mods = e->modifiers();
+			_owner->handleVideoWheel(
+				e->angleDelta().y(),
+				(mods & Qt::ShiftModifier) != 0,
+				(mods & Qt::ControlModifier) != 0);
 			e->accept();
 			return;
 		}

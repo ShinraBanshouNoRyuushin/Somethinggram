@@ -103,3 +103,10 @@
 - **Root Cause:** `telestream/adapter_proxy.hpp(540): error C2065: 'INVALID_SOCK': undeclared identifier` (class member constant is `kInvalidSock`).
 - **Fix:** Replaced `INVALID_SOCK` with `kInvalidSock` in `telestream/adapter_proxy.hpp:540`.
 - **Prevention:** Cross-check class-scoped socket constants (`kInvalidSock`) before committing Win32/POSIX socket code.
+
+### Hub Run `53002064964` (`v5.7.11-tdesktop-7.5.3` @ `ebdb140`, 2026-12-31 22:37:42 IST)
+- **Status:** `failure` at `[1115/1376]` (`sg_media_player_window.cpp.obj`; `sccache_misses=26`, `0` errors across all other 1,117 objects).
+- **Exact Errors:**
+  1. `sg_media_player_window.cpp(214): error C2039: 'handleVideoPointerMove': is not a member of 'Settings::SgMediaPlayerWindow'`
+  2. `sg_media_player_window.cpp(249): error C2660: 'Settings::SgMediaPlayerWindow::handleVideoWheel': function does not take 1 arguments`
+- **Fix Applied:** Wired `SgAngleVideoViewport::mouseMoveEvent` to `_owner->handleVideoMouseMove(_owner->mapFromGlobal(e->globalPosition().toPoint()))` and `SgAngleVideoViewport::wheelEvent` to `_owner->handleVideoWheel(e->angleDelta().y(), shiftHeld, ctrlHeld)`.
