@@ -570,9 +570,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 	};
 	const auto sgSelItems = sgSortSelected(list->getSelectedItems());
 	menu->addAction(
-		sgSelItems.size() > 1
-			? u"Play in Somethinggram Player (%1)"_q.arg(int(sgSelItems.size()))
-			: u"Play in Somethinggram Player"_q,
+		u"Play in Somethinggram Player"_q,
 		[=] {
 			if (sgSelItems.size() > 1) {
 				QVector<Settings::MpvPlaylistItem> plItems;
@@ -616,9 +614,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 		}, &st::menuIconVideoChat);
 	if (Settings::HasInternalPlayerPlaylist()) {
 		menu->addAction(
-			sgSelItems.size() > 1
-				? u"Add to Somethinggram Player Playlist (%1)"_q.arg(int(sgSelItems.size()))
-				: u"Add to Somethinggram Player Playlist"_q,
+			u"Add to Player Playlist"_q,
 			[=] {
 				QVector<Settings::MpvPlaylistItem> plItems;
 				if (sgSelItems.size() > 1) {
@@ -668,8 +664,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 		controller->showToast(u"Copied Somethinggram 127.0.0.1 Stream URL (zero download required)"_q);
 	}, &st::menuIconLink);
 	if (!sgSelItems.empty()) {
-		const auto selCount = int(sgSelItems.size());
-		menu->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {
+		menu->addAction(u"Create Livestream Playlist"_q, [=] {
 			std::vector<std::pair<std::string, std::string>> entries;
 			FullMsgId firstMediaId;
 			for (const auto &si : sgSelItems) {
@@ -698,7 +693,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 			QGuiApplication::clipboard()->setText(qurl);
 			Settings::ShowLivestreamPlaylistBox(controller, qurl, qlocal, int(pl.item_count), firstMediaId);
 		}, &st::menuIconVideoChat);
-		menu->addAction(u"Copy Stream Links (%1)"_q.arg(selCount), [=] {
+		menu->addAction(u"Copy Stream Links"_q, [=] {
 			QStringList urls;
 			for (const auto &si : sgSelItems) {
 				if (const auto m = session->data().message(si.msgId)) {
@@ -737,8 +732,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\tif (sb > 0) return false;\n'
             '\t\t\treturn a.msgId.msg.bare < b.msgId.msg.bare;\n'
             '\t\t});\n'
-            '\t\tconst auto selCount = int(selItems.size());\n'
-            '\t\tresult->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {\n'
+                        '\t\tresult->addAction(u"Create Livestream Playlist"_q, [=] {\n'
             '\t\t\tstd::vector<std::pair<std::string, std::string>> entries;\n'
             '\t\t\tFullMsgId firstMediaId;\n'
             '\t\t\tfor (const auto &si : selItems) {\n'
@@ -767,7 +761,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\tQGuiApplication::clipboard()->setText(qurl);\n'
             '\t\t\tSettings::ShowLivestreamPlaylistBox(list->controller(), qurl, qlocal, int(pl.item_count), firstMediaId);\n'
             '\t\t}, &st::menuIconVideoChat);\n'
-            '\t\tresult->addAction(u"Copy Stream Links (%1)"_q.arg(selCount), [=] {\n'
+            '\t\tresult->addAction(u"Copy Stream Links"_q, [=] {\n'
             '\t\t\tQStringList urls;\n'
             '\t\t\tfor (const auto &si : selItems) {\n'
             '\t\t\t\tif (const auto m = list->controller()->session().data().message(si.msgId)) {\n'
@@ -1008,8 +1002,58 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 '\t}',
                 1,
             )
+            drag_upd_anchor = (
+                '\tensureDragSelectAction(from, till);\n'
+                '\tupdate();\n'
+                '}'
+            )
+            assert drag_upd_anchor in lwtxt, 'Missing ensureDragSelectAction anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                drag_upd_anchor,
+                '\tensureDragSelectAction(from, till);\n'
+                '\t{\n'
+                '\t\tstd::vector<uint64_t> sgDragKeys;\n'
+                '\t\tsgDragKeys.reserve(size_t(till - from));\n'
+                '\t\tconst auto sgPushView = [&](not_null<Element*> v) {\n'
+                '\t\t\tif (v->isHidden()) return;\n'
+                '\t\t\tconst auto d = v->data();\n'
+                '\t\t\tif (const auto grp = groups.find(d)) {\n'
+                '\t\t\t\tfor (const auto &gi : grp->items) {\n'
+                '\t\t\t\t\tif (_dragSelected.contains(gi->fullId())) {\n'
+                '\t\t\t\t\t\tsgDragKeys.push_back(TeleStream::SelectionOrderRegistry::makeKey(gi->fullId().peer.value, gi->fullId().msg.bare));\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t} else if (_dragSelected.contains(d->fullId())) {\n'
+                '\t\t\t\tsgDragKeys.push_back(TeleStream::SelectionOrderRegistry::makeKey(d->fullId().peer.value, d->fullId().msg.bare));\n'
+                '\t\t\t}\n'
+                '\t\t};\n'
+                '\t\tif (_dragSelectDirectionUp) {\n'
+                '\t\t\tfor (auto it = till; it != from; ) { --it; sgPushView(*it); }\n'
+                '\t\t} else {\n'
+                '\t\t\tfor (auto it = from; it != till; ++it) { sgPushView(*it); }\n'
+                '\t\t}\n'
+                '\t\tTeleStream::SelectionOrderRegistry::instance().setDragPreview(\n'
+                '\t\t\tsgDragKeys,\n'
+                '\t\t\t_dragSelectAction == DragSelectAction::Selecting);\n'
+                '\t}\n'
+                '\tupdate();\n'
+                '}',
+                1,
+            )
+            drag_clr_anchor = (
+                'void ListWidget::clearDragSelection() {\n'
+                '\t_dragSelectAction = DragSelectAction::None;'
+            )
+            assert drag_clr_anchor in lwtxt, 'Missing clearDragSelection anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                drag_clr_anchor,
+                'void ListWidget::clearDragSelection() {\n'
+                '\tTeleStream::SelectionOrderRegistry::instance().clearDragPreview();\n'
+                '\t_dragSelectAction = DragSelectAction::None;',
+                1,
+            )
             lw_cpp.write_text(lwtxt, encoding='utf-8')
-            print('[OK] Wired Windows Explorer + Genshin Impact SelectionOrderRegistry into history_view_list_widget.cpp')
+            print('[OK] Wired Windows Explorer + Genshin Impact SelectionOrderRegistry (+ live drag preview #141) into history_view_list_widget.cpp')
 
     # 5c. Telegram/SourceFiles/history/view/history_view_message.cpp — Carved Selection-Order Number Badge (#8)
     hvm_badge_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_message.cpp'
@@ -1795,7 +1839,11 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         ltxt = ltxt.replace(old_wd, new_wd, 1)
 
         old_mtp_write = '\t_logsWrite(LogDataMtp, msg);'
-        new_mtp_write = '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("TRACE", "MTPROTO", (u"(dc:%1) "_q.arg(expanded) + v.left(240)).toUtf8().toStdString());'
+        new_mtp_write = (
+            '\tif (!v.contains(u"storage_filePartial"_q) && !v.contains(u"upload_file"_q) && !v.contains(u"upload_getFile"_q) && !v.contains(u"upload_saveFilePart"_q) && !v.contains(u"upload_saveBigFilePart"_q)) {\n'
+            '\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("TRACE", "MTPROTO", (u"(dc:%1) "_q.arg(expanded) + v.left(240)).toUtf8().toStdString());\n'
+            '\t}'
+        )
         assert old_mtp_write in ltxt, 'Missing _logsWrite(LogDataMtp, msg) anchor in logs.cpp'
         ltxt = ltxt.replace(old_mtp_write, new_mtp_write, 1)
 

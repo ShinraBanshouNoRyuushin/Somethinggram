@@ -128,6 +128,11 @@ public:
 	void showOsdMessage(const QString &text, int durationMs = 1600);
 	void toggleStatsOverlay();
 	[[nodiscard]] QString getMediaInfoSummary() const;
+	[[nodiscard]] QString getDetailedMediaProfile() const;
+	[[nodiscard]] QString getStatusBarTelemetry(bool showDetails, bool extended) const;
+	void savePersistentPlaylist() const;
+	[[nodiscard]] static bool loadPersistentPlaylist(QVector<MpvPlaylistItem> *outItems, int *outActiveIndex);
+	static void resetThumbnailEngine();
 
 	// Video backend options (safe at runtime or pre-init)
 	void setVo(const QString &vo);

@@ -5,6 +5,11 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
+#include <QtCore/QProcess>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
+#include <QtCore/QJsonArray>
+#include <QtCore/QStandardPaths>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QJsonArray>
@@ -61,6 +66,8 @@ constexpr int kMpvEventShutdown = 1;
 constexpr int kMpvEventLogMessage = 2;
 constexpr int kMpvEventEndFile = 7;
 constexpr int kMpvEventFileLoaded = 8;
+constexpr int kMpvEventSeek = 20;
+constexpr int kMpvEventPlaybackRestart = 21;
 constexpr int kMpvEventPropertyChange = 22;
 
 struct MpvEventLogMessage {
@@ -463,6 +470,8 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 }
 
 void SgMpvPlayer::shutdown() {
+	savePersistentPlaylist();
+	resetThumbnailEngine();
 	if (_rememberPosition && !_currentUrl.isEmpty() && _position > 3.0) {
 		saveResumePosition(_currentUrl, _position, _duration);
 	}
@@ -1321,6 +1330,295 @@ QString SgMpvPlayer::getMediaInfoSummary() const {
 	return lines.join(QLatin1Char('\n'));
 }
 
+QString SgMpvPlayer::getStatusBarTelemetry(bool showDetails, bool extended) const {
+	if (!showDetails || !_initialized.load()) {
+		return _videoInfoBadge;
+	}
+	QStringList parts;
+	const auto w = getPropertyInt("video-params/w");
+	const auto h = getPropertyInt("video-params/h");
+	if (w > 0 && h > 0) {
+		parts << QString("%1x%2").arg(w).arg(h);
+	}
+	auto vcodec = getPropertyStr("video-codec");
+	if (vcodec.contains(QLatin1Char(' '))) {
+		vcodec = vcodec.section(QLatin1Char(' '), 0, 0);
+	}
+	const double vbr = getPropertyDouble("video-bitrate", 0.0);
+	if (!vcodec.isEmpty()) {
+		if (vbr > 1000.0) {
+			parts << (vbr >= 1000000.0
+				? QString("%1 (%2 Mbps)").arg(vcodec).arg(vbr / 1000000.0, 0, 'f', 2)
+				: QString("%1 (%2 kbps)").arg(vcodec).arg(int(vbr / 1000.0)));
+		} else {
+			parts << vcodec;
+		}
+	}
+	const double fps = getPropertyDouble("estimated-vf-fps", getPropertyDouble("container-fps", 0.0));
+	if (fps > 0.1) {
+		parts << QString("%1 fps").arg(fps, 0, 'f', 2);
+	}
+	auto acodec = getPropertyStr("audio-codec");
+	if (acodec.contains(QLatin1Char(' '))) {
+		acodec = acodec.section(QLatin1Char(' '), 0, 0);
+	}
+	const double abr = getPropertyDouble("audio-bitrate", 0.0);
+	const auto sr = getPropertyInt("audio-params/samplerate");
+	const auto ch = getPropertyStr("audio-params/channels");
+	if (!acodec.isEmpty()) {
+		QString aStr = acodec;
+		if (sr > 0) aStr += QString(" %1kHz").arg(sr / 1000.0, 0, 'f', (sr % 1000 == 0) ? 0 : 1);
+		if (!ch.isEmpty()) aStr += QString(" %1").arg(ch);
+		if (abr > 1000.0) aStr += QString(" (%1 kbps)").arg(int(abr / 1000.0));
+		parts << aStr;
+	}
+	if (extended) {
+		const auto hw = getPropertyStr("hwdec-current");
+		const auto pf = getPropertyStr("video-params/pixelformat");
+		const auto prim = getPropertyStr("video-params/primaries");
+		const auto drops = getPropertyInt("frame-drop-count", 0) + getPropertyInt("decoder-frame-drop-count", 0);
+		const double cacheSec = getPropertyDouble("demuxer-cache-duration", _cacheTime);
+		const double avSyncMs = getPropertyDouble("avsync", 0.0) * 1000.0;
+		parts << QString("HW:%1").arg(hw.isEmpty() ? u"sw"_q : hw);
+		if (!pf.isEmpty()) parts << pf;
+		if (!prim.isEmpty()) parts << prim;
+		parts << QString("Drops:%1").arg(drops);
+		if (cacheSec > 0.05) parts << QString("Cache:%1s").arg(cacheSec, 0, 'f', 1);
+		parts << QString("A/V:%1ms").arg(avSyncMs, 0, 'f', 1);
+	}
+	return parts.isEmpty() ? _videoInfoBadge : parts.join(u" · "_q);
+}
+
+QString SgMpvPlayer::getDetailedMediaProfile() const {
+	QStringList out;
+	const QString target = _currentUrl;
+	out << u"=== Somethinggram Media Profile (MediaInfo / ffprobe / libmpv) ==="_q;
+	out << QString("Title: %1").arg(_mediaTitle.isEmpty() ? u"(none)"_q : _mediaTitle);
+	out << QString("Source: %1").arg(sanitizeResumeKey(target));
+	out << QString();
+
+	// 1. Try MediaInfo.dll dynamically (zero hard link dependency)
+	bool mediaInfoOk = false;
+	if (!target.isEmpty() && !target.startsWith(u"http://"_q, Qt::CaseInsensitive) && !target.startsWith(u"https://"_q, Qt::CaseInsensitive)) {
+		const QString appDir = QCoreApplication::applicationDirPath();
+		const QStringList miCands = { appDir + u"/MediaInfo.dll"_q, u"MediaInfo.dll"_q };
+		for (const auto &cand : miCands) {
+			QLibrary miLib(cand);
+			if (!miLib.load()) continue;
+			using FnNew = void* (__stdcall *)();
+			using FnOpen = size_t (__stdcall *)(void*, const wchar_t*);
+			using FnOpt = const wchar_t* (__stdcall *)(void*, const wchar_t*, const wchar_t*);
+			using FnInform = const wchar_t* (__stdcall *)(void*, size_t);
+			using FnClose = void (__stdcall *)(void*);
+			using FnDel = void (__stdcall *)(void*);
+			auto fnNew = reinterpret_cast<FnNew>(miLib.resolve("MediaInfo_New"));
+			auto fnOpen = reinterpret_cast<FnOpen>(miLib.resolve("MediaInfo_Open"));
+			auto fnOpt = reinterpret_cast<FnOpt>(miLib.resolve("MediaInfo_Option"));
+			auto fnInform = reinterpret_cast<FnInform>(miLib.resolve("MediaInfo_Inform"));
+			auto fnClose = reinterpret_cast<FnClose>(miLib.resolve("MediaInfo_Close"));
+			auto fnDel = reinterpret_cast<FnDel>(miLib.resolve("MediaInfo_Delete"));
+			if (fnNew && fnOpen && fnInform && fnClose && fnDel) {
+				if (void *h = fnNew()) {
+					if (fnOpt) fnOpt(h, L"Complete", L"1");
+					const std::wstring wpath = target.toStdWString();
+					if (fnOpen(h, wpath.c_str()) != 0) {
+						const wchar_t *info = fnInform(h, 0);
+						if (info && *info) {
+							out << u"[MediaInfo.dll Complete Report]"_q;
+							out << QString::fromWCharArray(info).trimmed();
+							out << QString();
+							mediaInfoOk = true;
+						}
+						fnClose(h);
+					}
+					fnDel(h);
+				}
+			}
+			miLib.unload();
+			if (mediaInfoOk) break;
+		}
+	}
+
+	// 2. Try ffprobe.exe if MediaInfo.dll was unavailable
+	bool ffprobeOk = false;
+	if (!mediaInfoOk && !target.isEmpty()) {
+		const QString appDir = QCoreApplication::applicationDirPath();
+		QString ffprobeExe = QFileInfo::exists(appDir + u"/ffprobe.exe"_q)
+			? (appDir + u"/ffprobe.exe"_q)
+			: u"ffprobe"_q;
+		QProcess proc;
+		proc.start(ffprobeExe, {
+			u"-v"_q, u"error"_q,
+			u"-show_format"_q, u"-show_streams"_q, u"-show_chapters"_q,
+			u"-of"_q, u"default=noprint_wrappers=0"_q,
+			target
+		});
+		if (proc.waitForStarted(600) && proc.waitForFinished(2500) && proc.exitCode() == 0) {
+			const QString stdoutText = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+			if (!stdoutText.isEmpty()) {
+				out << u"[ffprobe Stream & Container Report]"_q;
+				out << stdoutText;
+				out << QString();
+				ffprobeOk = true;
+			}
+		}
+	}
+
+	// 3. Always include Live libmpv / FFmpeg Demuxer & Decoder Telemetry
+	out << QString("[Live libmpv / FFmpeg Telemetry] (Engines: MediaInfo.dll=%1, ffprobe=%2)")
+		.arg(mediaInfoOk ? u"active"_q : u"fallback"_q, ffprobeOk ? u"active"_q : u"fallback"_q);
+	if (_initialized.load()) {
+		const auto fmt = getPropertyStr("file-format");
+		const auto fsize = getPropertyInt("file-size", 0);
+		const double dur = getPropertyDouble("duration", _duration);
+		const double vbr = getPropertyDouble("video-bitrate", 0.0);
+		const double abr = getPropertyDouble("audio-bitrate", 0.0);
+		const auto vcodec = getPropertyStr("video-codec");
+		const auto vfmt = getPropertyStr("video-format");
+		const auto w = getPropertyInt("video-params/w");
+		const auto h = getPropertyInt("video-params/h");
+		const double aspect = getPropertyDouble("video-params/aspect", 0.0);
+		const double cfps = getPropertyDouble("container-fps", 0.0);
+		const double vfps = getPropertyDouble("estimated-vf-fps", 0.0);
+		const auto pixfmt = getPropertyStr("video-params/pixelformat");
+		const auto hwPixfmt = getPropertyStr("video-params/hw-pixelformat");
+		const auto cspace = getPropertyStr("video-params/colormatrix");
+		const auto prim = getPropertyStr("video-params/primaries");
+		const auto gamma = getPropertyStr("video-params/gamma");
+		const auto sigPeak = getPropertyDouble("video-params/sig-peak", 0.0);
+		const auto hwCur = getPropertyStr("hwdec-current");
+		const auto voCur = getPropertyStr("current-vo");
+		const auto drops = getPropertyInt("frame-drop-count", 0);
+		const auto decDrops = getPropertyInt("decoder-frame-drop-count", 0);
+		const auto acodec = getPropertyStr("audio-codec");
+		const auto asr = getPropertyInt("audio-params/samplerate");
+		const auto ach = getPropertyStr("audio-params/channels");
+		const auto afmt = getPropertyStr("audio-params/format");
+		const double cacheSec = getPropertyDouble("demuxer-cache-duration", _cacheTime);
+		const double avSyncMs = getPropertyDouble("avsync", 0.0) * 1000.0;
+
+		out << u"General:"_q;
+		if (!fmt.isEmpty()) out << QString("  Container Format     : %1").arg(fmt);
+		if (fsize > 0) out << QString("  File Size            : %1 MiB (%2 bytes)").arg(fsize / (1024.0 * 1024.0), 0, 'f', 2).arg(fsize);
+		if (dur > 0.0) out << QString("  Duration             : %1 s").arg(dur, 0, 'f', 2);
+		if (fsize > 0 && dur > 0.5) out << QString("  Overall Bitrate      : %1 kbps").arg(int((fsize * 8.0 / dur) / 1000.0));
+
+		out << u"Video:"_q;
+		if (!vcodec.isEmpty()) out << QString("  Codec / Format       : %1 (%2)").arg(vcodec, vfmt);
+		if (w > 0 && h > 0) out << QString("  Resolution / DAR     : %1 x %2 (DAR %3)").arg(w).arg(h).arg(aspect, 0, 'f', 3);
+		if (vbr > 0.0) out << QString("  Live Video Bitrate   : %1 kbps (%2 Mbps)").arg(int(vbr / 1000.0)).arg(vbr / 1000000.0, 0, 'f', 2);
+		if (cfps > 0.0 || vfps > 0.0) out << QString("  Frame Rate           : %1 fps (actual %2 fps)").arg(cfps, 0, 'f', 3).arg(vfps, 0, 'f', 3);
+		if (!pixfmt.isEmpty()) out << QString("  Pixel Format         : %1 (hw: %2)").arg(pixfmt, hwPixfmt.isEmpty() ? u"none"_q : hwPixfmt);
+		if (!cspace.isEmpty() || !prim.isEmpty() || !gamma.isEmpty()) {
+			out << QString("  Color / HDR          : matrix=%1, primaries=%2, transfer=%3, peak=%4")
+				.arg(cspace, prim, gamma).arg(sigPeak, 0, 'f', 2);
+		}
+		out << QString("  Renderer / HWDec     : %1 / %2").arg(voCur.isEmpty() ? _vo : voCur, hwCur.isEmpty() ? u"software"_q : hwCur);
+		out << QString("  Dropped Frames       : VO=%1, Decoder=%2").arg(drops).arg(decDrops);
+
+		out << u"Audio:"_q;
+		if (!acodec.isEmpty()) out << QString("  Codec                : %1").arg(acodec);
+		if (abr > 0.0) out << QString("  Live Audio Bitrate   : %1 kbps").arg(int(abr / 1000.0));
+		if (asr > 0) out << QString("  Sample Rate / Ch     : %1 Hz, %2 (%3)").arg(asr).arg(ach, afmt);
+
+		out << u"Playback & Buffer:"_q;
+		out << QString("  Demuxer Cache        : %1 s").arg(cacheSec, 0, 'f', 2);
+		out << QString("  A/V Sync Offset      : %1 ms").arg(avSyncMs, 0, 'f', 2);
+	}
+	out << QString("Tracks: %1 Video, %2 Audio, %3 Subtitles | Chapters: %4 | Playlist: %5 item(s) (active #%6)")
+		.arg(_videoTracks.size()).arg(_audioTracks.size()).arg(_subtitleTracks.size())
+		.arg(_chapters.size()).arg(_playlist.size()).arg(_playlistPos + 1);
+	for (const auto &t : _videoTracks) {
+		out << QString("  [V#%1] %2 %3 %4").arg(t.id).arg(t.codec, t.lang, t.title).trimmed();
+	}
+	for (const auto &t : _audioTracks) {
+		out << QString("  [A#%1] %2 %3 %4%5").arg(t.id).arg(t.codec, t.lang, t.title, t.selected ? u" (active)"_q : QString()).trimmed();
+	}
+	for (const auto &t : _subtitleTracks) {
+		out << QString("  [S#%1] %2 %3 %4%5").arg(t.id).arg(t.codec, t.lang, t.title, t.selected ? u" (active)"_q : QString()).trimmed();
+	}
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MEDIAINFO",
+		"Generated detailed profile (MediaInfo.dll=" + std::string(mediaInfoOk ? "1" : "0")
+		+ ", ffprobe=" + std::string(ffprobeOk ? "1" : "0") + ")");
+	return out.join(QLatin1Char('\n'));
+}
+
+static QString PersistentPlaylistJsonPath() {
+	QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+	if (dir.isEmpty()) {
+		dir = QDir::tempPath() + u"/Somethinggram"_q;
+	}
+	QDir().mkpath(dir);
+	return dir + u"/player_playlist.json"_q;
+}
+
+void SgMpvPlayer::savePersistentPlaylist() const {
+	QVector<MpvPlaylistItem> snap;
+	int activeIdx = -1;
+	{
+		std::lock_guard<std::mutex> lk(_mutex);
+		snap = _playlist;
+		activeIdx = _playlistPos;
+	}
+	QJsonArray arr;
+	for (const auto &it : snap) {
+		if (it.url.isEmpty()) continue;
+		QJsonObject obj;
+		obj.insert(u"url"_q, it.url);
+		obj.insert(u"title"_q, it.title);
+		arr.append(obj);
+	}
+	QJsonObject root;
+	root.insert(u"version"_q, 1);
+	root.insert(u"active_index"_q, activeIdx);
+	root.insert(u"items"_q, arr);
+	const QString path = PersistentPlaylistJsonPath();
+	const QString tmp = path + u".tmp"_q;
+	QFile f(tmp);
+	if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+		f.close();
+		QFile::remove(path);
+		QFile::rename(tmp, path);
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"DEBUG", "PLAYLIST", "Saved persistent playlist: " + std::to_string(arr.size()) + " item(s), active=" + std::to_string(activeIdx));
+	}
+}
+
+bool SgMpvPlayer::loadPersistentPlaylist(QVector<MpvPlaylistItem> *outItems, int *outActiveIndex) {
+	if (!outItems) return false;
+	outItems->clear();
+	if (outActiveIndex) *outActiveIndex = 0;
+	const QString path = PersistentPlaylistJsonPath();
+	QFile f(path);
+	if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+		return false;
+	}
+	const auto doc = QJsonDocument::fromJson(f.readAll());
+	f.close();
+	if (!doc.isObject()) return false;
+	const auto root = doc.object();
+	const auto arr = root.value(u"items"_q).toArray();
+	for (const auto &v : arr) {
+		if (!v.isObject()) continue;
+		const auto obj = v.toObject();
+		MpvPlaylistItem item;
+		item.url = obj.value(u"url"_q).toString();
+		item.title = obj.value(u"title"_q).toString();
+		if (!item.url.isEmpty()) {
+			outItems->push_back(std::move(item));
+		}
+	}
+	if (outActiveIndex) {
+		const int idx = root.value(u"active_index"_q).toInt(0);
+		*outActiveIndex = outItems->isEmpty() ? 0 : std::clamp(idx, 0, int(outItems->size()) - 1);
+	}
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYLIST", "Restored persistent playlist: " + std::to_string(outItems->size()) + " item(s)");
+	return !outItems->isEmpty();
+}
+
 void SgMpvPlayer::setVo(const QString &vo) {
 	_vo = vo;
 	if (_initialized.load()) {
@@ -1771,30 +2069,10 @@ void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries)
 		+ " item(s) to playlist (total=" + std::to_string(_playlist.size()) + ")");
 }
 
-bool SgMpvPlayer::extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath) {
-	if (url.isEmpty() || outJpgPath.isEmpty()) {
-		return false;
-	}
-	// Resolve libmpv-2.dll symbols dynamically so hover thumbnails work with ZERO external ffmpeg.exe
-	QLibrary lib;
-	const QString appDir = QCoreApplication::applicationDirPath();
-	const QStringList candidates = {
-		appDir + u"/libmpv-2.dll"_q,
-		appDir + u"/mpv-2.dll"_q,
-		u"libmpv-2.dll"_q,
-		u"mpv-2.dll"_q,
-	};
-	bool loaded = false;
-	for (const auto &cand : candidates) {
-		lib.setFileName(cand);
-		if (lib.load()) {
-			loaded = true;
-			break;
-		}
-	}
-	if (!loaded) {
-		return false;
-	}
+// v5.7.9 (#143): Persistent background libmpv thumbnail engine (eliminates per-hover DLL load & process/context spawn)
+namespace {
+
+struct SgPersistentThumbEngine {
 	using FnCreate = mpv_handle* (*)();
 	using FnSetOpt = int (*)(mpv_handle*, const char*, const char*);
 	using FnInit = int (*)(mpv_handle*);
@@ -1802,73 +2080,168 @@ bool SgMpvPlayer::extractFrameToJpeg(const QString &url, double sec, const QStri
 	using FnWait = MpvEvent* (*)(mpv_handle*, double);
 	using FnDestroy = void (*)(mpv_handle*);
 
-	auto fnCreate = reinterpret_cast<FnCreate>(lib.resolve("mpv_create"));
-	auto fnSetOpt = reinterpret_cast<FnSetOpt>(lib.resolve("mpv_set_option_string"));
-	auto fnInit = reinterpret_cast<FnInit>(lib.resolve("mpv_initialize"));
-	auto fnCmd = reinterpret_cast<FnCmd>(lib.resolve("mpv_command"));
-	auto fnWait = reinterpret_cast<FnWait>(lib.resolve("mpv_wait_event"));
-	auto fnDestroy = reinterpret_cast<FnDestroy>(lib.resolve("mpv_terminate_destroy"));
-	if (!fnCreate || !fnSetOpt || !fnInit || !fnCmd || !fnWait || !fnDestroy) {
-		return false;
-	}
+	std::mutex mu;
+	QLibrary lib;
+	bool libLoaded = false;
+	FnCreate fnCreate = nullptr;
+	FnSetOpt fnSetOpt = nullptr;
+	FnInit fnInit = nullptr;
+	FnCmd fnCmd = nullptr;
+	FnWait fnWait = nullptr;
+	FnDestroy fnDestroy = nullptr;
+	mpv_handle *handle = nullptr;
+	QString openUrl;
 
-	const QString workDir = QFileInfo(outJpgPath).absolutePath()
-		+ QString("/sg_mpv_thumb_%1_%2").arg(QCoreApplication::applicationPid()).arg(int(std::max(0.0, sec)));
-	QDir().mkpath(workDir);
-
-	mpv_handle *h = fnCreate();
-	if (!h) {
-		QDir(workDir).removeRecursively();
-		return false;
-	}
-
-	fnSetOpt(h, "vo", "image");
-	fnSetOpt(h, "vo-image-format", "jpg");
-	fnSetOpt(h, "vo-image-jpeg-quality", "80");
-	fnSetOpt(h, "vo-image-outdir", workDir.toUtf8().constData());
-	fnSetOpt(h, "ao", "null");
-	fnSetOpt(h, "aid", "no");
-	fnSetOpt(h, "sid", "no");
-	fnSetOpt(h, "vid", "auto");
-	fnSetOpt(h, "hwdec", "no");
-	fnSetOpt(h, "vf", "scale=220:-2");
-	fnSetOpt(h, "frames", "1");
-	fnSetOpt(h, "hr-seek", "no");
-	fnSetOpt(h, "cache", "no");
-	fnSetOpt(h, "network-timeout", "4");
-	fnSetOpt(h, "msg-level", "all=no");
-	fnSetOpt(h, "terminal", "no");
-	const QByteArray startStr = QByteArray::number(std::max(0.0, sec), 'f', 2);
-	fnSetOpt(h, "start", startStr.constData());
-
-	bool ok = false;
-	if (fnInit(h) >= 0) {
-		const QByteArray urlUtf8 = url.toUtf8();
-		const char *cmd[] = { "loadfile", urlUtf8.constData(), "replace", nullptr };
-		if (fnCmd(h, cmd) >= 0) {
-			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
-			while (std::chrono::steady_clock::now() < deadline) {
-				MpvEvent *ev = fnWait(h, 0.15);
-				if (!ev) break;
-				if (ev->event_id == kMpvEventEndFile || ev->event_id == kMpvEventShutdown) {
-					break;
+	bool ensureLib() {
+		if (libLoaded) return true;
+		const QString appDir = QCoreApplication::applicationDirPath();
+		const QStringList cands = {
+			appDir + u"/libmpv-2.dll"_q,
+			appDir + u"/mpv-2.dll"_q,
+			u"libmpv-2.dll"_q,
+			u"mpv-2.dll"_q,
+		};
+		for (const auto &c : cands) {
+			lib.setFileName(c);
+			if (lib.load()) {
+				fnCreate = reinterpret_cast<FnCreate>(lib.resolve("mpv_create"));
+				fnSetOpt = reinterpret_cast<FnSetOpt>(lib.resolve("mpv_set_option_string"));
+				fnInit = reinterpret_cast<FnInit>(lib.resolve("mpv_initialize"));
+				fnCmd = reinterpret_cast<FnCmd>(lib.resolve("mpv_command"));
+				fnWait = reinterpret_cast<FnWait>(lib.resolve("mpv_wait_event"));
+				fnDestroy = reinterpret_cast<FnDestroy>(lib.resolve("mpv_terminate_destroy"));
+				if (fnCreate && fnSetOpt && fnInit && fnCmd && fnWait && fnDestroy) {
+					libLoaded = true;
+					return true;
 				}
-				const QString produced = workDir + u"/00000001.jpg"_q;
-				if (QFileInfo::exists(produced) && QFileInfo(produced).size() > 512) {
-					break;
-				}
+				lib.unload();
 			}
 		}
+		return false;
 	}
-	fnDestroy(h);
 
-	const QString produced = workDir + u"/00000001.jpg"_q;
-	if (QFileInfo::exists(produced) && QFileInfo(produced).size() > 256) {
-		QFile::remove(outJpgPath);
-		ok = QFile::copy(produced, outJpgPath);
+	void destroyHandleLocked() {
+		if (handle && fnDestroy) {
+			fnDestroy(handle);
+		}
+		handle = nullptr;
+		openUrl.clear();
 	}
-	QDir(workDir).removeRecursively();
-	return ok;
+
+	bool ensureHandleLocked(const QString &url) {
+		if (!ensureLib()) return false;
+		if (handle && openUrl == url) {
+			return true;
+		}
+		if (!handle) {
+			handle = fnCreate();
+			if (!handle) return false;
+			fnSetOpt(handle, "vo", "null");
+			fnSetOpt(handle, "ao", "null");
+			fnSetOpt(handle, "aid", "no");
+			fnSetOpt(handle, "sid", "no");
+			fnSetOpt(handle, "vid", "auto");
+			fnSetOpt(handle, "hwdec", "no");
+			fnSetOpt(handle, "pause", "yes");
+			fnSetOpt(handle, "keep-open", "yes");
+			fnSetOpt(handle, "hr-seek", "no");
+			fnSetOpt(handle, "vf", "scale=220:-2");
+			fnSetOpt(handle, "screenshot-format", "jpg");
+			fnSetOpt(handle, "screenshot-jpeg-quality", "75");
+			fnSetOpt(handle, "demuxer-readahead-secs", "2");
+			fnSetOpt(handle, "cache", "no");
+			fnSetOpt(handle, "network-timeout", "4");
+			fnSetOpt(handle, "msg-level", "all=no");
+			fnSetOpt(handle, "terminal", "no");
+			if (fnInit(handle) < 0) {
+				destroyHandleLocked();
+				return false;
+			}
+		}
+		const QByteArray urlUtf8 = url.toUtf8();
+		const char *loadCmd[] = { "loadfile", urlUtf8.constData(), "replace", nullptr };
+		if (fnCmd(handle, loadCmd) < 0) {
+			destroyHandleLocked();
+			return false;
+		}
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+		bool loaded = false;
+		while (std::chrono::steady_clock::now() < deadline) {
+			MpvEvent *ev = fnWait(handle, 0.05);
+			if (!ev) break;
+			if (ev->event_id == kMpvEventFileLoaded || ev->event_id == kMpvEventPlaybackRestart) {
+				loaded = true;
+				break;
+			}
+			if (ev->event_id == kMpvEventEndFile || ev->event_id == kMpvEventShutdown) {
+				break;
+			}
+		}
+		if (!loaded) {
+			destroyHandleLocked();
+			return false;
+		}
+		openUrl = url;
+		return true;
+	}
+
+	bool extract(const QString &url, double sec, const QString &outJpgPath) {
+		std::lock_guard<std::mutex> lk(mu);
+		const auto t0 = std::chrono::steady_clock::now();
+		if (!ensureHandleLocked(url)) {
+			return false;
+		}
+		const QByteArray secStr = QByteArray::number(std::max(0.0, sec), 'f', 2);
+		const char *seekCmd[] = { "seek", secStr.constData(), "absolute+keyframes", nullptr };
+		if (fnCmd(handle, seekCmd) < 0) {
+			destroyHandleLocked();
+			return false;
+		}
+		const auto seekDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(450);
+		while (std::chrono::steady_clock::now() < seekDeadline) {
+			MpvEvent *ev = fnWait(handle, 0.02);
+			if (!ev || ev->event_id == 0) break;
+			if (ev->event_id == kMpvEventPlaybackRestart || ev->event_id == kMpvEventSeek) {
+				break;
+			}
+		}
+		QFile::remove(outJpgPath);
+		const QByteArray outUtf8 = outJpgPath.toUtf8();
+		const char *shotCmd[] = { "screenshot-to-file", outUtf8.constData(), "video", nullptr };
+		if (fnCmd(handle, shotCmd) < 0) {
+			return false;
+		}
+		const bool ok = QFileInfo::exists(outJpgPath) && QFileInfo(outJpgPath).size() > 256;
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"DEBUG", "THUMB",
+			"Persistent thumbnailer t=" + std::to_string(int(sec)) + "s ok=" + std::string(ok ? "1" : "0") + " latency=" + std::to_string(ms) + "ms");
+		return ok;
+	}
+
+	void reset() {
+		std::lock_guard<std::mutex> lk(mu);
+		destroyHandleLocked();
+	}
+};
+
+SgPersistentThumbEngine &ThumbEngine() {
+	static SgPersistentThumbEngine eng;
+	return eng;
+}
+
+} // namespace
+
+void SgMpvPlayer::resetThumbnailEngine() {
+	ThumbEngine().reset();
+}
+
+bool SgMpvPlayer::extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath) {
+	if (url.isEmpty() || outJpgPath.isEmpty()) {
+		return false;
+	}
+	return ThumbEngine().extract(url, sec, outJpgPath);
 }
 
 } // namespace Settings

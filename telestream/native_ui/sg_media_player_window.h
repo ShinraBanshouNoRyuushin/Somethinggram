@@ -6,6 +6,7 @@
 #include <QtCore/QVector>
 #include <QtWidgets/QWidget>
 
+class QDialog;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -19,6 +20,7 @@ namespace Settings {
 
 class SgSeekBar;
 class SgWin32VideoMouseFilter;
+class SgResizeHandle;
 
 // Somethinggram-themed internal media player window powered by libmpv (D3D11 + libass)
 // with full MPC-HC + MPV GUI, Win32 click-through over the native video HWND,
@@ -163,6 +165,17 @@ private:
 	QLabel *_volumePctLabel = nullptr;
 	QPushButton *_playlistCloseBtn = nullptr;
 	bool _fsControlsVisible = false;
+	bool _contextMenuOpen = false;
+	int _pendingSelectRowAfterDelete = -1;
+	SgResizeHandle *_playlistResizeHandle = nullptr;
+	SgResizeHandle *_bottomBarResizeHandle = nullptr;
+	QPushButton *_barRepeatBtn = nullptr;
+	QPushButton *_barShuffleBtn = nullptr;
+	QPushButton *_screenshotBtn = nullptr;
+	QPushButton *_mediaInfoBtn = nullptr;
+	QDialog *_optionsDlg = nullptr;
+	QDialog *_mediaInfoDlg = nullptr;
+	QTimer *_telemetryTimer = nullptr;
 	QPushButton *_speedBtn = nullptr;
 	QPushButton *_chaptersBtn = nullptr;
 	QPushButton *_audioBtn = nullptr;

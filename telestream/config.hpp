@@ -185,6 +185,13 @@ struct RuntimeSettings {
     bool mpv_fullscreen_simple_controls = false;      // v5.7.8 (#134): Opt-in simplified floating OSC in fullscreen (disabled by default)
     bool mpv_seekbar_thumbnails = true;      // v5.7.6: Live seekbar hover thumbnail preview
     bool mpv_fast_seek_keyframes = true;     // v5.7.6: Keyframe-snapped fast seek to eliminate seek lag
+    bool mpv_fullscreen_instant_hide_overlays = true; // v5.7.9 (#142): Hide fullscreen overlays immediately (0ms) when cursor leaves
+    bool mpv_options_always_on_top = false;           // v5.7.9 (#148): Keep Player Options window always on top (default: disabled)
+    bool mpv_playlist_delete_select_prev = false;     // v5.7.9 (#149): Select previous item when deleting playlist item (default: disabled)
+    bool mpv_detailed_stats_status_bar = true;        // v5.7.9 (#155): Show MPC-HC live bitrate/codec/FPS telemetry in status bar
+    bool mpv_detailed_stats_extended = false;         // v5.7.9 (#155): Show extended telemetry (hwdec, pixfmt, drops, cache, A/V sync)
+    int mpv_playlist_width = 300;                     // v5.7.9 (#156): Draggable playlist drawer width (160..640 px)
+    int mpv_control_bar_height = 94;                  // v5.7.9 (#156): Draggable playback control bar height (56..180 px)
     std::map<std::string, std::string> mpv_custom_options; // v5.7.6: User-modified libmpv options (100% MPV option parity)
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
@@ -345,6 +352,13 @@ struct RuntimeSettings {
             {"mpv_fullscreen_simple_controls", mpv_fullscreen_simple_controls},
             {"mpv_seekbar_thumbnails", mpv_seekbar_thumbnails},
             {"mpv_fast_seek_keyframes", mpv_fast_seek_keyframes},
+            {"mpv_fullscreen_instant_hide_overlays", mpv_fullscreen_instant_hide_overlays},
+            {"mpv_options_always_on_top", mpv_options_always_on_top},
+            {"mpv_playlist_delete_select_prev", mpv_playlist_delete_select_prev},
+            {"mpv_detailed_stats_status_bar", mpv_detailed_stats_status_bar},
+            {"mpv_detailed_stats_extended", mpv_detailed_stats_extended},
+            {"mpv_playlist_width", mpv_playlist_width},
+            {"mpv_control_bar_height", mpv_control_bar_height},
             {"mpv_custom_options", mpv_custom_options},
             {"mtu_target_value", mtu_target_value},
             {"mtu_check_interval_sec", mtu_check_interval_sec},
@@ -475,6 +489,20 @@ struct RuntimeSettings {
             base.mpv_seekbar_thumbnails = j["mpv_seekbar_thumbnails"].get<bool>();
         if (j.contains("mpv_fast_seek_keyframes") && j["mpv_fast_seek_keyframes"].is_boolean())
             base.mpv_fast_seek_keyframes = j["mpv_fast_seek_keyframes"].get<bool>();
+        if (j.contains("mpv_fullscreen_instant_hide_overlays") && j["mpv_fullscreen_instant_hide_overlays"].is_boolean())
+            base.mpv_fullscreen_instant_hide_overlays = j["mpv_fullscreen_instant_hide_overlays"].get<bool>();
+        if (j.contains("mpv_options_always_on_top") && j["mpv_options_always_on_top"].is_boolean())
+            base.mpv_options_always_on_top = j["mpv_options_always_on_top"].get<bool>();
+        if (j.contains("mpv_playlist_delete_select_prev") && j["mpv_playlist_delete_select_prev"].is_boolean())
+            base.mpv_playlist_delete_select_prev = j["mpv_playlist_delete_select_prev"].get<bool>();
+        if (j.contains("mpv_detailed_stats_status_bar") && j["mpv_detailed_stats_status_bar"].is_boolean())
+            base.mpv_detailed_stats_status_bar = j["mpv_detailed_stats_status_bar"].get<bool>();
+        if (j.contains("mpv_detailed_stats_extended") && j["mpv_detailed_stats_extended"].is_boolean())
+            base.mpv_detailed_stats_extended = j["mpv_detailed_stats_extended"].get<bool>();
+        if (j.contains("mpv_playlist_width") && j["mpv_playlist_width"].is_number())
+            base.mpv_playlist_width = std::clamp(j["mpv_playlist_width"].get<int>(), 160, 640);
+        if (j.contains("mpv_control_bar_height") && j["mpv_control_bar_height"].is_number())
+            base.mpv_control_bar_height = std::clamp(j["mpv_control_bar_height"].get<int>(), 56, 180);
         if (j.contains("mpv_custom_options") && j["mpv_custom_options"].is_object()) {
             base.mpv_custom_options.clear();
             for (auto it = j["mpv_custom_options"].begin(); it != j["mpv_custom_options"].end(); ++it) {
