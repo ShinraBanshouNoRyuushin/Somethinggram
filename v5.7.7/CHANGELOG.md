@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to **Somethinggram** are documented in this file.
+
+## [v5.7.7-tdesktop-7.5.3] - 2026-12-30
+
+### Fixed
+- **Multi-File Playback Foreground Focus (#126)**: Added `bringToForegroundWin32()` using `AllowSetForegroundWindow(ASFW_ANY)`, `AttachThreadInput`, `SetWindowPos(HWND_TOPMOST -> HWND_NOTOPMOST)`, and `SetForegroundWindow` with `0ms`/`120ms` follow-up timers so launching single or multi-file playback always raises and focuses the media player window above Somethinggram.
+- **Fullscreen Collapse on Mouse Movement (#127)**: Eliminated layout-bar `show()` calls inside `handleVideoMouseMove()` during fullscreen. Fullscreen now keeps `_videoSurface` edge-to-edge and reveals only a frameless translucent floating MPV OSC overlay (`_fsOscOverlay`) without altering window layout or fullscreen flags.
+- **Carved Selection-Order Badge (#128)**: Upgraded selection-order badge painting in `history_view_message.cpp` to a carved metallic-enamel beveled ring with specular highlight and engraved drop-shadow numeral across selected messages.
+- **Windows Explorer `Ctrl+Click` / `Shift+Click` Selection (#129)**: Added automatic selection anchor fallback from `_selected` when `reg.anchor() == 0` so `Shift+Click` contiguous range selection and `Ctrl+Click` individual toggles work reliably, with `[SELECTION]` diagnostics.
+- **1:1 MPC-HC Classic Chrome & Switchable 1:1 MPV Floating OSC HUD (#130)**: Removed the non-authentic 40 px custom `_topBar` and noisy bottom text-pill buttons, delivering authentic 1:1 MPC-HC Classic Chrome (menu bar + full-bleed video + classic seekbar/icon transport + status bar) plus a switchable `View -> Player UI Style -> MPV Floating OSC HUD` mode; removed deprecated `stream-lavf-o` libmpv option.
+- **Win32 Exit Crash `0xC0000005` (#131)**: Connected `QCoreApplication::aboutToQuit` to `SgMediaPlayerWindow::shutdownForQuit()`, cleanly stopping timers, destroying floating overlays, removing the native Win32 mouse event filter, and shutting down `libmpv` before `QApplication` tears down HWNDs.
+- **Zero-Copy D3D11VA Hardware Decoding (#132)**: Defaulted `mpv_hwdec` to `d3d11va` with `hwdec-codecs=all` and clean stream-stop abort guard before loading a new URL.
+
+### Added
+- **Deepest-Level Diagnostic Logging & Win32 SEH Crash Minidumps (#133)**: Added dynamic `dbghelp.dll` symbolized stack backtrace + `MiniDumpWriteDump` (`.dmp`) capture in `ConsoleHub::win32_unhandled_exception_filter`, structured `[WIN32_FOCUS]`, `[FULLSCREEN]`, `[SELECTION]`, and `[MPV_DEEP]` log categories, and synced `CHANGELOG.md` through `v5.7.7`.
+
+## [v5.7.6-tdesktop-7.5.3] - 2026-12-29
+
+### Added
+- Instant borderless & exclusive fullscreen modes, seekbar thumbnail previews, fast keyframe seek, and 100% MPV option parity dialog (`O`).
+- Auto-play on playlist creation, mouse wheel seek/volume, and Win32 click-through native mouse filter over embedded `libmpv` HWND.
+
+## [v5.7.0 – v5.7.5-tdesktop-7.5.3] - 2026-12-20 to 2026-12-28
+
+### Added
+- Native C++23 Somethinggram fork based on Telegram Desktop `v7.5.3` with embedded `libmpv-2.dll` internal media player (`gpu` + `d3d11`), M3U/M3U8 livestream playlist dock, Selection-Order Registry (`1..N`), Special Messages resizable dock, and unified async logger (`logs/somethinggram_log_*.log`).
+- Offline Post-Auth Pseudo-Session DC Mimicry (`--sg-lbbdsa-pseudo-session`) and Pseudo-Interactive Live Windows VM LBBDSA verification.
+
+## [v4.45.0 – v5.6.1] - 2026-12-05 to 2026-12-19
+
+### Added
+- Cross-group pipelined Fair-Share 32 MiB MTProto uploads, hardened loopback-only (`127.0.0.1`) streaming media server, smart MTU auto-fix guard, resizable Proxy Settings popup, and centralized logging consolidation.
+
+## [v4.44.0] - 2026-12-04
+
+### Added
+- **Option A — Fair-Share 32 MiB TDLib Upload Patch (`tdlib_patch/tdlib_fairshare_32mb_upload.patch`)**: Expands TDLib's upload resource budget from `4 MiB` greedy single-file allocation to `32 MiB` Fair-Share equal-split across 8 simultaneous uploads.
+- **Isolated Mock-DC LBBDSA Verification Harness (`tests/mock_tdlib_dc/`)**: Deterministic Linux test harness simulating a 200 Mbps Telegram Data Center uplink to verify 8/8 simultaneous upload fairness (`1.02×` spread, `197.3 Mbps` aggregate) and strict Batch-of-8 barriers.
+- **100% Cloud GitHub Actions CI/CD (`.github/workflows/ci_build_and_release.yml`)**:
+  - Automated C++23 unit tests (`11/11`) + live Mock-DC LBBDSA verification + headless UI screenshot capture + strict anti-spam process-tree teardown.
+  - Permanent unlimited TDLib build cache (`tdlib-cache` rolling pre-release keyed by patch SHA-256).
+  - Automated Win64 MinGW-w64 cross-compilation and Permanent GitHub Release publication with `SHA256SUMS.txt`.
+- **Unified Single-Script GitHub Sync & Auto-Updater (`tsb_github_sync.py`)**: Zero-dependency Python 3 CLI for repo binding, versioned publishing, CI status inspection, and SHA-256-verified hot updates.
+
+### Fixed
+- **Album Completion Race (`early_send_results_`)**: Eliminated race condition when all files in an album finish uploading simultaneously under Fair-Share scheduling.
+- **Stale `speed_bps` Double-Counting**: Cleared per-item wire speed immediately upon `truly_completed` so group aggregate throughput and ETA remain exact.
+- **Batch-of-8 Queue Isolation**: Enforced strict batch barrier so queued items `9..N` remain cleanly at `0 B` until the active batch of 8 finishes.
