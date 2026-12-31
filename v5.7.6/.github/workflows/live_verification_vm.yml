@@ -1,0 +1,189 @@
+name: Somethinggram Persistent Live-Verification Windows VM (lld-link /GL-)
+
+on:
+  workflow_dispatch:
+    inputs:
+      handoff_reason:
+        description: 'Optional reason for VM boot or 5.5h auto-handoff'
+        required: false
+        default: 'manual_live_session'
+      run_initial_verify:
+        description: 'Run initial live SendInput verification immediately after warm build'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+  checks: read
+
+concurrency:
+  group: somethinggram-live-verification-vm
+  cancel-in-progress: false
+
+jobs:
+  live-verification-vm:
+    name: Persistent Live-Verification Windows VM (MSVC C++23 + lld-link /GL-)
+    runs-on: windows-latest
+    timeout-minutes: 355
+    steps:
+      - name: Checkout Somethinggram (SHA-256 safe @v7)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python 3.12 (@v7)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Disk Guard v2.1 (Toolchain-Safe Early-Exit)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/ci_win_disk_guard.ps1 -MinFreeGB 28
+
+      - name: Enforce Maximum Windows VM Display Resolution
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/enforce_max_resolution.ps1
+
+      - name: Install Python GUI & Verification Tools (Pillow, pywinauto)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pillow pywinauto
+
+      - name: Provision Dual Named Virtual NICs (KM-TEST Loopback 1:1 Routing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          pnputil /add-driver "$env:windir\inf\netloop.inf" /install | Out-Null
+          $devcon = Get-Command devcon.exe -ErrorAction SilentlyContinue
+          if (-not $devcon) {
+            Write-Host "[NIC] Installing KM-TEST Loopback adapters via pnputil/PowerShell if available"
+          }
+          $existing = @(Get-NetAdapter | Where-Object { $_.InterfaceDescription -like "*KM-TEST*" })
+          Write-Host "[NIC] Existing KM-TEST Loopback adapters: $($existing.Count)"
+          if ($existing.Count -ge 2) {
+            Rename-NetAdapter -Name $existing[0].Name -NewName "Virtual-WiFi-NIC" -ErrorAction SilentlyContinue
+            Rename-NetAdapter -Name $existing[1].Name -NewName "Virtual-USB-Tether-NIC" -ErrorAction SilentlyContinue
+            New-NetIPAddress -InterfaceAlias "Virtual-WiFi-NIC" -IPAddress "10.200.1.2" -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null
+            New-NetIPAddress -InterfaceAlias "Virtual-USB-Tether-NIC" -IPAddress "10.200.2.2" -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null
+          }
+          Get-NetAdapter | Format-Table Name, InterfaceDescription, Status, ifIndex -AutoSize
+
+      - name: Compute Upstream Metadata & Install sccache + lld-link
+        id: meta
+        shell: pwsh
+        run: |
+          $u = Get-Content upstream.json -Raw | ConvertFrom-Json
+          $ver = (Select-String -Path telestream/tsb_version.hpp -Pattern 'kVersionString\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_commit=$($u.upstream_commit)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_key=$($u.libs_cache_key)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=master-cache-vault" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+
+          # Install sccache
+          $scDir = 'C:\sccache_bin'
+          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
+          $asset = $rel.assets | Where-Object { $_.name -like '*x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\sccache.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\sccache.zip" -DestinationPath $scDir -Force
+          $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+          Write-Output "$($exe.DirectoryName)" >> $env:GITHUB_PATH
+          Write-Output "SCCACHE_DIR=C:\sccache_dir" >> $env:GITHUB_ENV
+
+          # Verify lld-link (bundled with Visual Studio LLVM or Chocolatey LLVM)
+          $lld = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if (-not $lld) {
+            $vsLld = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "lld-link.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1
+            if ($vsLld) {
+              Write-Output "$($vsLld.DirectoryName)" >> $env:GITHUB_PATH
+              Write-Host "[OK] Found Visual Studio lld-link at $($vsLld.FullName)"
+            } elseif (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe") {
+              Write-Output "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+              Write-Host "[OK] Found LLVM lld-link at C:\Program Files\LLVM\bin\lld-link.exe"
+            } else {
+              Write-Host "[WARN] lld-link.exe not pre-installed; will install LLVM winget/choco or fallback to link.exe"
+            }
+          } else {
+            Write-Host "[OK] lld-link.exe on PATH: $($lld.Source)"
+          }
+
+      - name: Restore sccache & Prebuilt Libraries from master-cache-vault
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/sccache_checkpoint_daemon.py restore `
+            --cache-dir "C:\sccache_dir" `
+            --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
+            --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" `
+            --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
+
+      - name: Hydrate Upstream tdesktop Source, Prebuilt Libs & Configure Fast Live Build (lld-link /GL-)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tdDir = "C:\tdesktop"
+          if (-not (Test-Path $tdDir)) {
+            git clone --depth 1 --branch "${{ steps.meta.outputs.upstream_tag }}" https://github.com/telegramdesktop/tdesktop.git $tdDir
+          }
+          python patches/apply_patches.py --tdesktop $tdDir
+
+          # Restore prebuilt Libraries from master-cache-vault
+          $libsDir = "C:\Libraries"
+          New-Item -ItemType Directory -Force -Path $libsDir | Out-Null
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ steps.meta.outputs.cache_release_tag }}" -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'Somethinggram-CI' }
+          $libAssets = $rel.assets | Where-Object { $_.name -like "tdesktop-libs-${{ steps.meta.outputs.cache_key }}*" } | Sort-Object name
+          if ($libAssets.Count -gt 0) {
+            foreach ($a in $libAssets) {
+              $dest = Join-Path $env:RUNNER_TEMP $a.name
+              Invoke-WebRequest -Uri $a.browser_download_url -OutFile $dest
+            }
+            $first = Join-Path $env:RUNNER_TEMP $libAssets[0].name
+            & 7z x -y "-o$libsDir" $first | Out-Null
+          }
+
+          # Configure fast live iteration build: Ninja Multi-Config + sccache + lld-link + /GL- (no LTCG)
+          $useLld = [bool](Get-Command lld-link.exe -ErrorAction SilentlyContinue)
+          $linkerFlags = if ($useLld) { '-D CMAKE_LINKER=lld-link.exe -D CMAKE_EXE_LINKER_FLAGS="/INCREMENTAL:NO" -D CMAKE_CXX_FLAGS="/GL-"' } else { '-D CMAKE_CXX_FLAGS="/GL-"' }
+          Write-Host "[LIVE-VM] Fast iteration linker flags: $linkerFlags"
+
+          $apiFlags = "-D TDESKTOP_API_ID=$env:TDESKTOP_API_ID -D TDESKTOP_API_HASH=$env:TDESKTOP_API_HASH"
+          $bat = @"
+          @echo off
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cd /d $tdDir\Telegram
+          call configure.bat -G "Ninja Multi-Config" $apiFlags -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$($env:GITHUB_WORKSPACE)\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON $linkerFlags
+          cmake --build "$tdDir\out" --config Release --target Telegram
+          "@
+          $batPath = Join-Path $env:RUNNER_TEMP "live_vm_build.bat"
+          Set-Content -Path $batPath -Value $bat -Encoding ASCII
+          cmd /c $batPath
+
+      - name: Start Persistent Live-Verification Control Daemon (Polls Private-Control-Repository)
+        shell: pwsh
+        env:
+          PRIVATE_CONTROL_PAT: ${{ secrets.PRIVATE_CONTROL_PAT }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SG_WORKSPACE: ${{ github.workspace }}
+          TDESKTOP_DIR: C:\tdesktop
+          SG_BUILD_DIR: C:\tdesktop\out\Release
+          SG_EXE_PATH: C:\tdesktop\out\Release\Somethinggram.exe
+          SG_CACHE_PREFIX: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}
+          SG_CACHE_TAG: ${{ steps.meta.outputs.cache_release_tag }}
+        run: |
+          $bat = @"
+          @echo off
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          python "$($env:GITHUB_WORKSPACE)\scripts\live_vm_daemon.py"
+          "@
+          $batPath = Join-Path $env:RUNNER_TEMP "run_daemon.bat"
+          Set-Content -Path $batPath -Value $bat -Encoding ASCII
+          cmd /c $batPath

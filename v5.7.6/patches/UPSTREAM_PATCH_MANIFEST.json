@@ -1,0 +1,113 @@
+{
+  "schema_version": "1.0.0",
+  "project": "Somethinggram",
+  "version": "5.6.0-tdesktop-7.5.3",
+  "api_application": "Somethinggram Core Control",
+  "api_id_name": "SCCAPI",
+  "license": "GPL-3.0-or-later (with OpenSSL exception, matching upstream tdesktop)",
+  "transparency_charter": "TRANSPARENCY_AND_LEGAL_CHARTER.md",
+  "patch_applier_script": "patches/apply_patches.py",
+  "upstream": {
+    "repository": "https://github.com/telegramdesktop/tdesktop",
+    "tag": "v7.5.3",
+    "commit": "2ace1e894515be4cf8c9e9c69347346404effe42"
+  },
+  "patches": [
+    {
+      "id": "PATCH-01",
+      "target_file": "Telegram/CMakeLists.txt",
+      "purpose": "Link native C++23 Somethinggram engine static library, rename output binary to Somethinggram.exe, and enable MSVC PE security hardening (/guard:cf, /CETCOMPAT, /HIGHENTROPYVA, /DYNAMICBASE, /NXCOMPAT).",
+      "security_invariant": "Zero dynamic code loading; full Win64 exploit mitigations verified via dumpbin /headers in CI."
+    },
+    {
+      "id": "PATCH-02",
+      "target_file": "Telegram/SourceFiles/main.cpp & core/sandbox.cpp",
+      "purpose": "Initialize Somethinggram native runtime on startup, attach keyboard shortcuts and optional LBBDSA verification harness (--sg-lbbdsa-ui-harness), and perform deterministic zero-orphan shutdown.",
+      "security_invariant": "Loopback-only (127.0.0.1) streaming server with CSPRNG per-session tokens and Host-header DNS-rebinding protection."
+    },
+    {
+      "id": "PATCH-03",
+      "target_file": "Telegram/SourceFiles/logs.cpp",
+      "purpose": "Route all core and Somethinggram engine telemetry into a single unified rotating log file (logs/somethinggram_log_*.log + JSONL trace) with async non-blocking writer.",
+      "security_invariant": "Zero secret/token logging; eliminates legacy split log files."
+    },
+    {
+      "id": "PATCH-04",
+      "target_file": "Telegram/SourceFiles/settings/sections/settings_main.cpp & window/window_main_menu.cpp",
+      "purpose": "Expose the native Qt 'Somethinggram Engine' settings section and version/about modal inside the standard desktop settings hierarchy.",
+      "security_invariant": "100% native Qt widgets using upstream theme tokens (zero WebView2, zero embedded browser)."
+    },
+    {
+      "id": "PATCH-05",
+      "target_file": "Telegram/SourceFiles/history/view/history_view_context_menu.cpp",
+      "purpose": "Add 'Pin to Sidebar (Special Message)' directly below standard Pin/Unpin, plus zero-download loopback streaming and livestream playlist actions.",
+      "security_invariant": "Operates strictly on user-selected messages within the authenticated user's own session."
+    },
+    {
+      "id": "PATCH-06",
+      "target_file": "Telegram/SourceFiles/history/view/history_view_top_bar_widget.h/.cpp",
+      "purpose": "Display the interactive Batch-of-8 Upload Queue Pill strictly in the right-pane chat top bar (never duplicated in the left dialogs/archive pane).",
+      "security_invariant": "Read-only progress display until user clicks to manage their own queued uploads."
+    },
+    {
+      "id": "PATCH-07",
+      "target_file": "Telegram/SourceFiles/dialogs/dialogs_widget.h/.cpp",
+      "purpose": "Embed the native Search Filter Strip (Aa / Type / Scope) and the gapless resizable Special Messages Dock with full wrapped message content and clickable #TAG search.",
+      "security_invariant": "Local UI filtering and navigation only; zero unauthorized network requests."
+    },
+    {
+      "id": "PATCH-08",
+      "target_file": "Telegram/SourceFiles/storage/file_upload.cpp",
+      "purpose": "Support configurable parallel upload chunk scheduling and fair-share bandwidth management within Telegram MTProto flood-wait limits.",
+      "security_invariant": "Respects Telegram server FLOOD_WAIT responses and adaptive rate limits."
+    },
+    {
+      "id": "PATCH-09",
+      "target_file": "Telegram/SourceFiles/main/main_account.cpp",
+      "purpose": "Guard Main::Account::forcedLogOut() strictly when --sg-lbbdsa-pseudo-session is enabled so offline LBBDSA verification can exercise the real post-authentication MainWindow without remote DC logout interruption.",
+      "security_invariant": "Strictly gated behind explicit CLI/env LBBDSA flag; completely inactive in normal production launches."
+    }
+  ],
+  "open_source_attributions": [
+    {
+      "component": "Telegram Desktop (tdesktop)",
+      "license": "GPL-3.0 with OpenSSL exception",
+      "url": "https://github.com/telegramdesktop/tdesktop"
+    },
+    {
+      "component": "Qt 6",
+      "license": "LGPL-3.0 / GPL-3.0",
+      "url": "https://www.qt.io/"
+    },
+    {
+      "component": "FFmpeg",
+      "license": "LGPL-2.1+ / GPL-2.0+",
+      "url": "https://ffmpeg.org/"
+    },
+    {
+      "component": "OpenSSL",
+      "license": "Apache-2.0",
+      "url": "https://www.openssl.org/"
+    },
+    {
+      "component": "ANGLE",
+      "license": "BSD-3-Clause",
+      "url": "https://chromium.googlesource.com/angle/angle"
+    },
+    {
+      "component": "nlohmann/json",
+      "license": "MIT",
+      "url": "https://github.com/nlohmann/json"
+    },
+    {
+      "component": "Mozilla sccache",
+      "license": "Apache-2.0",
+      "url": "https://github.com/mozilla/sccache"
+    },
+    {
+      "component": "7-Zip",
+      "license": "GNU LGPL",
+      "url": "https://www.7-zip.org/"
+    }
+  ]
+}
