@@ -6,6 +6,8 @@
 #include <QtCore/QStringList>
 #include <QtCore/QVariant>
 #include <QtCore/QVector>
+#include <QtGui/QImage>
+#include <functional>
 
 #include <atomic>
 #include <map>
@@ -47,6 +49,7 @@ struct MpvPlaylistItem {
 	QString title;
 	bool current = false;
 	bool playing = false;
+	double durationSec = 0.0;
 };
 
 enum class MpvRepeatMode {
@@ -70,7 +73,14 @@ public:
 	[[nodiscard]] QString lastError() const;
 	[[nodiscard]] bool isInitialized() const;
 
-	// Attach native Win32 child HWND (from a Qt WA_NativeWindow widget) and initialize mpv.
+	// Initialize libmpv onto Telegram native ANGLE OpenGL ES FBO (vo=libmpv, zero Win32 child HWND).
+	using AngleGetProcAddressFn = void *(*)(void *ctx, const char *name);
+	bool initializeAngleGl(AngleGetProcAddressFn getProcAddr, void *getProcCtx, std::function<void()> onFrameUpdate);
+	void renderAngleFrame(int fboId, int widthPx, int heightPx);
+	void reportAngleSwap();
+	void freeAngleRenderContext();
+	[[nodiscard]] bool isAngleRenderActive() const { return _renderCtx != nullptr; }
+	// Legacy fallback if OpenGL context is unavailable.
 	bool initialize(quintptr windowId);
 	void shutdown();
 
@@ -79,6 +89,7 @@ public:
 	void openPlaylistUrl(const QString &playlistUrlOrLocalPath, bool autoPlay = true);
 	void openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex = 0);
 	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries);
+	static QImage extractFrameImage(const QString &url, double sec, int width = 240, int height = 135);
 	static bool extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath);
 
 	void playlistAdd(const QString &url, const QString &title = QString(), bool appendPlay = false);
@@ -240,6 +251,8 @@ private:
 
 	Api *_api = nullptr;
 	void *_handle = nullptr; // mpv_handle*
+	void *_renderCtx = nullptr; // mpv_render_context*
+	std::function<void()> _onAngleFrameUpdate;
 	QString _libraryPath;
 	QString _lastError;
 	std::atomic<bool> _running{false};

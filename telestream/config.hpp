@@ -1,4 +1,7 @@
 #pragma once
+
+#include "base/flat_map.h"
+#include "base/flat_set.h"
 #include "third_party/json.hpp"
 #include <algorithm>
 #include <cctype>
@@ -44,7 +47,7 @@ inline std::vector<std::string> normalize_worker_tokens(const std::vector<std::s
                                                         const std::string& primary_token) {
     std::string primary = trim_copy(primary_token);
     std::vector<std::string> out;
-    std::set<std::string> seen;
+    base::flat_set<std::string> seen;
 
     for (const auto& entry : raw) {
         std::string cur;
@@ -79,7 +82,7 @@ inline std::vector<std::string> normalize_worker_tokens(const std::vector<std::s
 
 inline std::string normalize_allowed_chats_csv(const std::string& raw) {
     std::vector<std::string> out;
-    std::set<std::string> seen;
+    base::flat_set<std::string> seen;
     std::string cur;
     auto flush = [&]() {
         std::string t = trim_copy(cur);
@@ -187,11 +190,11 @@ struct RuntimeSettings {
     bool mpv_fast_seek_keyframes = true;     // v5.7.6: Keyframe-snapped fast seek to eliminate seek lag
     bool mpv_fullscreen_instant_hide_overlays = true; // v5.7.9 (#142): Hide fullscreen overlays immediately (0ms) when cursor leaves
     bool mpv_options_always_on_top = false;           // v5.7.9 (#148): Keep Player Options window always on top (default: disabled)
-    bool mpv_playlist_delete_select_prev = false;     // v5.7.9 (#149): Select previous item when deleting playlist item (default: disabled)
+    bool mpv_playlist_delete_select_prev = true;      // v5.7.10 (#164): Select previous item when deleting playlist item (default: enabled)
     bool mpv_detailed_stats_status_bar = true;        // v5.7.9 (#155): Show MPC-HC live bitrate/codec/FPS telemetry in status bar
     bool mpv_detailed_stats_extended = false;         // v5.7.9 (#155): Show extended telemetry (hwdec, pixfmt, drops, cache, A/V sync)
     int mpv_playlist_width = 300;                     // v5.7.9 (#156): Draggable playlist drawer width (160..640 px)
-    int mpv_control_bar_height = 94;                  // v5.7.9 (#156): Draggable playback control bar height (56..180 px)
+    int mpv_control_bar_height = 108;                 // v5.7.10 (#157): Draggable playback control bar height (min locked 108..168 px)
     std::map<std::string, std::string> mpv_custom_options; // v5.7.6: User-modified libmpv options (100% MPV option parity)
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
@@ -588,7 +591,7 @@ struct AppConfig {
         try {
             // Preserve any existing comments/unknown keys while updating managed keys
             std::vector<std::string> lines;
-            std::unordered_map<std::string, size_t> key_line;
+            base::flat_map<std::string, size_t> key_line;
             {
                 std::ifstream ifs(env_path);
                 if (ifs) {
@@ -706,7 +709,7 @@ struct AppConfig {
 
     void load_from_env_and_file(const std::string& env_file = "telestreambot.env") {
         env_path = env_file;
-        std::unordered_map<std::string, std::string> env_map;
+        base::flat_map<std::string, std::string> env_map;
         std::vector<std::string> multi_tokens;
 
         std::ifstream ifs(env_path);

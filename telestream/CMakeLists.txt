@@ -1,8 +1,9 @@
 # lib_telestream — Headless C++23 TeleStream Engine Static Library
-# Compiled with /std:c++latest in strict isolation so upstream tdesktop stays on /std:c++20
-# and warm sccache hits remain >99%. All UI is baked natively into Telegram Desktop's
-# own GUI management protocol (settings/sections/settings_telestream.cpp, window_main_menu.cpp,
-# history_view_context_menu.cpp) — ZERO HTML/JS/CSS/WebView and ZERO floating QWidget windows.
+# Wired into Telegram Desktop's stock programmatic foundation (desktop-app::lib_base,
+# desktop-app::lib_crl, desktop-app::lib_rpl) per Bidivisional Foundation Law (v1.54).
+# All UI is baked natively into Telegram Desktop's own ANGLE / lib_ui management protocol
+# (settings/sections/settings_telestream.cpp, tsb_ui_widgets.cpp, sg_mpv_player.cpp,
+# sg_media_player_window.cpp, window_main_menu.cpp, history_view_context_menu.cpp).
 
 add_library(lib_telestream STATIC
     tsb_runtime.cpp
@@ -20,6 +21,12 @@ target_compile_definitions(lib_telestream
         WIN32_LEAN_AND_MEAN
         NOMINMAX
         _CRT_SECURE_NO_WARNINGS
+)
+
+target_link_libraries(lib_telestream
+    PUBLIC
+        desktop-app::lib_base
+        desktop-app::lib_crl
 )
 
 if (MSVC)

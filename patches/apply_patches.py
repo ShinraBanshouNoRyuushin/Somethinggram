@@ -570,7 +570,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 	};
 	const auto sgSelItems = sgSortSelected(list->getSelectedItems());
 	menu->addAction(
-		u"Play in Somethinggram Player"_q,
+		u"Play in Player"_q,
 		[=] {
 			if (sgSelItems.size() > 1) {
 				QVector<Settings::MpvPlaylistItem> plItems;
@@ -654,14 +654,14 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 				}
 			}, &st::menuIconVideoChat);
 	}
-	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
+	menu->addAction(u"Stream via Loopback"_q, [=] {
 		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
 		if (qurl.isEmpty()) {
 			controller->showToast(u"Unable to register stream target"_q);
 			return;
 		}
 		QGuiApplication::clipboard()->setText(qurl);
-		controller->showToast(u"Copied Somethinggram 127.0.0.1 Stream URL (zero download required)"_q);
+		controller->showToast(u"Copied 127.0.0.1 Stream URL (zero download required)"_q);
 	}, &st::menuIconLink);
 	if (!sgSelItems.empty()) {
 		menu->addAction(u"Create Livestream Playlist"_q, [=] {
@@ -1040,6 +1040,30 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 '}',
                 1,
             )
+            apply_drag_anchor = (
+                'void ListWidget::applyDragSelection() {\n'
+                '\tif (_dragSelectAction == DragSelectAction::Selecting) {'
+            )
+            if apply_drag_anchor in lwtxt:
+                lwtxt = lwtxt.replace(
+                    apply_drag_anchor,
+                    'void ListWidget::applyDragSelection() {\n'
+                    '\t{\n'
+                    '\t\tconst bool sgSel = (_dragSelectAction == DragSelectAction::Selecting);\n'
+                    '\t\tconst auto sgCommitted = TeleStream::SelectionOrderRegistry::instance().commitDragPreview(sgSel);\n'
+                    '\t\tif (!sgCommitted.empty()) {\n'
+                    '\t\t\tstd::string sgOrderStr;\n'
+                    '\t\t\tfor (size_t i = 0; i < sgCommitted.size(); ++i) {\n'
+                    '\t\t\t\tif (i) sgOrderStr += ", ";\n'
+                    '\t\t\t\tsgOrderStr += "#" + std::to_string(sgCommitted[i].second) + "=msg" + std::to_string(sgCommitted[i].first & 0xFFFFFFFFULL);\n'
+                    '\t\t\t}\n'
+                    '\t\t\tTeleStream::TeleStreamRuntime::instance().hub().log_module("INFO", "SELECTION_RELEASE",\n'
+                    '\t\t\t\t"applyDragSelection committed " + std::to_string(sgCommitted.size()) + " items in drag order: [" + sgOrderStr + "]");\n'
+                    '\t\t}\n'
+                    '\t}\n'
+                    '\tif (_dragSelectAction == DragSelectAction::Selecting) {',
+                    1,
+                )
             drag_clr_anchor = (
                 'void ListWidget::clearDragSelection() {\n'
                 '\t_dragSelectAction = DragSelectAction::None;'
@@ -1419,7 +1443,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             + '\t\tif (!tsbResumeScheduled) {\n'
             + '\t\t\ttsbResumeScheduled = true;\n'
             + '\t\t\tconst auto tsbCtrl = controller();\n'
-            + '\t\t\tQTimer::singleShot(2500, this, [tsbCtrl] { Settings::ResumePendingSomethinggramTransactions(&tsbCtrl->session()); });\n'
+            + '\t\t\tbase::call_delayed(2500, this, [tsbCtrl] { Settings::ResumePendingSomethinggramTransactions(&tsbCtrl->session()); });\n'
             + '\t\t}\n'
             + '\t}\n'
             + '\tif (_tsbSpecialMessagesDock) {\n'
@@ -1833,6 +1857,10 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         )
         new_wd = (
             'void writeDebug(const QString &v) {\n'
+            '\tconst auto lv = ::TeleStream::TeleStreamRuntime::instance().hub().get_log_level();\n'
+            '\tif (lv != "TRACE" && (v.startsWith(u"MTP Info:"_q) || v.startsWith(u"TCP Info:"_q) || v.startsWith(u"Socket:"_q) || v.contains(u"readPacket"_q) || v.contains(u"writePacket"_q))) {\n'
+            '\t\treturn;\n'
+            '\t}\n'
             '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("DEBUG", "DEBUG", v.toUtf8().toStdString());'
         )
         assert old_wd in ltxt, 'Missing writeDebug anchor in logs.cpp'

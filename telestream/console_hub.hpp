@@ -1,4 +1,6 @@
 #pragma once
+
+#include "base/flat_map.h"
 #include "third_party/json.hpp"
 #include <algorithm>
 #include <atomic>
@@ -1020,7 +1022,7 @@ private:
 
     mutable std::mutex mu_;
     std::deque<ConsoleLine> lines_;
-    std::unordered_map<std::string, PlaybackSession> sessions_;
+    base::flat_map<std::string, PlaybackSession> sessions_;
     std::function<void(const std::string&)> broadcast_cb_;
     std::function<void()> crash_cb_;
 

@@ -16,10 +16,10 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QLibrary>
-#include <QtCore/QMetaObject>
+#include "crl/crl_on_main.h"
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTextStream>
-#include <QtCore/QTimer>
+#include "base/call_delayed.h"
 #include <QtCore/QUrl>
 #include <QtCore/QUrlQuery>
 
@@ -96,6 +96,36 @@ struct MpvEventEndFile {
 	int64_t playlist_entry_id;
 	int64_t playlist_insert_id;
 	int playlist_insert_num_entries;
+};
+
+
+// Canonical libmpv render API types (ABI-stable across libmpv 2.x — ANGLE OpenGL ES & SW thumbnailer)
+using mpv_render_context = struct mpv_render_context;
+constexpr int kMpvRenderParamInvalid = 0;
+constexpr int kMpvRenderParamApiType = 1;
+constexpr int kMpvRenderParamOpenGlInitParams = 2;
+constexpr int kMpvRenderParamOpenGlFbo = 3;
+constexpr int kMpvRenderParamFlipY = 4;
+constexpr int kMpvRenderParamSwSize = 17;
+constexpr int kMpvRenderParamSwFormat = 18;
+constexpr int kMpvRenderParamSwStride = 19;
+constexpr int kMpvRenderParamSwPointer = 20;
+
+struct MpvRenderParam {
+	int type;
+	void *data;
+};
+
+struct MpvOpenGlInitParams {
+	void *(*get_proc_address)(void *ctx, const char *name);
+	void *get_proc_address_ctx;
+};
+
+struct MpvOpenGlFbo {
+	int fbo;
+	int w;
+	int h;
+	int internal_format;
 };
 
 constexpr uint64_t kObsTimePos = 1;
@@ -190,6 +220,12 @@ struct SgMpvPlayer::Api {
 	int (*observe_property)(mpv_handle *, uint64_t, const char *, int) = nullptr;
 	int (*command_async)(mpv_handle *, uint64_t, const char **) = nullptr;
 	MpvEvent *(*wait_event)(mpv_handle *, double) = nullptr;
+	int (*render_context_create)(mpv_render_context **, mpv_handle *, MpvRenderParam *) = nullptr;
+	void (*render_context_set_update_callback)(mpv_render_context *, void (*)(void *), void *) = nullptr;
+	uint64_t (*render_context_update)(mpv_render_context *) = nullptr;
+	int (*render_context_render)(mpv_render_context *, MpvRenderParam *) = nullptr;
+	void (*render_context_report_swap)(mpv_render_context *) = nullptr;
+	void (*render_context_free)(mpv_render_context *) = nullptr;
 
 	template <typename Fn>
 	bool resolve(Fn &out, const char *symbol) {
@@ -222,6 +258,12 @@ struct SgMpvPlayer::Api {
 		resolve(request_log_messages, "mpv_request_log_messages");
 		resolve(get_property, "mpv_get_property");
 		resolve(free_node_contents, "mpv_free_node_contents");
+		resolve(render_context_create, "mpv_render_context_create");
+		resolve(render_context_set_update_callback, "mpv_render_context_set_update_callback");
+		resolve(render_context_update, "mpv_render_context_update");
+		resolve(render_context_render, "mpv_render_context_render");
+		resolve(render_context_report_swap, "mpv_render_context_report_swap");
+		resolve(render_context_free, "mpv_render_context_free");
 		if (!ok && errOut) {
 			*errOut = u"libmpv-2.dll loaded, but required C-API symbols are missing."_q;
 		}
@@ -332,6 +374,177 @@ bool SgMpvPlayer::loadLibrary() {
 	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
 		"INFO", "MPV", "Loaded libmpv dynamically from: " + _libraryPath.toUtf8().toStdString());
 	return true;
+}
+
+
+void SgMpvPlayer::freeAngleRenderContext() {
+	if (_renderCtx && _api && _api->render_context_free) {
+		if (_api->render_context_set_update_callback) {
+			_api->render_context_set_update_callback(
+				static_cast<mpv_render_context*>(_renderCtx), nullptr, nullptr);
+		}
+		_api->render_context_free(static_cast<mpv_render_context*>(_renderCtx));
+	}
+	_renderCtx = nullptr;
+	_onAngleFrameUpdate = nullptr;
+}
+
+bool SgMpvPlayer::initializeAngleGl(
+		AngleGetProcAddressFn getProcAddr,
+		void *getProcCtx,
+		std::function<void()> onFrameUpdate) {
+	if (_initialized.load() && _renderCtx != nullptr) {
+		return true;
+	}
+	if (!loadLibrary()) {
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	if (!_api->render_context_create || !_api->render_context_render || !_api->render_context_free) {
+		_lastError = u"libmpv-2.dll is missing mpv_render_context OpenGL symbols."_q;
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	auto *ctx = _api->create();
+	if (!ctx) {
+		_lastError = u"mpv_create() returned null."_q;
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	_handle = ctx;
+	const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+	setOptionStr("vo", "libmpv");
+	setOptionStr("gpu-hwdec-interop", "auto");
+	setOptionStr("hwdec", "auto-copy");
+	setOptionStr("hwdec-codecs", "all");
+	setOptionStr("keep-open", _autoAdvance ? "yes" : "always");
+	setOptionStr("idle", "yes");
+	setOptionStr("osc", "no");
+	setOptionStr("osd-level", "1");
+	setOptionStr("osd-bar", "no");
+	setOptionStr("osd-duration", "1600");
+	setOptionStr("input-default-bindings", "no");
+	setOptionStr("input-vo-keyboard", "no");
+	setOptionStr("input-cursor", "no");
+	setOptionStr("cursor-autohide", "no");
+	setOptionStr("volume-max", "200");
+	setOptionStr("cache", "yes");
+	setOptionStr("demuxer-max-bytes", "134217728");
+	setOptionStr("demuxer-max-back-bytes", "67108864");
+	setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+	setOptionStr("sub-auto", "fuzzy");
+	setOptionStr("slang", "en,eng,ja,jpn");
+	setOptionStr("alang", "ja,jpn,en,eng");
+	setOptionStr("audio-file-auto", "fuzzy");
+	setOptionStr("tone-mapping", _hdrToneMap ? "auto" : "clip");
+	setOptionStr("demuxer-seekable-cache", "yes");
+	setOptionStr("cache-pause-initial", "no");
+	setOptionStr("demuxer-readahead-secs", "15");
+	setOptionStr("hr-seek", _fastSeekKeyframes ? "default" : "yes");
+	setOptionStr("hr-seek-framedrop", "yes");
+	setOptionStr("save-position-on-quit", "no");
+	setOptionStr("network-timeout", "30");
+	for (const auto &[k, v] : rs.mpv_custom_options) {
+		if (!k.empty() && k != "vo" && k != "wid") {
+			setOptionStr(k.c_str(), v.c_str());
+		}
+	}
+	if (_api->request_log_messages) {
+		_api->request_log_messages(ctx, "info");
+	}
+	const int initRc = _api->initialize(ctx);
+	if (initRc < 0) {
+		const char *err = _api->error_string(initRc);
+		_lastError = u"mpv_initialize(ANGLE) failed: %1"_q.arg(QString::fromUtf8(err ? err : "unknown"));
+		_api->terminate_destroy(ctx);
+		_handle = nullptr;
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+
+	MpvOpenGlInitParams glInit{ getProcAddr, getProcCtx };
+	MpvRenderParam params[] = {
+		{ kMpvRenderParamApiType, const_cast<char*>("opengl") },
+		{ kMpvRenderParamOpenGlInitParams, &glInit },
+		{ kMpvRenderParamInvalid, nullptr },
+	};
+	mpv_render_context *rctx = nullptr;
+	const int rrc = _api->render_context_create(&rctx, ctx, params);
+	if (rrc < 0 || !rctx) {
+		const char *err = _api->error_string(rrc);
+		_lastError = u"mpv_render_context_create(ANGLE OpenGL) failed: %1"_q.arg(QString::fromUtf8(err ? err : "unknown"));
+		_api->terminate_destroy(ctx);
+		_handle = nullptr;
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	_renderCtx = rctx;
+	_onAngleFrameUpdate = std::move(onFrameUpdate);
+	if (_api->render_context_set_update_callback) {
+		_api->render_context_set_update_callback(
+			rctx,
+			[](void *cbCtx) {
+				auto *self = static_cast<SgMpvPlayer*>(cbCtx);
+				if (self && self->_onAngleFrameUpdate) {
+					self->_onAngleFrameUpdate();
+				}
+			},
+			this);
+	}
+
+	_api->observe_property(ctx, kObsTimePos, "time-pos", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsDuration, "duration", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsPause, "pause", kMpvFormatFlag);
+	_api->observe_property(ctx, kObsVolume, "volume", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsMute, "mute", kMpvFormatFlag);
+	_api->observe_property(ctx, kObsSpeed, "speed", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsMediaTitle, "media-title", kMpvFormatString);
+	_api->observe_property(ctx, kObsTrackListCount, "track-list/count", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPlaylistCount, "playlist-count", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPlaylistPos, "playlist-pos", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPausedForCache, "paused-for-cache", kMpvFormatFlag);
+	_api->observe_property(ctx, kObsAudioDelay, "audio-delay", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsSubDelay, "sub-delay", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsVideoParamsW, "video-params/w", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsChapterListCount, "chapter-list/count", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPath, "path", kMpvFormatString);
+	_api->observe_property(ctx, kObsChapter, "chapter", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsAid, "aid", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsSid, "sid", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsVid, "vid", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsCacheTime, "demuxer-cache-time", kMpvFormatDouble);
+
+	_initialized.store(true);
+	startEventThread();
+	if (!_shaderPreset.isEmpty() && _shaderPreset != u"none"_q) {
+		applyShaderPresetInternal(_shaderPreset);
+	}
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV", "Initialized libmpv via Telegram native ANGLE OpenGL ES FBO (vo=libmpv, 4x MSAA)");
+	return true;
+}
+
+void SgMpvPlayer::renderAngleFrame(int fboId, int widthPx, int heightPx) {
+	if (!_renderCtx || !_api || !_api->render_context_render || widthPx <= 0 || heightPx <= 0) {
+		return;
+	}
+	if (_api->render_context_update) {
+		_api->render_context_update(static_cast<mpv_render_context*>(_renderCtx));
+	}
+	MpvOpenGlFbo fbo{ fboId, widthPx, heightPx, 0 };
+	int flipY = 1;
+	MpvRenderParam params[] = {
+		{ kMpvRenderParamOpenGlFbo, &fbo },
+		{ kMpvRenderParamFlipY, &flipY },
+		{ kMpvRenderParamInvalid, nullptr },
+	};
+	_api->render_context_render(static_cast<mpv_render_context*>(_renderCtx), params);
+}
+
+void SgMpvPlayer::reportAngleSwap() {
+	if (_renderCtx && _api && _api->render_context_report_swap) {
+		_api->render_context_report_swap(static_cast<mpv_render_context*>(_renderCtx));
+	}
 }
 
 bool SgMpvPlayer::initialize(quintptr windowId) {
@@ -475,6 +688,7 @@ void SgMpvPlayer::shutdown() {
 	if (_rememberPosition && !_currentUrl.isEmpty() && _position > 3.0) {
 		saveResumePosition(_currentUrl, _position, _duration);
 	}
+	freeAngleRenderContext();
 	stopEventThread();
 	if (_handle && _api && _api->terminate_destroy) {
 		_api->terminate_destroy(static_cast<mpv_handle*>(_handle));
@@ -602,7 +816,7 @@ void SgMpvPlayer::processEventLoop() {
 			continue;
 		}
 		if (ev->event_id == kMpvEventFileLoaded) {
-			QMetaObject::invokeMethod(this, [this] {
+			crl::on_main(this, [this] {
 				if (_pendingResumeSec > 2.0 && _duration > 10.0 && _pendingResumeSec < _duration - 5.0) {
 					seekAbsolute(_pendingResumeSec);
 				}
@@ -612,7 +826,7 @@ void SgMpvPlayer::processEventLoop() {
 				refreshChapters();
 				refreshVideoInfoBadge();
 				Q_EMIT fileLoaded();
-			}, Qt::QueuedConnection);
+			});
 			continue;
 		}
 		if (ev->event_id == kMpvEventEndFile && ev->data) {
@@ -622,12 +836,12 @@ void SgMpvPlayer::processEventLoop() {
 			const auto errText = (err < 0 && _api->error_string)
 				? QString::fromUtf8(_api->error_string(err))
 				: QString();
-			QMetaObject::invokeMethod(this, [this, reason, errText] {
+			crl::on_main(this, [this, reason, errText] {
 				if (!errText.isEmpty()) {
 					Q_EMIT errorOccurred(errText);
 				}
 				Q_EMIT playbackEnded(reason);
-			}, Qt::QueuedConnection);
+			});
 			continue;
 		}
 		if (ev->event_id == kMpvEventPropertyChange && ev->data) {
@@ -638,7 +852,7 @@ void SgMpvPlayer::processEventLoop() {
 			}
 			if (prop->format == kMpvFormatDouble) {
 				const double val = *static_cast<const double*>(prop->data);
-				QMetaObject::invokeMethod(this, [this, ud, val] {
+				crl::on_main(this, [this, ud, val] {
 					switch (ud) {
 					case kObsTimePos:
 						_position = val;
@@ -673,10 +887,10 @@ void SgMpvPlayer::processEventLoop() {
 					default:
 						break;
 					}
-				}, Qt::QueuedConnection);
+				});
 			} else if (prop->format == kMpvFormatFlag) {
 				const bool flag = (*static_cast<const int*>(prop->data)) != 0;
-				QMetaObject::invokeMethod(this, [this, ud, flag] {
+				crl::on_main(this, [this, ud, flag] {
 					switch (ud) {
 					case kObsPause:
 						_paused = flag;
@@ -693,10 +907,10 @@ void SgMpvPlayer::processEventLoop() {
 					default:
 						break;
 					}
-				}, Qt::QueuedConnection);
+				});
 			} else if (prop->format == kMpvFormatInt64) {
 				const int64_t val = *static_cast<const int64_t*>(prop->data);
-				QMetaObject::invokeMethod(this, [this, ud, val] {
+				crl::on_main(this, [this, ud, val] {
 					switch (ud) {
 					case kObsPlaylistPos:
 						_playlistPos = static_cast<int>(val);
@@ -731,11 +945,11 @@ void SgMpvPlayer::processEventLoop() {
 					default:
 						break;
 					}
-				}, Qt::QueuedConnection);
+				});
 			} else if (prop->format == kMpvFormatString) {
 				const char *raw = *static_cast<const char* const*>(prop->data);
 				const QString s = raw ? QString::fromUtf8(raw) : QString();
-				QMetaObject::invokeMethod(this, [this, ud, s] {
+				crl::on_main(this, [this, ud, s] {
 					switch (ud) {
 					case kObsMediaTitle: {
 						// Preserve sanitized caption if we have one for the active URL;
@@ -768,7 +982,7 @@ void SgMpvPlayer::processEventLoop() {
 					default:
 						break;
 					}
-				}, Qt::QueuedConnection);
+				});
 			}
 		}
 	}
@@ -812,7 +1026,7 @@ void SgMpvPlayer::openPlaylistUrl(const QString &playlistUrlOrLocalPath, bool au
 	if (_initialized.load()) {
 		commandAsync({ u"loadlist"_q, playlistUrlOrLocalPath, u"replace"_q });
 		setPaused(!autoPlay);
-		QTimer::singleShot(450, this, [this] { refreshPlaylist(); });
+		base::call_delayed(450, this, [this] { refreshPlaylist(); });
 	}
 }
 
@@ -871,7 +1085,7 @@ void SgMpvPlayer::openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, i
 	setPaused(false);
 
 	// Release batch guard once mpv has processed all queued append commands.
-	QTimer::singleShot(450, this, [this] {
+	base::call_delayed(450, this, [this] {
 		_loadingPlaylistBatch.store(false);
 		refreshPlaylist();
 	});
@@ -983,7 +1197,7 @@ void SgMpvPlayer::setShuffle(bool enabled) {
 	_shuffle = enabled;
 	if (_initialized.load()) {
 		commandAsync({ enabled ? u"playlist-shuffle"_q : u"playlist-unshuffle"_q });
-		QTimer::singleShot(150, this, [this] { refreshPlaylist(); });
+		base::call_delayed(150, this, [this] { refreshPlaylist(); });
 	}
 }
 
@@ -1092,7 +1306,7 @@ void SgMpvPlayer::setVideoTrack(int64_t trackId) {
 	if (_initialized.load()) {
 		setPropertyStr("vid", trackId <= 0 ? u"no"_q : QString::number(trackId));
 		showOsdMessage(trackId <= 0 ? u"Video: Off"_q : QString("Video Track #%1").arg(trackId));
-		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
+		base::call_delayed(100, this, [this] { refreshTrackList(); });
 	}
 }
 
@@ -1100,7 +1314,7 @@ void SgMpvPlayer::setAudioTrack(int64_t trackId) {
 	if (_initialized.load()) {
 		setPropertyStr("aid", trackId <= 0 ? u"no"_q : QString::number(trackId));
 		showOsdMessage(trackId <= 0 ? u"Audio: Off"_q : QString("Audio Track #%1").arg(trackId));
-		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
+		base::call_delayed(100, this, [this] { refreshTrackList(); });
 	}
 }
 
@@ -1108,7 +1322,7 @@ void SgMpvPlayer::setSubtitleTrack(int64_t trackId) {
 	if (_initialized.load()) {
 		setPropertyStr("sid", trackId <= 0 ? u"no"_q : QString::number(trackId));
 		showOsdMessage(trackId <= 0 ? u"Subtitles: Off"_q : QString("Subtitle Track #%1").arg(trackId));
-		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
+		base::call_delayed(100, this, [this] { refreshTrackList(); });
 	}
 }
 
@@ -1116,21 +1330,21 @@ void SgMpvPlayer::loadExternalSubtitle(const QString &filePath) {
 	if (_initialized.load() && !filePath.isEmpty()) {
 		commandAsync({ u"sub-add"_q, filePath, u"select"_q });
 		showOsdMessage(u"Loaded subtitle: "_q + QFileInfo(filePath).fileName());
-		QTimer::singleShot(200, this, [this] { refreshTrackList(); });
+		base::call_delayed(200, this, [this] { refreshTrackList(); });
 	}
 }
 
 void SgMpvPlayer::cycleAudioTrack() {
 	if (_initialized.load()) {
 		commandAsync({ u"cycle"_q, u"audio"_q });
-		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
+		base::call_delayed(100, this, [this] { refreshTrackList(); });
 	}
 }
 
 void SgMpvPlayer::cycleSubtitleTrack() {
 	if (_initialized.load()) {
 		commandAsync({ u"cycle"_q, u"sub"_q });
-		QTimer::singleShot(100, this, [this] { refreshTrackList(); });
+		base::call_delayed(100, this, [this] { refreshTrackList(); });
 	}
 }
 
@@ -2049,27 +2263,65 @@ void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries)
 		openPlaylistEntries(entries, 0);
 		return;
 	}
+	int movedDuplicates = 0;
+	int addedFresh = 0;
 	for (const auto &rawItem : entries) {
-		if (rawItem.url.trimmed().isEmpty()) {
+		const QString cleanUrl = rawItem.url.trimmed();
+		if (cleanUrl.isEmpty()) {
 			continue;
 		}
 		MpvPlaylistItem item = rawItem;
-		item.title = sanitizeDisplayTitle(rawItem.title, rawItem.url);
+		item.url = cleanUrl;
+		item.title = sanitizeDisplayTitle(rawItem.title, cleanUrl);
 		item.current = false;
 		item.playing = false;
 		rememberSanitizedTitle(item.url, item.title);
-		_playlist.append(item);
-		if (_initialized.load()) {
-			commandAsync({ u"loadfile"_q, item.url, u"append"_q });
+
+		// v5.7.10 (#164): Deterministic duplicate re-add placement.
+		int existingIdx = -1;
+		for (int i = 0; i < _playlist.size(); ++i) {
+			if (_playlist[i].url == cleanUrl) {
+				existingIdx = i;
+				break;
+			}
+		}
+		if (existingIdx >= 0) {
+			const int targetIdx = _playlist.size() - 1;
+			if (existingIdx != targetIdx) {
+				const auto existingItem = _playlist.takeAt(existingIdx);
+				_playlist.append(existingItem);
+				if (_playlistPos == existingIdx) {
+					_playlistPos = targetIdx;
+				} else if (_playlistPos > existingIdx && _playlistPos <= targetIdx) {
+					_playlistPos -= 1;
+				}
+				if (_initialized.load()) {
+					commandAsync({ u"playlist-move"_q, QString::number(existingIdx), QString::number(_playlist.size()) });
+				}
+			}
+			++movedDuplicates;
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "PLAYLIST_DEDUP",
+				"Re-added existing item relocated from idx=" + std::to_string(existingIdx)
+				+ " to target idx=" + std::to_string(_playlist.size() - 1)
+				+ " title=" + item.title.toUtf8().toStdString());
+		} else {
+			_playlist.append(item);
+			if (_initialized.load()) {
+				commandAsync({ u"loadfile"_q, item.url, u"append"_q });
+			}
+			++addedFresh;
 		}
 	}
 	Q_EMIT playlistChanged(_playlist, _playlistPos);
 	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-		"INFO", "MPV", "Appended " + std::to_string(entries.size())
-		+ " item(s) to playlist (total=" + std::to_string(_playlist.size()) + ")");
+		"INFO", "MPV", "Appended " + std::to_string(addedFresh)
+		+ " fresh + " + std::to_string(movedDuplicates)
+		+ " relocated duplicate item(s) (total=" + std::to_string(_playlist.size()) + ")");
 }
 
-// v5.7.9 (#143): Persistent background libmpv thumbnail engine (eliminates per-hover DLL load & process/context spawn)
+// v5.7.10 (#160): Persistent background libmpv SW-render thumbnail engine.
+// Uses vo=libmpv + MPV_RENDER_API_TYPE_SW (mpv_render_context_render directly into QImage RGBA).
 namespace {
 
 struct SgPersistentThumbEngine {
@@ -2079,6 +2331,10 @@ struct SgPersistentThumbEngine {
 	using FnCmd = int (*)(mpv_handle*, const char**);
 	using FnWait = MpvEvent* (*)(mpv_handle*, double);
 	using FnDestroy = void (*)(mpv_handle*);
+	using FnRenderCreate = int (*)(mpv_render_context**, mpv_handle*, MpvRenderParam*);
+	using FnRenderUpdate = uint64_t (*)(mpv_render_context*);
+	using FnRenderExec = int (*)(mpv_render_context*, MpvRenderParam*);
+	using FnRenderFree = void (*)(mpv_render_context*);
 
 	std::mutex mu;
 	QLibrary lib;
@@ -2089,7 +2345,12 @@ struct SgPersistentThumbEngine {
 	FnCmd fnCmd = nullptr;
 	FnWait fnWait = nullptr;
 	FnDestroy fnDestroy = nullptr;
+	FnRenderCreate fnRenderCreate = nullptr;
+	FnRenderUpdate fnRenderUpdate = nullptr;
+	FnRenderExec fnRenderExec = nullptr;
+	FnRenderFree fnRenderFree = nullptr;
 	mpv_handle *handle = nullptr;
+	mpv_render_context *renderCtx = nullptr;
 	QString openUrl;
 
 	bool ensureLib() {
@@ -2110,7 +2371,11 @@ struct SgPersistentThumbEngine {
 				fnCmd = reinterpret_cast<FnCmd>(lib.resolve("mpv_command"));
 				fnWait = reinterpret_cast<FnWait>(lib.resolve("mpv_wait_event"));
 				fnDestroy = reinterpret_cast<FnDestroy>(lib.resolve("mpv_terminate_destroy"));
-				if (fnCreate && fnSetOpt && fnInit && fnCmd && fnWait && fnDestroy) {
+				fnRenderCreate = reinterpret_cast<FnRenderCreate>(lib.resolve("mpv_render_context_create"));
+				fnRenderUpdate = reinterpret_cast<FnRenderUpdate>(lib.resolve("mpv_render_context_update"));
+				fnRenderExec = reinterpret_cast<FnRenderExec>(lib.resolve("mpv_render_context_render"));
+				fnRenderFree = reinterpret_cast<FnRenderFree>(lib.resolve("mpv_render_context_free"));
+				if (fnCreate && fnSetOpt && fnInit && fnCmd && fnWait && fnDestroy && fnRenderCreate && fnRenderExec && fnRenderFree) {
 					libLoaded = true;
 					return true;
 				}
@@ -2121,6 +2386,10 @@ struct SgPersistentThumbEngine {
 	}
 
 	void destroyHandleLocked() {
+		if (renderCtx && fnRenderFree) {
+			fnRenderFree(renderCtx);
+		}
+		renderCtx = nullptr;
 		if (handle && fnDestroy) {
 			fnDestroy(handle);
 		}
@@ -2130,13 +2399,14 @@ struct SgPersistentThumbEngine {
 
 	bool ensureHandleLocked(const QString &url) {
 		if (!ensureLib()) return false;
-		if (handle && openUrl == url) {
+		if (handle && renderCtx && openUrl == url) {
 			return true;
 		}
-		if (!handle) {
+		if (!handle || !renderCtx) {
+			destroyHandleLocked();
 			handle = fnCreate();
 			if (!handle) return false;
-			fnSetOpt(handle, "vo", "null");
+			fnSetOpt(handle, "vo", "libmpv");
 			fnSetOpt(handle, "ao", "null");
 			fnSetOpt(handle, "aid", "no");
 			fnSetOpt(handle, "sid", "no");
@@ -2145,15 +2415,20 @@ struct SgPersistentThumbEngine {
 			fnSetOpt(handle, "pause", "yes");
 			fnSetOpt(handle, "keep-open", "yes");
 			fnSetOpt(handle, "hr-seek", "no");
-			fnSetOpt(handle, "vf", "scale=220:-2");
-			fnSetOpt(handle, "screenshot-format", "jpg");
-			fnSetOpt(handle, "screenshot-jpeg-quality", "75");
 			fnSetOpt(handle, "demuxer-readahead-secs", "2");
 			fnSetOpt(handle, "cache", "no");
 			fnSetOpt(handle, "network-timeout", "4");
 			fnSetOpt(handle, "msg-level", "all=no");
 			fnSetOpt(handle, "terminal", "no");
 			if (fnInit(handle) < 0) {
+				destroyHandleLocked();
+				return false;
+			}
+			MpvRenderParam rparams[] = {
+				{ kMpvRenderParamApiType, const_cast<char*>("sw") },
+				{ kMpvRenderParamInvalid, nullptr },
+			};
+			if (fnRenderCreate(&renderCtx, handle, rparams) < 0 || !renderCtx) {
 				destroyHandleLocked();
 				return false;
 			}
@@ -2167,7 +2442,7 @@ struct SgPersistentThumbEngine {
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
 		bool loaded = false;
 		while (std::chrono::steady_clock::now() < deadline) {
-			MpvEvent *ev = fnWait(handle, 0.05);
+			MpvEvent *ev = fnWait(handle, 0.04);
 			if (!ev) break;
 			if (ev->event_id == kMpvEventFileLoaded || ev->event_id == kMpvEventPlaybackRestart) {
 				loaded = true;
@@ -2185,39 +2460,56 @@ struct SgPersistentThumbEngine {
 		return true;
 	}
 
-	bool extract(const QString &url, double sec, const QString &outJpgPath) {
+	QImage extractImage(const QString &url, double sec, int width, int height) {
 		std::lock_guard<std::mutex> lk(mu);
 		const auto t0 = std::chrono::steady_clock::now();
 		if (!ensureHandleLocked(url)) {
-			return false;
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"WARN", "THUMB", "SW thumbnailer ensureHandle failed for url");
+			return {};
 		}
 		const QByteArray secStr = QByteArray::number(std::max(0.0, sec), 'f', 2);
 		const char *seekCmd[] = { "seek", secStr.constData(), "absolute+keyframes", nullptr };
 		if (fnCmd(handle, seekCmd) < 0) {
 			destroyHandleLocked();
-			return false;
+			return {};
 		}
-		const auto seekDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(450);
+		const auto seekDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(550);
 		while (std::chrono::steady_clock::now() < seekDeadline) {
 			MpvEvent *ev = fnWait(handle, 0.02);
 			if (!ev || ev->event_id == 0) break;
-			if (ev->event_id == kMpvEventPlaybackRestart || ev->event_id == kMpvEventSeek) {
+			if (ev->event_id == kMpvEventPlaybackRestart) {
 				break;
 			}
 		}
-		QFile::remove(outJpgPath);
-		const QByteArray outUtf8 = outJpgPath.toUtf8();
-		const char *shotCmd[] = { "screenshot-to-file", outUtf8.constData(), "video", nullptr };
-		if (fnCmd(handle, shotCmd) < 0) {
-			return false;
+		if (fnRenderUpdate) {
+			fnRenderUpdate(renderCtx);
 		}
-		const bool ok = QFileInfo::exists(outJpgPath) && QFileInfo(outJpgPath).size() > 256;
+		const int w = std::clamp(width, 96, 480);
+		const int h = std::clamp(height, 54, 270);
+		QImage img(w, h, QImage::Format_RGBA8888);
+		img.fill(Qt::black);
+		int swSize[2] = { w, h };
+		size_t stride = static_cast<size_t>(img.bytesPerLine());
+		MpvRenderParam renderParams[] = {
+			{ kMpvRenderParamSwSize, swSize },
+			{ kMpvRenderParamSwFormat, const_cast<char*>("rgba") },
+			{ kMpvRenderParamSwStride, &stride },
+			{ kMpvRenderParamSwPointer, img.bits() },
+			{ kMpvRenderParamInvalid, nullptr },
+		};
+		const int rc = fnRenderExec(renderCtx, renderParams);
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 			std::chrono::steady_clock::now() - t0).count();
 		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
 			"DEBUG", "THUMB",
-			"Persistent thumbnailer t=" + std::to_string(int(sec)) + "s ok=" + std::string(ok ? "1" : "0") + " latency=" + std::to_string(ms) + "ms");
-		return ok;
+			"SW-Render thumbnailer t=" + std::to_string(int(sec)) + "s rc=" + std::to_string(rc)
+			+ " size=" + std::to_string(w) + "x" + std::to_string(h)
+			+ " latency=" + std::to_string(ms) + "ms");
+		if (rc < 0) {
+			return {};
+		}
+		return img;
 	}
 
 	void reset() {
@@ -2237,11 +2529,19 @@ void SgMpvPlayer::resetThumbnailEngine() {
 	ThumbEngine().reset();
 }
 
+QImage SgMpvPlayer::extractFrameImage(const QString &url, double sec, int width, int height) {
+	if (url.isEmpty()) {
+		return {};
+	}
+	return ThumbEngine().extractImage(url, sec, width, height);
+}
+
 bool SgMpvPlayer::extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath) {
 	if (url.isEmpty() || outJpgPath.isEmpty()) {
 		return false;
 	}
-	return ThumbEngine().extract(url, sec, outJpgPath);
+	const QImage img = ThumbEngine().extractImage(url, sec, 240, 135);
+	return !img.isNull() && img.save(outJpgPath, "JPG", 82);
 }
 
 } // namespace Settings

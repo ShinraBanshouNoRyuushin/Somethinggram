@@ -68,7 +68,11 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include <QtGui/QContextMenuEvent>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
-#include <QtWidgets/QMenu>
+#include "base/call_delayed.h"
+#include "base/flat_map.h"
+#include "base/flat_set.h"
+#include "base/timer.h"
+#include "base/unique_qptr.h"
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
@@ -141,10 +145,10 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 
 	// Cross-thread synchronization & pipelined multi-chunk RAM LRU cache
 	std::mutex mu;
-	std::unordered_map<int64, QByteArray> cache;
+	base::flat_map<int64, QByteArray> cache;
 	std::deque<int64> cacheOrder;
-	std::unordered_map<int64, std::vector<std::shared_ptr<std::promise<QByteArray>>>> inflight;
-	std::unordered_set<int64> prefetchedInflight;
+	base::flat_map<int64, std::vector<std::shared_ptr<std::promise<QByteArray>>>> inflight;
+	base::flat_set<int64> prefetchedInflight;
 	size_t maxCacheParts = 96;
 	int64 lastRequestedAligned = -1;
 	int sequentialReadsAfterSeek = 0;
@@ -368,13 +372,12 @@ public:
 		setMaximumHeight(460);
 		setMouseTracking(true);
 		refreshData();
-		QObject::connect(&_timer, &QTimer::timeout, this, [=] {
+		_timer.setCallback([=] {
 			_animPhase = (_animPhase + 1) % 60;
 			refreshData();
 			update();
 		});
-		_timer.setTimerType(Qt::CoarseTimer);
-		_timer.start(180);
+		_timer.callEach(180);
 	}
 
 protected:
@@ -720,7 +723,7 @@ private:
 	}
 
 	not_null<Window::SessionController*> _controller;
-	QTimer _timer;
+	base::Timer _timer;
 	uint64_t _lastRevision = 0;
 	::TeleStream::UploadSummary _summary{};
 	std::vector<::TeleStream::UploadQueueItem> _items;
@@ -1039,11 +1042,10 @@ TsbUploadPillWidget::TsbUploadPillWidget(
 	setCursor(style::cur_pointer);
 	setAttribute(Qt::WA_Hover, true);
 	pollRuntime();
-	QObject::connect(&_pollTimer, &QTimer::timeout, this, [=] {
+	_pollTimer.setCallback([=] {
 		pollRuntime();
 	});
-	_pollTimer.setTimerType(Qt::CoarseTimer);
-	_pollTimer.start(300);
+	_pollTimer.callEach(300);
 }
 
 void TsbUploadPillWidget::pollRuntime() {
@@ -1734,40 +1736,42 @@ public:
 					| Ui::Text::StateRequest::Flag::LookupSymbol;
 				const auto st = v.view->textState(localPt, req);
 
-				QMenu menu(_dock);
+				_contextMenu = base::make_unique_q<Ui::PopupMenu>(
+					_dock,
+					st::popupMenuWithIcons);
 				if (_selRowIdx == i && !_selection.empty()) {
-					menu.addAction(u"Copy Selected Text"_q, [this] {
+					_contextMenu->addAction(u"Copy Selected Text"_q, [this] {
 						copySelectionToClipboard();
-					});
+					}, &st::menuIconCopy);
 				}
 				if (st.link) {
 					const QString copyTxt = st.link->copyToClipboardText();
 					if (!copyTxt.isEmpty()) {
 						const QString label = st.link->copyToClipboardContextItemText();
-						menu.addAction(label.isEmpty() ? u"Copy"_q : label, [copyTxt] {
+						_contextMenu->addAction(label.isEmpty() ? u"Copy"_q : label, [copyTxt] {
 							if (auto *cb = QGuiApplication::clipboard()) {
 								cb->setText(copyTxt);
 							}
-						});
+						}, &st::menuIconCopy);
 					}
 				}
 				if (v.item) {
 					const auto peerId = v.item->history()->peer->id;
 					const auto msgId = v.item->id;
-					menu.addAction(u"Go to Original Message"_q, [this, peerId, msgId] {
+					_contextMenu->addAction(u"Go to Original Message"_q, [this, peerId, msgId] {
 						_controller->showPeerHistory(
 							peerId,
 							Window::SectionShow::Way::Forward,
 							msgId);
-					});
-					menu.addAction(u"Unpin from Special Messages"_q, [this, i] {
+					}, &st::menuIconShowInChat);
+					_contextMenu->addAction(u"Unpin from Special Messages"_q, [this, i] {
 						::TeleStream::TeleStreamRuntime::instance().removeSpecialMessage(size_t(i));
 						_controller->showToast(u"Removed pinned Special Message"_q);
 						_dock->refreshEntries();
-					});
+					}, &st::menuIconUnpin);
 				}
-				if (!menu.isEmpty()) {
-					menu.exec(ce->globalPos());
+				if (!_contextMenu->empty()) {
+					_contextMenu->popup(ce->globalPos());
 					ev->accept();
 					return true;
 				}
@@ -1778,6 +1782,7 @@ public:
 
 private:
 	not_null<TsbSpecialMessagesDock*> _dock;
+	base::unique_qptr<Ui::PopupMenu> _contextMenu;
 	not_null<Window::SessionController*> _controller;
 	std::unique_ptr<Ui::ChatStyle> _chatStyle;
 	std::unique_ptr<SpecialPinElementDelegate> _delegate;
@@ -1809,16 +1814,15 @@ TsbSpecialMessagesDock::TsbSpecialMessagesDock(
 	new SpecialDockNativeState(this, _controller);
 	_customHeight = ::TeleStream::TeleStreamRuntime::instance().specialPaneHeight();
 	refreshEntries();
-	QObject::connect(&_pollTimer, &QTimer::timeout, this, [=] {
+	_pollTimer.setCallback([=] {
 		pollSpecialMessages();
 	});
-	_pollTimer.setTimerType(Qt::CoarseTimer);
-	_pollTimer.start(250);
+	_pollTimer.callEach(250);
 	// Fast progressive hydration probes (150ms, 450ms, 1000ms, 2000ms, 4000ms) so newly-opened
 	// sessions hydrate any un-cached RichPage pin near-instantaneously once peer data loads.
 	const auto weakBoot = base::make_weak(this);
 	for (const int delayMs : { 150, 450, 1000, 2000, 4000 }) {
-		QTimer::singleShot(delayMs, this, [weakBoot] {
+		base::call_delayed(delayMs, this, [weakBoot] {
 			if (const auto dock = weakBoot.get()) {
 				dock->refreshEntries();
 			}
@@ -2688,7 +2692,7 @@ void TsbSpecialMessagesDock::resizeEvent(QResizeEvent *e) {
 		const int targetH = preferredHeight();
 		if (height() != targetH) {
 			const auto weakSelf = base::make_weak(this);
-			QTimer::singleShot(0, this, [weakSelf] {
+			base::call_delayed(0, this, [weakSelf] {
 				if (const auto dock = weakSelf.get()) {
 					dock->updateDockHeight();
 					dock->notifyParentRelayout();
@@ -3401,7 +3405,7 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 	_contentHeight = (y + _scrollOffset) - listArea.top() + 6;
 	if (_contentHeight != prevContentH && !_resizing && _customHeight == 0) {
 		const auto weakSelf = base::make_weak(this);
-		QTimer::singleShot(0, this, [weakSelf] {
+		base::call_delayed(0, this, [weakSelf] {
 			if (const auto dock = weakSelf.get()) {
 				dock->updateDockHeight();
 				dock->notifyParentRelayout();
