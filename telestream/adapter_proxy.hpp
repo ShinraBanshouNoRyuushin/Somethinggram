@@ -537,7 +537,7 @@ private:
                 iface_copy = refreshed;
                 close_sock(rfd);
                 rfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                if (rfd != INVALID_SOCK) {
+                if (rfd != kInvalidSock) {
                     int nodelay_re = 1;
                     int big_buf_re = 4 * 1024 * 1024;
                     setsockopt(rfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay_re), sizeof(nodelay_re));
