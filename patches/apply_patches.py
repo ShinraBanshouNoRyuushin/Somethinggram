@@ -598,7 +598,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 					Settings::OpenPlaylistEntriesInInternalPlayer(
 						plItems,
 						0,
-						u"Selection Playlist (%1)"_q.arg(plItems.size()));
+						u"Playlist"_q);
 					return;
 				}
 			}
@@ -614,6 +614,50 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 			const auto title = QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));
 			Settings::OpenMediaInInternalPlayer(qurl, title);
 		}, &st::menuIconVideoChat);
+	if (Settings::HasInternalPlayerPlaylist()) {
+		menu->addAction(
+			sgSelItems.size() > 1
+				? u"Add to Somethinggram Player Playlist (%1)"_q.arg(int(sgSelItems.size()))
+				: u"Add to Somethinggram Player Playlist"_q,
+			[=] {
+				QVector<Settings::MpvPlaylistItem> plItems;
+				if (sgSelItems.size() > 1) {
+					for (const auto &si : sgSelItems) {
+						if (const auto m = session->data().message(si.msgId)) {
+							if (const auto media = m->media()) {
+								if (const auto doc = media->document()) {
+									const auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);
+									if (!u.isEmpty()) {
+										const auto safeName = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+											m->originalText().text.toUtf8().toStdString(),
+											doc->filename().toUtf8().toStdString());
+										Settings::MpvPlaylistItem entry;
+										entry.url = u;
+										entry.title = QString::fromUtf8(safeName.data(), int(safeName.size()));
+										plItems.push_back(std::move(entry));
+									}
+								}
+							}
+						}
+					}
+				} else {
+					const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
+					if (!qurl.isEmpty()) {
+						const auto histItem = session->data().message(contextId);
+						const auto caption = histItem ? histItem->originalText().text.toUtf8().toStdString() : std::string();
+						const auto cleanTitle = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+							caption, document->filename().toUtf8().toStdString());
+						Settings::MpvPlaylistItem entry;
+						entry.url = qurl;
+						entry.title = QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));
+						plItems.push_back(std::move(entry));
+					}
+				}
+				if (!plItems.isEmpty()) {
+					Settings::AppendPlaylistEntriesInInternalPlayer(plItems);
+				}
+			}, &st::menuIconVideoChat);
+	}
 	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
 		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
 		if (qurl.isEmpty()) {
@@ -998,31 +1042,41 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 '\t\t\t\tif (sgSlot > 0) {\n'
                 '\t\t\t\t\tp.save();\n'
                 '\t\t\t\t\tauto hqNum = PainterHighQualityEnabler(p);\n'
-                '\t\t\t\t\tconst QRect badgeRect(pos.x() - 2, pos.y() - 2, st.size + 4, st.size + 4);\n'
-                '\t\t\t\t\t// v5.7.7 (#128): Carved/beveled metallic-enamel badge painted for ALL selected messages\n'
-                '\t\t\t\t\tQLinearGradient grad(badgeRect.topLeft(), badgeRect.bottomRight());\n'
-                '\t\t\t\t\tgrad.setColorAt(0.0, QColor(64, 166, 255, 255));\n'
-                '\t\t\t\t\tgrad.setColorAt(0.55, QColor(24, 114, 206, 255));\n'
-                '\t\t\t\t\tgrad.setColorAt(1.0, QColor(12, 68, 142, 255));\n'
-                '\t\t\t\t\tp.setPen(QPen(QColor(8, 22, 46, 220), 1.6));\n'
-                '\t\t\t\t\tp.setBrush(grad);\n'
-                '\t\t\t\t\tp.drawEllipse(badgeRect);\n'
-                '\t\t\t\t\t// Top-left carved specular bevel highlight\n'
-                '\t\t\t\t\tp.setPen(QPen(QColor(215, 240, 255, 195), 1.2));\n'
-                '\t\t\t\t\tp.setBrush(Qt::NoBrush);\n'
-                '\t\t\t\t\tp.drawArc(badgeRect.adjusted(1, 1, -1, -1), 40 * 16, 150 * 16);\n'
-                '\t\t\t\t\t// Recessed inner carved ring\n'
-                '\t\t\t\t\tp.setPen(QPen(QColor(9, 32, 66, 175), 1.0));\n'
-                '\t\t\t\t\tp.drawEllipse(badgeRect.adjusted(2, 2, -2, -2));\n'
-                '\t\t\t\t\tQFont numFont = p.font();\n'
-                '\t\t\t\t\tnumFont.setPixelSize(sgSlot >= 100 ? 9 : (sgSlot >= 10 ? 11 : 13));\n'
-                '\t\t\t\t\tnumFont.setWeight(QFont::Bold);\n'
-                '\t\t\t\t\tp.setFont(numFont);\n'
-                '\t\t\t\t\tconst QString numTxt = QString::number(sgSlot);\n'
-                '\t\t\t\t\tp.setPen(QColor(5, 16, 36, 220));\n'
-                '\t\t\t\t\tp.drawText(badgeRect.translated(0, 1), Qt::AlignCenter, numTxt);\n'
-                '\t\t\t\t\tp.setPen(QColor(255, 255, 255, 255));\n'
-                '\t\t\t\t\tp.drawText(badgeRect, Qt::AlignCenter, numTxt);\n'
+                '\t\t\t\t\t// v5.7.8 (#135): Paint carved metallic-enamel order badge on BOTH the message bubble corner AND the selection checkbox\n'
+                '\t\t\t\t\tconst auto paintCarvedBadge = [&](const QRect &r) {\n'
+                '\t\t\t\t\t\tp.setPen(Qt::NoPen);\n'
+                '\t\t\t\t\t\tp.setBrush(QColor(0, 0, 0, 150));\n'
+                '\t\t\t\t\t\tp.drawEllipse(r.adjusted(-1, 1, 1, 3));\n'
+                '\t\t\t\t\t\tQLinearGradient grad(r.topLeft(), r.bottomRight());\n'
+                '\t\t\t\t\t\tgrad.setColorAt(0.0, QColor(88, 192, 255, 255));\n'
+                '\t\t\t\t\t\tgrad.setColorAt(0.5, QColor(24, 118, 214, 255));\n'
+                '\t\t\t\t\t\tgrad.setColorAt(1.0, QColor(10, 56, 128, 255));\n'
+                '\t\t\t\t\t\tp.setPen(QPen(QColor(225, 245, 255, 235), 1.6));\n'
+                '\t\t\t\t\t\tp.setBrush(grad);\n'
+                '\t\t\t\t\t\tp.drawEllipse(r);\n'
+                '\t\t\t\t\t\tp.setPen(QPen(QColor(255, 255, 255, 210), 1.3));\n'
+                '\t\t\t\t\t\tp.setBrush(Qt::NoBrush);\n'
+                '\t\t\t\t\t\tp.drawArc(r.adjusted(2, 2, -2, -2), 40 * 16, 150 * 16);\n'
+                '\t\t\t\t\t\tp.setPen(QPen(QColor(6, 26, 58, 190), 1.1));\n'
+                '\t\t\t\t\t\tp.drawEllipse(r.adjusted(3, 3, -3, -3));\n'
+                '\t\t\t\t\t\tQFont numFont = p.font();\n'
+                '\t\t\t\t\t\tnumFont.setPixelSize(sgSlot >= 100 ? 10 : (sgSlot >= 10 ? 12 : 14));\n'
+                '\t\t\t\t\t\tnumFont.setWeight(QFont::Bold);\n'
+                '\t\t\t\t\t\tp.setFont(numFont);\n'
+                '\t\t\t\t\t\tconst QString numTxt = QString::number(sgSlot);\n'
+                '\t\t\t\t\t\tp.setPen(QColor(4, 14, 34, 230));\n'
+                '\t\t\t\t\t\tp.drawText(r.translated(0, 1), Qt::AlignCenter, numTxt);\n'
+                '\t\t\t\t\t\tp.setPen(QColor(255, 255, 255, 255));\n'
+                '\t\t\t\t\t\tp.drawText(r, Qt::AlignCenter, numTxt);\n'
+                '\t\t\t\t\t};\n'
+                '\t\t\t\t\tpaintCarvedBadge(QRect(pos.x() - 2, pos.y() - 2, st.size + 4, st.size + 4));\n'
+                '\t\t\t\t\tconst QRect sgBubble = innerGeometry();\n'
+                '\t\t\t\t\tif (sgBubble.isValid() && sgBubble.width() >= 48) {\n'
+                '\t\t\t\t\t\tconst QRect bBadge(sgBubble.right() - 34, sgBubble.top() + 8, 28, 28);\n'
+                '\t\t\t\t\t\tif (std::abs(bBadge.center().x() - pos.x()) > 24) {\n'
+                '\t\t\t\t\t\t\tpaintCarvedBadge(bBadge);\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
                 '\t\t\t\t\tp.restore();\n'
                 '\t\t\t\t}',
                 1,

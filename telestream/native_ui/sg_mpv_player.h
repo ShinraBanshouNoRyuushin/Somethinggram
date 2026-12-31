@@ -78,6 +78,8 @@ public:
 	void openUrl(const QString &url, const QString &title = QString(), bool resumeIfSaved = true);
 	void openPlaylistUrl(const QString &playlistUrlOrLocalPath, bool autoPlay = true);
 	void openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex = 0);
+	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries);
+	static bool extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath);
 
 	void playlistAdd(const QString &url, const QString &title = QString(), bool appendPlay = false);
 	void playlistRemove(int index);
