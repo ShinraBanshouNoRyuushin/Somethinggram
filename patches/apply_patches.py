@@ -797,7 +797,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             assert lw_inc in lwtxt, 'Missing include anchor in history_view_list_widget.cpp'
             lwtxt = lwtxt.replace(
                 lw_inc,
-                lw_inc + '\n#include "telestream/selection_order_registry.hpp"\n#include <QtGui/QGuiApplication>',
+                lw_inc + '\n#include "telestream/selection_order_registry.hpp"\n#include "telestream/tsb_runtime.hpp"\n#include <QtGui/QGuiApplication>',
                 1,
             )
             add_sel_anchor = (
