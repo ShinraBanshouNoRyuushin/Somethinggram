@@ -1,8 +1,6 @@
 name: Somethinggram Ultrafast Bug-Fix Gate (100% cl.exe + link.exe)
 
 on:
-  push:
-    branches: [Master]
   workflow_dispatch:
     inputs:
       skip_full_link:
@@ -97,7 +95,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
+          python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}" --mirror-repo "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository"
           $scDir = 'C:\sccache_bin'
           New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
           $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}

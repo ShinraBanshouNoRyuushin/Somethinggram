@@ -30,6 +30,7 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include "dialogs/dialogs_main_list.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "iv/iv_rich_page.h"
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
@@ -39,11 +40,15 @@ Main::Account -> Main::Session -> Window::SessionController -> MainWidget pipeli
 #include "window/window_session_controller.h"
 
 #include "telestream/tsb_runtime.hpp"
+#include "telestream/selection_order_registry.hpp"
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDateTime>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
+#include <QtCore/QFileInfo>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
 #include <QtCore/QFile>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
@@ -655,13 +660,90 @@ struct SeededPseudoContext {
 	while (!rt.snapshotSpecialMessages().empty()) {
 		rt.removeSpecialMessage(0);
 	}
+	// Build a REAL Iv::RichPage with BlockKind::Table matching user's "Fall 2026 Anime List"
+	// and run the exact production ExtractSpecialMessageText(item) code path!
+	std::string extractedAnimeTableText;
+	{
+		auto rich = std::make_shared<Iv::RichPage>();
+		Iv::RichPage::Block tbl;
+		tbl.kind = Iv::RichPage::BlockKind::Table;
+		tbl.bordered = true;
+		tbl.striped = true;
+		{
+			const QString tStr = u"Fall 2026 Anime List"_q;
+			tbl.text.text = TextWithEntities{ tStr, {
+				EntityInText(EntityType::Bold, 0, tStr.size()),
+				EntityInText(EntityType::Underline, 0, tStr.size()),
+			} };
+		}
+		auto makeRow = [](const QString &c1, const QString &c2, const QString &c3, bool hdr) {
+			Iv::RichPage::TableRow r;
+			auto makeCell = [&](const QString &s, Iv::RichPage::TableAlignment al, EntityType et1, EntityType et2) {
+				Iv::RichPage::TableCell cell;
+				cell.header = hdr;
+				cell.alignment = al;
+				EntitiesInText ents;
+				if (et1 != EntityType::Invalid) ents.push_back(EntityInText(et1, 0, s.size()));
+				if (et2 != EntityType::Invalid) ents.push_back(EntityInText(et2, 0, s.size()));
+				cell.text.text = TextWithEntities{ s, std::move(ents) };
+				return cell;
+			};
+			if (hdr) {
+				r.cells.push_back(makeCell(c1, Iv::RichPage::TableAlignment::Center, EntityType::Bold, EntityType::Underline));
+				r.cells.push_back(makeCell(c2, Iv::RichPage::TableAlignment::Center, EntityType::Bold, EntityType::Underline));
+				r.cells.push_back(makeCell(c3, Iv::RichPage::TableAlignment::Center, EntityType::Bold, EntityType::Underline));
+			} else {
+				r.cells.push_back(makeCell(c1, Iv::RichPage::TableAlignment::Center, EntityType::Italic, EntityType::Invalid));
+				r.cells.push_back(makeCell(c2, Iv::RichPage::TableAlignment::Left, EntityType::Code, EntityType::Invalid));
+				r.cells.push_back(makeCell(c3, Iv::RichPage::TableAlignment::Center, EntityType::Hashtag, EntityType::Invalid));
+			}
+			return r;
+		};
+		tbl.tableRows.push_back(makeRow(u"Serial"_q, u"Anime Title (English)"_q, u"Identifier"_q, true));
+		tbl.tableRows.push_back(makeRow(u"1"_q, u"#I'm Looking For a Zombie"_q, u"#F2026AL__01"_q, false));
+		tbl.tableRows.push_back(makeRow(u"2"_q, u"A Returner's Magic Should be Special Season 2"_q, u"#F2026AL__02"_q, false));
+		tbl.tableRows.push_back(makeRow(u"3"_q, u"Blue Box Season 2"_q, u"#F2026AL__03"_q, false));
+		tbl.tableRows.push_back(makeRow(u"4"_q, u"Even the Student Council Has Its Holes!"_q, u"#F2026AL__04"_q, false));
+		tbl.tableRows.push_back(makeRow(u"5"_q, u"Full Clearing Another World under a Goddess with Zero Believers"_q, u"#F2026AL__05"_q, false));
+		tbl.tableRows.push_back(makeRow(u"6"_q, u"Hello, I am a Witch and my Crush Wants me to Make a Love Potion!"_q, u"#F2026AL__06"_q, false));
+		tbl.tableRows.push_back(makeRow(u"7"_q, u"HORROR COLLECTOR"_q, u"#F2026AL__07"_q, false));
+		tbl.tableRows.push_back(makeRow(u"8"_q, u"HOTEL INHUMANS Season 2"_q, u"#F2026AL__08"_q, false));
+		tbl.tableRows.push_back(makeRow(u"9"_q, u"I'm Dating a Dark Summoner"_q, u"#F2026AL__09"_q, false));
+		tbl.tableRows.push_back(makeRow(u"10"_q, u"Magic Repo Man: Dumped by My Party, I'll Cash In With a Cute Support Fairy!"_q, u"#F2026AL__10"_q, false));
+		{
+			Iv::RichPage::TableRow amendRow;
+			Iv::RichPage::TableCell ac;
+			ac.header = true;
+			ac.colspan = 3;
+			ac.alignment = Iv::RichPage::TableAlignment::Center;
+			const QString aStr = u"Later Amendments"_q;
+			ac.text.text = TextWithEntities{ aStr, {
+				EntityInText(EntityType::Bold, 0, aStr.size()),
+				EntityInText(EntityType::Underline, 0, aStr.size()),
+			} };
+			amendRow.cells.push_back(std::move(ac));
+			tbl.tableRows.push_back(std::move(amendRow));
+		}
+		tbl.tableRows.push_back(makeRow(u"11"_q, u"Magical Explorer"_q, u"#F2026AL__11"_q, false));
+		tbl.tableRows.push_back(makeRow(u"12"_q, u"Devils' Crest"_q, u"#F2026AL__12"_q, false));
+		rich->blocks.push_back(std::move(tbl));
+		const FullMsgId fid(ctx.mediaVaultPeer->id, MsgId(101));
+		if (const auto liveItem = data.message(fid)) {
+			liveItem->setRichPage(rich);
+			liveItem->setFullRichPage(rich);
+			extractedAnimeTableText = Settings::ExtractSpecialMessageText(liveItem).toUtf8().toStdString();
+			rt.hub().log_module("INFO", "SPECIAL",
+				"Pseudo-Session RichPage Table attached to msg=101: extracted_bytes="
+				+ std::to_string(extractedAnimeTableText.size()));
+		}
+	}
 	rt.addSpecialMessage(
-		"4K Stream Master",
-		"#STREAM",
+		"Fall 2026 Anime List Table",
+		"",
 		std::to_string(ctx.mediaVaultPeer->id.value),
-		102,
-		"Somethinggram Media Vault",
-		"4K Streamable Master Clip (127.0.0.1 Zero-Download Range Streaming Ready) #STREAM #4K #LBBDSA");
+		101,
+		"Anime Abode",
+		extractedAnimeTableText.empty() ? std::string("Fall 2026 Anime List Table") : extractedAnimeTableText);
 	rt.addSpecialMessage(
 		"Audit Bookmark",
 		"#AUDIT",
@@ -896,31 +978,96 @@ void RunExhaustivePseudoSessionAudit(
 			(*receipt)[u"behavioral_playlist_sanitization_verified"_q] = behSanitize;
 			(*receipt)[u"behavioral_stream_dedup_verified"_q] = behDedup;
 			(*receipt)[u"behavioral_token_redaction_verified"_q] = behRedact;
-			const auto parsedM3u = SgMpvPlayer::parseM3uFileOrText(ctx->playlistLocalPath);
+			auto parsedM3u = SgMpvPlayer::parseM3uFileOrText(ctx->playlistLocalPath);
 			const bool behMpvPlaylist = !parsedM3u.isEmpty();
 			const bool behMpvLib = SgMpvPlayer::probeLibraryAvailable();
+			const auto realSampleMp4 = QDir::current().filePath(u"lbbdsa_sample_testsrc2.mp4"_q);
+			if (QFileInfo::exists(realSampleMp4)) {
+				parsedM3u.prepend(MpvPlaylistItem{ realSampleMp4, u"LBBDSA Live Synthetic 6s MP4 (testsrc2)"_q, true, true });
+			}
 			auto *mpvWin = SgMediaPlayerWindow::instance();
 			mpvWin->openPlaylistEntries(parsedM3u, 0, u"LBBDSA Demo Playlist"_q, true);
-			QCoreApplication::processEvents();
-			const auto mpvShotPath = QDir::current().filePath(u"pseudo_09_mpv_player_playlist.png"_q);
-			mpvWin->grab().save(mpvShotPath, "PNG");
-			shots->append(mpvShotPath);
-			mpvWin->hide();
-			(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
-			(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
-			(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
-			(*receipt)[u"screenshots"_q] = *shots;
-			(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist && behMpvLib);
-			const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
-			QFile rf(receiptPath);
-			if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-				rf.write(QJsonDocument(*receipt).toJson(QJsonDocument::Indented));
-				rf.close();
-			}
-			PseudoTrace("audit:step8_receipt_written");
-			::TeleStream::TeleStreamRuntime::instance().hub().log(
-				"INFO",
-				"LBBDSA Exhaustive Pseudo-Session Audit completed 8/8 GUI & programmatic stages and wrote lbbdsa_pseudo_session_receipt.json.");
+			QTimer::singleShot(2000, mpvWin, [mpvWin, receipt, shots, behSpecialContent, behSanitize, behDedup, behRedact, behAdapter, behMpvPlaylist, behMpvLib] {
+				const auto mpvShotPath = QDir::current().filePath(u"pseudo_09_mpv_player_playlist.png"_q);
+				if (auto *scr = QGuiApplication::primaryScreen()) {
+					const auto g = mpvWin->frameGeometry();
+					scr->grabWindow(0, g.x(), g.y(), g.width(), g.height()).save(mpvShotPath, "PNG");
+				} else {
+					mpvWin->grab().save(mpvShotPath, "PNG");
+				}
+				// v5.7.6 Behavioral Assertions: Genshin SelectionOrderRegistry + ALL MPV options + Instant Fullscreen
+				auto &selReg = ::TeleStream::SelectionOrderRegistry::instance();
+				selReg.clear();
+				const auto sk1 = ::TeleStream::SelectionOrderRegistry::makeKey(777, 101);
+				const auto sk2 = ::TeleStream::SelectionOrderRegistry::makeKey(777, 102);
+				const auto sk3 = ::TeleStream::SelectionOrderRegistry::makeKey(777, 103);
+				const auto sk4 = ::TeleStream::SelectionOrderRegistry::makeKey(777, 104);
+				const int s1 = selReg.select(sk1);
+				const int s2 = selReg.select(sk2);
+				const int s3 = selReg.select(sk3);
+				selReg.deselect(sk2);
+				const int s4 = selReg.select(sk4);
+				const auto sOrd = selReg.orderedKeys();
+				const bool behGenshinSel = (s1 == 1 && s2 == 2 && s3 == 3 && s4 == 2
+					&& sOrd.size() == 3 && sOrd[0] == sk1 && sOrd[1] == sk4 && sOrd[2] == sk3);
+				selReg.clear();
+
+				const int mpvOptCount = mpvWin->player() ? mpvWin->player()->listAllOptionNames().size() : 0;
+				const bool behMpvAllOpts = (!behMpvLib) || (mpvOptCount > 100);
+
+				mpvWin->handleVideoDoubleClick();
+				const bool enteredFs = mpvWin->isCustomFullscreen();
+				QTimer::singleShot(350, mpvWin, [mpvWin, receipt, shots, mpvShotPath, behSpecialContent, behSanitize, behDedup, behRedact, behAdapter, behMpvPlaylist, behMpvLib, behGenshinSel, mpvOptCount, behMpvAllOpts, enteredFs] {
+					const auto fsShotPath = QDir::current().filePath(u"pseudo_10_mpv_instant_fullscreen.png"_q);
+					bool fsCoversScreen = false;
+					if (auto *scr = QGuiApplication::primaryScreen()) {
+						const auto sg = scr->geometry();
+						const auto fg = mpvWin->frameGeometry();
+						const auto gg = mpvWin->geometry();
+						fsCoversScreen = (fg.width() >= sg.width() - 4 && fg.height() >= sg.height() - 4)
+							|| (gg.width() >= sg.width() - 4 && gg.height() >= sg.height() - 4);
+#ifdef Q_OS_WIN
+						if (!fsCoversScreen) {
+							RECT wrc{};
+							if (GetWindowRect(reinterpret_cast<HWND>(mpvWin->winId()), &wrc)) {
+								fsCoversScreen = ((wrc.right - wrc.left) >= sg.width() - 4 && (wrc.bottom - wrc.top) >= sg.height() - 4);
+							}
+						}
+#endif
+						scr->grabWindow(0).save(fsShotPath, "PNG");
+					}
+					mpvWin->handleVideoDoubleClick();
+					const bool exitedFs = !mpvWin->isCustomFullscreen();
+					const bool behInstantFs = (enteredFs && exitedFs && fsCoversScreen);
+
+					const double mpvPos = mpvWin->player() ? mpvWin->player()->position() : 0.0;
+					const double mpvDur = mpvWin->player() ? mpvWin->player()->duration() : 0.0;
+					shots->append(mpvShotPath);
+					shots->append(fsShotPath);
+					mpvWin->hide();
+					(*receipt)[u"behavioral_adapter_routing_verified"_q] = behAdapter;
+					(*receipt)[u"behavioral_mpv_playlist_parsed"_q] = behMpvPlaylist;
+					(*receipt)[u"behavioral_mpv_library_available"_q] = behMpvLib;
+					(*receipt)[u"behavioral_genshin_selection_order_verified"_q] = behGenshinSel;
+					(*receipt)[u"behavioral_mpv_all_options_count"_q] = mpvOptCount;
+					(*receipt)[u"behavioral_mpv_all_options_verified"_q] = behMpvAllOpts;
+					(*receipt)[u"behavioral_mpv_instant_fullscreen_verified"_q] = behInstantFs;
+					(*receipt)[u"behavioral_mpv_time_pos"_q] = mpvPos;
+					(*receipt)[u"behavioral_mpv_duration"_q] = mpvDur;
+					(*receipt)[u"screenshots"_q] = *shots;
+					(*receipt)[u"all_steps_passed"_q] = (behSpecialContent && behSanitize && behDedup && behRedact && behAdapter && behMpvPlaylist && behMpvLib && behGenshinSel && behMpvAllOpts && behInstantFs);
+					const auto receiptPath = QDir::current().filePath(u"lbbdsa_pseudo_session_receipt.json"_q);
+					QFile rf(receiptPath);
+					if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+						rf.write(QJsonDocument(*receipt).toJson(QJsonDocument::Indented));
+						rf.close();
+					}
+					PseudoTrace("audit:step8_receipt_written");
+					::TeleStream::TeleStreamRuntime::instance().hub().log(
+						"INFO",
+						"LBBDSA Exhaustive Pseudo-Session Audit completed 8/8 GUI & programmatic stages and wrote lbbdsa_pseudo_session_receipt.json.");
+				});
+			});
 		});
 	});
 }

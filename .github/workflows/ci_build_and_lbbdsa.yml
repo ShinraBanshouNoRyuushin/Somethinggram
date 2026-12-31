@@ -8,7 +8,7 @@ on:
       checkpoint_interval_minutes:
         description: 'Minute interval for live rolling sccache backup (default: 1)'
         required: false
-        default: '1'
+        default: '15'
         type: string
       bug_fix_only:
         description: 'Run [GATE 1/2] + [GATE 1.5/2] error-catch check only (skip full link & release)'
@@ -119,11 +119,11 @@ jobs:
         if: steps.cache_check.outputs.ready == 'true'
         uses: actions/cache/restore@v6
         with:
-          path: C:\sccache_dir
-          key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
+          path: D:\sccache_dir
+          key: sccache-d-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ hashFiles('telestream/**', 'patches/**') }}
           restore-keys: |
-            sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-
-            sccache-fi-${{ steps.meta.outputs.cache_key }}-
+            sccache-d-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-
+            sccache-d-fi-${{ steps.meta.outputs.cache_key }}-
 
       - name: Restore newer sccache checkpoint from permanent Pre-Release (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
@@ -131,7 +131,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/step_eta.py --step "Restore Telegram-modified sccache Pre-Release (with clean baseline fallback)" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
+          python scripts/step_eta.py --step "Restore Telegram-modified sccache Pre-Release (with clean baseline fallback)" --est-sec 45 -- python scripts/sccache_checkpoint_daemon.py restore --cache-dir "D:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --fallback-prefix "sccache-fi-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
 
       - name: Install native sccache binary (60s ETA)
         if: steps.cache_check.outputs.ready == 'true'
@@ -141,7 +141,7 @@ jobs:
           @'
           $ErrorActionPreference = 'Stop'
           $scDir = 'C:\sccache_bin'
-          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
+          New-Item -ItemType Directory -Force -Path $scDir, 'D:\sccache_dir' | Out-Null
           $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
           $asset = $rel.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc\.zip$' } | Select-Object -First 1
           $zipPath = Join-Path $env:RUNNER_TEMP 'sccache.zip'
@@ -149,8 +149,8 @@ jobs:
           Expand-Archive -Path $zipPath -DestinationPath $scDir -Force
           $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
           Add-Content -Path $env:GITHUB_PATH -Value $exe.Directory.FullName
-          Write-Output 'SCCACHE_DIR=C:\sccache_dir' >> $env:GITHUB_ENV
-          Write-Output 'SCCACHE_CACHE_SIZE=6G' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_DIR=D:\sccache_dir' >> $env:GITHUB_ENV
+          Write-Output 'SCCACHE_CACHE_SIZE=12G' >> $env:GITHUB_ENV
           Write-Output 'SCCACHE_IDLE_TIMEOUT=0' >> $env:GITHUB_ENV
           Write-Host "[OK] Installed sccache at $($exe.FullName)"
           '@ | Set-Content -Path $scriptPath -Encoding UTF8
@@ -171,7 +171,10 @@ jobs:
           @'
           $ErrorActionPreference = 'Stop'
           $tbuild = Join-Path $env:USERPROFILE 'TBuild'
-          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dTbuild = 'D:\TBuild'
+          New-Item -ItemType Directory -Force -Path $dTbuild | Out-Null
+          if (Test-Path $tbuild) { Remove-Item $tbuild -Recurse -Force }
+          cmd /c mklink /J "$tbuild" "$dTbuild" | Out-Null
           $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
           New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
           $key = '${{ steps.meta.outputs.cache_key }}'
@@ -222,7 +225,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $interval = "${{ inputs.checkpoint_interval_minutes || '1' }}"
+          $interval = "${{ inputs.checkpoint_interval_minutes || '15' }}"
           $outDir = Join-Path $env:TBUILD 'tdesktop\out'
           # === 4-STEP INTEGRATION GATE: Compile modified/added targets FIRST (ninja -k 0) ===
           Write-Host '=== [GATE 1/2] Modified-Files-First Compilation Check (ninja -k 0) ===' -ForegroundColor Cyan
@@ -308,7 +311,7 @@ jobs:
             exit 0
           }
           python scripts/sccache_checkpoint_daemon.py run `
-            --cache-dir "C:\sccache_dir" `
+            --cache-dir "D:\sccache_dir" `
             --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" `
             --release-tag "${{ steps.meta.outputs.cache_release_tag }}" `
             --run-id "${{ github.run_id }}" `
@@ -332,7 +335,7 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
-          path: C:\sccache_dir
+          path: D:\sccache_dir
           key: sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Promote Verified sccache & Prune Temporary Run Caches (Master Pre-Release, 60s ETA)
@@ -341,11 +344,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/step_eta.py --step "Promote sccache & prune temp run caches" --est-sec 60 -- python scripts/sccache_checkpoint_daemon.py promote --cache-dir "C:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
+          python scripts/step_eta.py --step "Promote sccache & prune temp run caches" --est-sec 60 -- python scripts/sccache_checkpoint_daemon.py promote --cache-dir "D:\sccache_dir" --prefix "sccache-fi-tsb-native-${{ steps.meta.outputs.cache_key }}" --release-tag "${{ steps.meta.outputs.cache_release_tag }}"
 
       - name: Enforce Windows VM True Max Display Resolution (60s ETA)
         shell: pwsh
         run: python scripts/step_eta.py --step "Enforce Windows VM Max Display Resolution" --est-sec 15 -- pwsh -NoProfile -File scripts/enforce_max_resolution.ps1
+
+      - name: Bundle Official 64-bit libmpv-2.dll for Live LBBDSA & Release ZIP (30s ETA)
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-20.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match 'mpv-dev-x86_64.*\.7z$' } | Select-Object -First 1 }
+          $tmp = Join-Path $env:RUNNER_TEMP 'mpv_dev.7z'
+          $ext = Join-Path $env:RUNNER_TEMP 'mpv_dev_ext'
+          curl.exe -fsSL -o $tmp $asset.browser_download_url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path $ext | Out-Null
+          7z x $tmp "-o$ext" libmpv-2.dll -r -y | Out-Null
+          $dll = Get-ChildItem $ext -Filter libmpv-2.dll -Recurse | Select-Object -First 1
+          Copy-Item $dll.FullName (Join-Path $env:TBUILD 'tdesktop\out\Release\libmpv-2.dll') -Force
+          Write-Host "[OK] Bundled libmpv-2.dll ($($dll.Length) bytes) into Release output directory."
 
       - name: Security Mitigation Audit (dumpbin /headers) & Clean-Room LBBDSA Launch Gate (60s ETA)
         id: lbbdsa
@@ -368,6 +389,17 @@ jobs:
             ${{ runner.temp }}\lbbdsa_clean_room\lbbdsa_pseudo_trace.log
             ${{ runner.temp }}\lbbdsa_clean_room\logs\*.log
           retention-days: 7
+
+      - name: Ensure libmpv-2.dll is Included in Release Package
+        if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
+        shell: pwsh
+        run: |
+          $src = Join-Path $env:TBUILD 'tdesktop\out\Release\libmpv-2.dll'
+          $dstDir = Join-Path $env:RUNNER_TEMP 'somethinggram_release_pkg'
+          if ((Test-Path $src) -and (Test-Path $dstDir)) {
+            Copy-Item $src (Join-Path $dstDir 'libmpv-2.dll') -Force
+            Write-Host "[OK] Verified libmpv-2.dll present inside somethinggram_release_pkg."
+          }
 
       - name: Upload Hardened Somethinggram.exe Release Package
         if: steps.cache_check.outputs.ready == 'true' && inputs.bug_fix_only != true
@@ -424,7 +456,7 @@ jobs:
 
           - **Build & Verification Run:** [Run $($env:GITHUB_RUN_ID)]($runUrl) (100% Green, 0 Errors, Hard Compliance Gate Passed)
           - **Commit SHA:** ``$($env:GITHUB_SHA)``
-          - **Tracked Issues:** #60, #61, #62, #63
+          - **Tracked Issues:** #111, #112, #113, #114, #115 (Milestone #21)
           - **Architecture:** 100% Native Somethinggram C++23 engine (``lib_telestream``) with 1:1 TSB feature parity (38/38 config keys, 7 native Qt UI sections, Zero-Trust loopback streaming, Batch-of-8 Fair-Share upload engine, Split-NIC/Smart MTU Guard, and unified centralized ``Somethinggram.log``).
           - **Security Mitigations Verified (``dumpbin /headers``):** ASLR, High-Entropy VA, DEP/NX, CFG, CET, and Clean-Room LBBDSA Launch Gate passed.
 

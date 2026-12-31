@@ -12,12 +12,17 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "mtproto/mtproto_proxy_data.h"
+#include "mtproto/mtp_instance.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
 #include "settings/sections/settings_main.h"
 #include "settings/settings_common.h"
 #include "settings/settings_common_session.h"
 #include "ui/boxes/single_choice_box.h"
 #include "ui/layers/generic_box.h"
+#include "ui/layers/show.h"
 #include "ui/vertical_list.h"
+#include "ui/rp_widget.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "styles/style_widgets.h"
@@ -34,17 +39,22 @@ Zero HTML/JS/CSS/WebView and zero separate floating QWidget windows.
 
 #include <QtCore/QEvent>
 #include <QtCore/QObject>
+#include <QtCore/QPointer>
 #include <QtCore/QString>
 #include <QtCore/QTimer>
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
+#include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
+#include <QtGui/QPainterPath>
 #include <QtWidgets/QFileDialog>
 
 #include <algorithm>
 #include <string>
 #include <fstream>
+#include <deque>
+#include <chrono>
 #include <vector>
 
 namespace Settings {
@@ -897,15 +907,29 @@ void FillTeleStreamContent(
 				.callback = [=](int idx) {
 					const auto chosen = ids[std::clamp(idx, 0, int(ids.size()) - 1)];
 					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					const auto prev = isUpload ? next.net_iface_upload : next.net_iface_download;
 					if (isUpload) { next.net_iface_upload = chosen; *upNicLabel = ToQ(chosen); }
 					else { next.net_iface_download = chosen; *dlNicLabel = ToQ(chosen); }
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "ADAPTER",
+						std::string("UI Adapter Selection changed [") + (isUpload ? "UPLOAD" : "DOWNLOAD")
+						+ "]: '" + prev + "' -> '" + chosen + "'");
 					tsb::RuntimeSettings savedRt{};
 					std::string saveErr;
 					::TeleStream::TeleStreamRuntime::instance().config().save_runtime(next, savedRt, saveErr);
 					const bool routed = ::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
-					const auto relayPort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
-					const auto toastMsg = (relayPort != 0)
-						? QString("%1: %2 (Active SOCKS5 Relay 127.0.0.1:%3)").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen)).arg(relayPort)
+					const auto dirPort = isUpload
+						? ::TeleStream::TeleStreamRuntime::instance().uploadAdapterProxyPort()
+						: ::TeleStream::TeleStreamRuntime::instance().downloadAdapterProxyPort();
+					if (const auto sc = window->sessionController()) {
+						sc->session().account().mtp().restart();
+					}
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "ADAPTER",
+						std::string("Restarted MTProto sessions after Split-NIC change [")
+						+ (isUpload ? "UPLOAD" : "DOWNLOAD") + "] port=" + std::to_string(dirPort));
+					const auto toastMsg = (dirPort != 0)
+						? QString("%1: %2 (Dedicated Relay 127.0.0.1:%3)").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen)).arg(dirPort)
 						: QString("%1: %2%3").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen), routed ? u" (System Default)"_q : u" (Adapter bind failed)"_q);
 					window->showToast(toastMsg);
 				},
@@ -1165,6 +1189,19 @@ void FillTeleStreamContent(
 	// 6i. Offline GUI & Feature Test Mode (No-Login Pseudo-Session) (#94)
 	// =========================================================================
 	AddButtonWithIcon(
+		container, rpl::single(u"Special Messages Chat Wallpaper Background"_q),
+		st::settingsButton, { &st::menuIconPalette }
+	)->toggleOn(rpl::single(rs.special_pane_chat_bg)
+	)->toggledChanges(
+	) | rpl::on_next([=](bool enabled) {
+		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+		next.special_pane_chat_bg = enabled;
+		SaveRuntimeWithToast(window, next, enabled
+			? u"Special Messages chat wallpaper enabled (transparent bubble parity)"_q
+			: u"Special Messages chat wallpaper disabled (solid theme background)"_q);
+	}, container->lifetime());
+
+	AddButtonWithIcon(
 		container, rpl::single(u"Offline GUI & Feature Test Mode (No-Login on Startup)"_q),
 		st::settingsButton, { &st::menuIconSettings }
 	)->toggleOn(rpl::single(rs.offline_gui_test_mode)
@@ -1188,62 +1225,10 @@ void FillTeleStreamContent(
 	Ui::AddSkip(container);
 	Ui::AddDivider(container);
 	Ui::AddSkip(container);
-	Ui::AddSubsectionTitle(container, rpl::single(u"Internal Media Player (libmpv — gpu-next + libass)"_q));
+	Ui::AddSubsectionTitle(container, rpl::single(u"Somethinggram Media Player (MPC-HC + libmpv)"_q));
 
 	AddButtonWithIcon(
-		container, rpl::single(u"Use Internal libmpv Player (Single Files & Playlists)"_q),
-		st::settingsButton, { &st::menuIconVideoChat }
-	)->toggleOn(rpl::single(rs.mpv_internal_player_enabled)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_internal_player_enabled = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"Internal libmpv player enabled"_q
-			: u"Internal libmpv player disabled (fallback to built-in Qt)"_q);
-	}, container->lifetime());
-
-	AddButtonWithIcon(
-		container, rpl::single(u"HDR10/HLG Tone-Mapping (libplacebo)"_q),
-		st::settingsButton, { &st::menuIconSettings }
-	)->toggleOn(rpl::single(rs.mpv_hdr_tonemap)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_hdr_tonemap = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"HDR tone-mapping enabled"_q
-			: u"HDR tone-mapping disabled"_q);
-	}, container->lifetime());
-
-	AddButtonWithIcon(
-		container, rpl::single(u"Auto-Advance Playlist Queue"_q),
-		st::settingsButton, { &st::menuIconSettings }
-	)->toggleOn(rpl::single(rs.mpv_auto_advance)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_auto_advance = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"Playlist auto-advance enabled"_q
-			: u"Playlist auto-advance disabled"_q);
-	}, container->lifetime());
-
-	AddButtonWithIcon(
-		container, rpl::single(u"Remember Playback Position (Resume Memory)"_q),
-		st::settingsButton, { &st::menuIconSettings }
-	)->toggleOn(rpl::single(rs.mpv_remember_position)
-	)->toggledChanges(
-	) | rpl::on_next([=](bool enabled) {
-		auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
-		next.mpv_remember_position = enabled;
-		SaveRuntimeWithToast(window, next, enabled
-			? u"Playback resume memory enabled"_q
-			: u"Playback resume memory disabled"_q);
-	}, container->lifetime());
-
-	AddButtonWithIcon(
-		container, rpl::single(u"Open Somethinggram Media Player Window (libmpv)"_q),
+		container, rpl::single(u"Open Somethinggram Media Player"_q),
 		st::settingsButton, { &st::menuIconVideoChat }
 	)->setClickedCallback([=] {
 		auto *p = SgMediaPlayerWindow::instance();
@@ -1252,6 +1237,12 @@ void FillTeleStreamContent(
 		p->raise();
 		p->activateWindow();
 	});
+
+	Ui::AddSkip(container);
+	Ui::AddDividerText(
+		container,
+		rpl::single(u"All player settings (engine selection, fullscreen, cursor auto-hide, seekbar thumbnails, playlist auto-play, and all libmpv options) live inside Somethinggram Player -> Settings (O)."_q));
+	Ui::AddSkip(container);
 
 	const auto addChoiceInt = [&](const QString &title, int initialVal, const std::vector<int> &vals, const QString &suffix, std::function<void(int)> onApply) {
 		const auto lbl = container->lifetime().make_state<rpl::variable<QString>>(
@@ -1601,6 +1592,21 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 				}
 			}, Qt::QueuedConnection);
 		});
+	// v5.7.2 (#107): Re-assert active Split-NIC SOCKS5 relay after Core::App() finishes loading saved proxy settings
+	QTimer::singleShot(3500, app.get(), [] {
+		const uint16_t activePort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
+		if (activePort != 0) {
+			MTP::ProxyData proxy;
+			proxy.type = MTP::ProxyData::Type::Socks5;
+			proxy.host = u"127.0.0.1"_q;
+			proxy.port = static_cast<uint32>(activePort);
+			Core::App().setCurrentProxy(proxy, MTP::ProxyData::Settings::Enabled);
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "ADAPTER",
+				"Re-asserted Split-NIC MTProto proxy post-boot -> 127.0.0.1:" + std::to_string(activePort)
+				+ " (" + ::TeleStream::TeleStreamRuntime::instance().activeAdapterName() + ")");
+		}
+	});
 	if (::TeleStream::TeleStreamRuntime::instance().lbbdsaPseudoSessionMode()
 		|| ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().offline_gui_test_mode) {
 		QTimer::singleShot(1200, app.get(), [] {
@@ -1608,6 +1614,12 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 				StartLbbdsaPseudoSession(window);
 			}
 		});
+		const QString lbbdsaPlaylist = qEnvironmentVariable("SOMETHINGGRAM_LBBDSA_OPEN_PLAYLIST").trimmed();
+		if (!lbbdsaPlaylist.isEmpty()) {
+			QTimer::singleShot(2800, app.get(), [lbbdsaPlaylist] {
+				OpenPlaylistInInternalPlayer(lbbdsaPlaylist, u"LBBDSA Live Playlist"_q);
+			});
+		}
 	} else if (::TeleStream::TeleStreamRuntime::instance().lbbdsaUiHarnessMode()) {
 		QTimer::singleShot(1400, app.get(), [] {
 			if (const auto window = Core::App().activeWindow()) {
@@ -1625,6 +1637,491 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 			}
 		});
 	}
+}
+
+
+// ============================================================================
+// Somethinggram Routed NIC System — Proxy Settings Popup Section + Live Graph
+// ============================================================================
+namespace {
+
+[[nodiscard]] QString FormatBytesShort(uint64_t b) {
+	if (b >= (1ULL << 30)) return QString::number(double(b) / double(1ULL << 30), 'f', 2) + u" GB"_q;
+	if (b >= (1ULL << 20)) return QString::number(double(b) / double(1ULL << 20), 'f', 2) + u" MB"_q;
+	if (b >= (1ULL << 10)) return QString::number(double(b) / double(1ULL << 10), 'f', 1) + u" KB"_q;
+	return QString::number(b) + u" B"_q;
+}
+
+[[nodiscard]] QString FormatSpeedPair(double bytesPerSec) {
+	const double mbps = (bytesPerSec * 8.0) / 1'000'000.0;
+	if (bytesPerSec >= 1024.0 * 1024.0) {
+		return QString("%1 MB/s (%2 Mbps)")
+			.arg(bytesPerSec / (1024.0 * 1024.0), 0, 'f', 2)
+			.arg(mbps, 0, 'f', 1);
+	}
+	if (bytesPerSec >= 1024.0) {
+		return QString("%1 KB/s (%2 Mbps)")
+			.arg(bytesPerSec / 1024.0, 0, 'f', 1)
+			.arg(mbps, 0, 'f', 2);
+	}
+	return QString("%1 B/s").arg(int64_t(bytesPerSec));
+}
+
+class SomethinggramAdapterStatusWidget final : public Ui::RpWidget {
+public:
+	explicit SomethinggramAdapterStatusWidget(QWidget *parent)
+	: Ui::RpWidget(parent)
+	, _lastTick(std::chrono::steady_clock::now()) {
+		setMinimumHeight(196);
+		setMaximumHeight(196);
+		_upHistory.assign(kMaxSamples, 0.0);
+		_dlHistory.assign(kMaxSamples, 0.0);
+		_snap = ::TeleStream::TeleStreamRuntime::instance().adapterTelemetrySnapshot();
+		_prevUpBytes = _snap.upload.bytes_tx + _snap.download.bytes_tx;
+		_prevDlBytes = _snap.download.bytes_rx + _snap.upload.bytes_rx;
+
+		_timer = new QTimer(this);
+		_timer->setInterval(500);
+		connect(_timer, &QTimer::timeout, this, [=] { sampleNow(); });
+		_timer->start();
+	}
+
+	void refreshImmediately() {
+		_snap = ::TeleStream::TeleStreamRuntime::instance().adapterTelemetrySnapshot();
+		update();
+	}
+
+private:
+	static constexpr size_t kMaxSamples = 60;
+
+	void sampleNow() {
+		const auto now = std::chrono::steady_clock::now();
+		const double dt = std::max(0.1, std::chrono::duration<double>(now - _lastTick).count());
+		_lastTick = now;
+
+		_snap = ::TeleStream::TeleStreamRuntime::instance().adapterTelemetrySnapshot();
+		const uint64_t curUp = _snap.upload.bytes_tx + _snap.download.bytes_tx;
+		const uint64_t curDl = _snap.download.bytes_rx + _snap.upload.bytes_rx;
+		const uint64_t dUp = (curUp >= _prevUpBytes) ? (curUp - _prevUpBytes) : 0;
+		const uint64_t dDl = (curDl >= _prevDlBytes) ? (curDl - _prevDlBytes) : 0;
+		_prevUpBytes = curUp;
+		_prevDlBytes = curDl;
+
+		_upBps = double(dUp) / dt;
+		_dlBps = double(dDl) / dt;
+
+		_upHistory.push_back((_upBps * 8.0) / 1'000'000.0);
+		_dlHistory.push_back((_dlBps * 8.0) / 1'000'000.0);
+		while (_upHistory.size() > kMaxSamples) _upHistory.pop_front();
+		while (_dlHistory.size() > kMaxSamples) _dlHistory.pop_front();
+		update();
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		QPainter p(this);
+		p.setRenderHint(QPainter::Antialiasing, true);
+
+		const QRect outer = rect().adjusted(16, 4, -16, -6);
+		if (outer.width() < 80 || outer.height() < 80) return;
+
+		// Outer card matching dark theme
+		p.setPen(QPen(QColor(0x32, 0x2B, 0x4A), 1.0));
+		p.setBrush(QColor(0x16, 0x13, 0x24));
+		p.drawRoundedRect(outer, 8, 8);
+
+		const int padX = 12;
+		int y = outer.top() + 10;
+
+		// Header row: title + status badge
+		QFont titleFont = font();
+		titleFont.setBold(true);
+		titleFont.setPointSizeF(std::max(8.5, titleFont.pointSizeF() - 0.5));
+		p.setFont(titleFont);
+		p.setPen(QColor(0xE8, 0xE3, 0xF5));
+		p.drawText(QRect(outer.left() + padX, y, outer.width() - 140, 18),
+			Qt::AlignLeft | Qt::AlignVCenter,
+			u"Live Adapter Status"_q);
+
+		const bool active = _snap.split_nic_active || _snap.upload.running || _snap.download.running;
+		const QString badgeTxt = active ? u"ROUTED NIC ACTIVE"_q : u"SYSTEM DEFAULT"_q;
+		const QColor badgeBg = active ? QColor(0x10, 0xB9, 0x81, 45) : QColor(0x94, 0xA3, 0xB8, 36);
+		const QColor badgeFg = active ? QColor(0x34, 0xD3, 0x99) : QColor(0xA1, 0xA1, 0xAA);
+		QFont badgeFont = font();
+		badgeFont.setBold(true);
+		badgeFont.setPointSizeF(7.5);
+		p.setFont(badgeFont);
+		const int badgeW = std::min(132, p.fontMetrics().horizontalAdvance(badgeTxt) + 14);
+		const QRect badgeRect(outer.right() - padX - badgeW, y + 1, badgeW, 16);
+		p.setPen(Qt::NoPen);
+		p.setBrush(badgeBg);
+		p.drawRoundedRect(badgeRect, 4, 4);
+		p.setPen(badgeFg);
+		p.drawText(badgeRect, Qt::AlignCenter, badgeTxt);
+
+		y += 22;
+
+		// Stats rows (Upload & Download)
+		QFont rowFont = font();
+		rowFont.setPointSizeF(8.0);
+		p.setFont(rowFont);
+
+		const auto drawDirRow = [&](const QString &arrow, const QColor &col,
+				const ::TeleStream::AdapterDirectionTelemetry &dir,
+				double bps, uint64_t totalBytes, const QString &byteTag) {
+			const QString nicStr = dir.running
+				? QString("%1 (%2)").arg(ToQ(dir.adapter_name), ToQ(dir.bind_ip.empty() ? "bound" : dir.bind_ip))
+				: QString("%1 (auto)").arg(ToQ(dir.adapter_name));
+			const QString leftTxt = QString("%1 %2").arg(arrow, nicStr);
+			const QString rightTxt = QString("%1  |  %2 %3  |  %4/%5")
+				.arg(FormatSpeedPair(bps), byteTag, FormatBytesShort(totalBytes))
+				.arg(dir.active_conns)
+				.arg(dir.routed_conns);
+
+			p.setPen(col);
+			const int splitW = outer.width() - 2 * padX;
+			const int rightW = std::min(splitW * 62 / 100, p.fontMetrics().horizontalAdvance(rightTxt) + 4);
+			const int leftW = std::max(40, splitW - rightW - 6);
+			p.drawText(QRect(outer.left() + padX, y, leftW, 17),
+				Qt::AlignLeft | Qt::AlignVCenter,
+				p.fontMetrics().elidedText(leftTxt, Qt::ElideRight, leftW));
+			p.setPen(QColor(0xD4, 0xCE, 0xE6));
+			p.drawText(QRect(outer.right() - padX - rightW, y, rightW, 17),
+				Qt::AlignRight | Qt::AlignVCenter,
+				p.fontMetrics().elidedText(rightTxt, Qt::ElideLeft, rightW));
+			y += 19;
+		};
+
+		drawDirRow(u"\u25B2 UP:"_q, QColor(0xF5, 0x9E, 0x0B), _snap.upload, _upBps,
+			_snap.upload.bytes_tx + _snap.download.bytes_tx, u"TX"_q);
+		drawDirRow(u"\u25BC DL:"_q, QColor(0x10, 0xB9, 0x81), _snap.download, _dlBps,
+			_snap.download.bytes_rx + _snap.upload.bytes_rx, u"RX"_q);
+
+		y += 4;
+
+		// Dual-line speed graph box
+		const QRect g(outer.left() + padX, y, outer.width() - 2 * padX, outer.bottom() - y - 10);
+		if (g.height() < 36) return;
+
+		p.setPen(QPen(QColor(0x28, 0x22, 0x3D), 1.0));
+		p.setBrush(QColor(0x0E, 0x0C, 0x18));
+		p.drawRoundedRect(g, 6, 6);
+
+		double maxVal = 1.0; // Minimum 1.0 Mbps scale
+		for (double v : _upHistory) maxVal = std::max(maxVal, v);
+		for (double v : _dlHistory) maxVal = std::max(maxVal, v);
+		maxVal *= 1.15;
+
+		// Horizontal gridlines
+		QPen gridPen(QColor(0x2A, 0x24, 0x42), 1.0, Qt::DashLine);
+		p.setPen(gridPen);
+		const int midY = g.top() + g.height() / 2;
+		p.drawLine(g.left() + 4, midY, g.right() - 4, midY);
+
+		const auto drawSeries = [&](const std::deque<double> &hist, const QColor &lineCol, const QColor &fillCol) {
+			if (hist.size() < 2) return;
+			QPainterPath linePath;
+			QPainterPath areaPath;
+			const double stepX = double(g.width() - 8) / double(kMaxSamples - 1);
+			const double baseY = double(g.bottom() - 4);
+			const double usableH = double(g.height() - 12);
+			for (size_t i = 0; i < hist.size(); ++i) {
+				const double x = double(g.left() + 4) + double(i) * stepX;
+				const double ratio = std::clamp(hist[i] / maxVal, 0.0, 1.0);
+				const double py = baseY - ratio * usableH;
+				if (i == 0) {
+					linePath.moveTo(x, py);
+					areaPath.moveTo(x, baseY);
+					areaPath.lineTo(x, py);
+				} else {
+					linePath.lineTo(x, py);
+					areaPath.lineTo(x, py);
+				}
+				if (i + 1 == hist.size()) {
+					areaPath.lineTo(x, baseY);
+					areaPath.closeSubpath();
+				}
+			}
+			p.setPen(Qt::NoPen);
+			p.setBrush(fillCol);
+			p.drawPath(areaPath);
+			p.setPen(QPen(lineCol, 1.8));
+			p.setBrush(Qt::NoBrush);
+			p.drawPath(linePath);
+		};
+
+		drawSeries(_dlHistory, QColor(0x10, 0xB9, 0x81), QColor(0x10, 0xB9, 0x81, 44));
+		drawSeries(_upHistory, QColor(0xF5, 0x9E, 0x0B), QColor(0xF5, 0x9E, 0x0B, 38));
+
+		// Peak scale label (top-left) & legend (top-right)
+		QFont miniFont = font();
+		miniFont.setPointSizeF(7.2);
+		p.setFont(miniFont);
+		p.setPen(QColor(0x94, 0x8D, 0xAD));
+		p.drawText(QRect(g.left() + 6, g.top() + 3, 120, 14),
+			Qt::AlignLeft | Qt::AlignVCenter,
+			QString("Scale: %1 Mbps").arg(maxVal, 0, 'f', 1));
+
+		p.setPen(QColor(0xF5, 0x9E, 0x0B));
+		p.drawText(QRect(g.right() - 122, g.top() + 3, 56, 14),
+			Qt::AlignRight | Qt::AlignVCenter, u"\u25B2 Up"_q);
+		p.setPen(QColor(0x10, 0xB9, 0x81));
+		p.drawText(QRect(g.right() - 62, g.top() + 3, 56, 14),
+			Qt::AlignRight | Qt::AlignVCenter, u"\u25BC Down"_q);
+	}
+
+	QTimer *_timer = nullptr;
+	std::chrono::steady_clock::time_point _lastTick;
+	::TeleStream::AdapterTelemetrySnapshot _snap;
+	uint64_t _prevUpBytes = 0;
+	uint64_t _prevDlBytes = 0;
+	double _upBps = 0.0;
+	double _dlBps = 0.0;
+	std::deque<double> _upHistory;
+	std::deque<double> _dlHistory;
+};
+
+} // namespace
+
+bool IsSomethinggramSplitNicActive() {
+	const auto &rt = ::TeleStream::TeleStreamRuntime::instance();
+	return rt.activeAdapterProxyPort() != 0 || rt.isUploadProxyRunning() || rt.isDownloadProxyRunning();
+}
+
+void AddSomethinggramRoutedNicSection(
+		not_null<Ui::VerticalLayout*> container,
+		std::shared_ptr<Ui::Show> show,
+		Fn<void()> onRoutingChanged) {
+	const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+
+	Ui::AddSubsectionTitle(container, rpl::single(u"Routed NIC System (Split-NIC)"_q));
+
+	const auto upNicLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.net_iface_upload.empty() ? "auto" : rs.net_iface_upload));
+	const auto dlNicLabel = container->lifetime().make_state<rpl::variable<QString>>(
+		ToQ(rs.net_iface_download.empty() ? "auto" : rs.net_iface_download));
+
+	const auto statusPtr = container->lifetime().make_state<QPointer<SomethinggramAdapterStatusWidget>>();
+
+	auto openNicPicker = [=](bool isUpload) {
+		const auto ifaces = tsb::scan_network_interfaces();
+		std::vector<QString> opts;
+		std::vector<std::string> ids;
+		opts.push_back(u"System Default (auto)"_q);
+		ids.push_back("auto");
+		const auto curVal = isUpload
+			? ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().net_iface_upload
+			: ::TeleStream::TeleStreamRuntime::instance().config().get_runtime().net_iface_download;
+		int initIdx = 0;
+		for (const auto &nic : ifaces) {
+			if (nic.is_loopback) continue;
+			const auto label = u"%1 (%2%3)"_q
+				.arg(ToQ(nic.name))
+				.arg(ToQ(nic.ipv4.empty() ? "no IPv4" : nic.ipv4))
+				.arg(nic.is_up ? u", UP"_q : u", DOWN"_q);
+			if (nic.name == curVal || nic.id == curVal) initIdx = int(opts.size());
+			opts.push_back(label);
+			ids.push_back(nic.name);
+		}
+		if (!show) return;
+		show->showBox(Box([=](not_null<Ui::GenericBox*> box) {
+			SingleChoiceBox(box, {
+				.title = rpl::single(isUpload
+					? u"Upload Network Adapter (Split-NIC)"_q
+					: u"Download Network Adapter (Split-NIC)"_q),
+				.options = opts,
+				.initialSelection = initIdx,
+				.callback = [=](int idx) {
+					const auto chosen = ids[std::clamp(idx, 0, int(ids.size()) - 1)];
+					auto next = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+					const auto prev = isUpload ? next.net_iface_upload : next.net_iface_download;
+					if (isUpload) { next.net_iface_upload = chosen; *upNicLabel = ToQ(chosen); }
+					else { next.net_iface_download = chosen; *dlNicLabel = ToQ(chosen); }
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "ADAPTER",
+						std::string("Proxy Popup Adapter Selection changed [") + (isUpload ? "UPLOAD" : "DOWNLOAD")
+						+ "]: '" + prev + "' -> '" + chosen + "'");
+					tsb::RuntimeSettings savedRt{};
+					std::string saveErr;
+					::TeleStream::TeleStreamRuntime::instance().config().save_runtime(next, savedRt, saveErr);
+					const bool routed = ::TeleStream::TeleStreamRuntime::instance().applyNetworkRouting();
+					const auto dirPort = isUpload
+						? ::TeleStream::TeleStreamRuntime::instance().uploadAdapterProxyPort()
+						: ::TeleStream::TeleStreamRuntime::instance().downloadAdapterProxyPort();
+					if (const auto w = Core::App().activeWindow()) {
+						if (const auto sc = w->sessionController()) {
+							sc->session().account().mtp().restart();
+						}
+					}
+					::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+						"INFO", "ADAPTER",
+						std::string("Restarted MTProto sessions after Proxy Popup Split-NIC change [")
+						+ (isUpload ? "UPLOAD" : "DOWNLOAD") + "] port=" + std::to_string(dirPort));
+					if (*statusPtr) {
+						(*statusPtr)->refreshImmediately();
+					}
+					if (onRoutingChanged) {
+						onRoutingChanged();
+					}
+					const auto toastMsg = (dirPort != 0)
+						? QString("%1: %2 (Routed NIC 127.0.0.1:%3)").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen)).arg(dirPort)
+						: QString("%1: %2%3").arg(isUpload ? u"Upload NIC"_q : u"Download NIC"_q, ToQ(chosen), routed ? u" (System Default)"_q : u" (Adapter bind failed)"_q);
+					show->showToast(toastMsg);
+				},
+			});
+		}));
+	};
+
+	AddButtonWithLabel(
+		container, rpl::single(u"Upload Network Adapter"_q), upNicLabel->value(),
+		st::settingsButton, { &st::menuIconNetwork }
+	)->setClickedCallback([=] { openNicPicker(true); });
+
+	AddButtonWithLabel(
+		container, rpl::single(u"Download Network Adapter"_q), dlNicLabel->value(),
+		st::settingsButton, { &st::menuIconDownload }
+	)->setClickedCallback([=] { openNicPicker(false); });
+
+	*statusPtr = container->add(object_ptr<SomethinggramAdapterStatusWidget>(container));
+	Ui::AddSkip(container);
+}
+
+namespace {
+
+class ProxiesBoxResizeGrip final : public Ui::RpWidget {
+public:
+	ProxiesBoxResizeGrip(
+		not_null<Ui::BoxContent*> box,
+		not_null<Ui::VerticalLayout*> inner,
+		std::shared_ptr<QSize> currentDim,
+		std::shared_ptr<bool> userResized,
+		Fn<void(int, int)> setDimensionsCb)
+	: Ui::RpWidget(box)
+	, _box(box)
+	, _inner(inner)
+	, _currentDim(std::move(currentDim))
+	, _userResized(std::move(userResized))
+	, _setDimensions(std::move(setDimensionsCb)) {
+		resize(20, 20);
+		setCursor(Qt::SizeFDiagCursor);
+		setToolTip(u"Drag to resize Proxy Settings popup (size is remembered)"_q);
+		show();
+		raise();
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		QPainter p(this);
+		p.setRenderHint(QPainter::Antialiasing, true);
+		QColor c = st::windowSubTextFg->c;
+		c.setAlpha(_dragging ? 235 : 145);
+		p.setPen(QPen(c, 1.5, Qt::SolidLine, Qt::RoundCap));
+		const int w = width();
+		const int h = height();
+		p.drawLine(w - 5, h - 14, w - 14, h - 5);
+		p.drawLine(w - 5, h - 9, w - 9, h - 5);
+		p.drawLine(w - 5, h - 4, w - 4, h - 5);
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() == Qt::LeftButton) {
+			_dragging = true;
+			_pressGlobal = e->globalPos();
+			_startSize = *_currentDim;
+			update();
+			e->accept();
+			return;
+		}
+		Ui::RpWidget::mousePressEvent(e);
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		if (_dragging) {
+			const QPoint delta = e->globalPos() - _pressGlobal;
+			int maxW = 1120;
+			int maxH = 880;
+			if (const auto *top = _box->window()) {
+				maxW = std::clamp(top->width() - 64, 420, 1280);
+				maxH = std::clamp(top->height() - 120, 440, 980);
+			}
+			const int newW = std::clamp(_startSize.width() + delta.x() * 2, st::boxWideWidth, maxW);
+			const int newH = std::clamp(_startSize.height() + delta.y() * 2, 420, maxH);
+			if (newW != _currentDim->width() || newH != _currentDim->height()) {
+				*_currentDim = QSize(newW, newH);
+				*_userResized = true;
+				_inner->resizeToWidth(newW);
+				if (_setDimensions) { _setDimensions(newW, newH); }
+			}
+			e->accept();
+			return;
+		}
+		Ui::RpWidget::mouseMoveEvent(e);
+	}
+
+	void mouseReleaseEvent(QMouseEvent *e) override {
+		if (_dragging && e->button() == Qt::LeftButton) {
+			_dragging = false;
+			::TeleStream::TeleStreamRuntime::instance().setProxyPopupSize(
+				_currentDim->width(),
+				_currentDim->height());
+			update();
+			e->accept();
+			return;
+		}
+		Ui::RpWidget::mouseReleaseEvent(e);
+	}
+
+private:
+	not_null<Ui::BoxContent*> _box;
+	not_null<Ui::VerticalLayout*> _inner;
+	std::shared_ptr<QSize> _currentDim;
+	std::shared_ptr<bool> _userResized;
+	Fn<void(int, int)> _setDimensions;
+	bool _dragging = false;
+	QPoint _pressGlobal;
+	QSize _startSize;
+};
+
+} // namespace
+
+void SetupSomethinggramResizableProxiesBox(
+		not_null<Ui::BoxContent*> box,
+		not_null<Ui::VerticalLayout*> inner,
+		Ui::RpWidget *about,
+		int rowHeight,
+		Fn<void(int, int)> setDimensionsCb) {
+	const auto [savedW, savedH] = ::TeleStream::TeleStreamRuntime::instance().proxyPopupSize();
+	const int initW = (savedW >= st::boxWideWidth) ? savedW : st::boxWideWidth;
+	const int initH = (savedH >= 420) ? savedH : st::boxMaxListHeight;
+	auto currentDim = std::make_shared<QSize>(initW, initH);
+	auto userResized = std::make_shared<bool>(savedW >= st::boxWideWidth || savedH >= 420);
+	auto sharedSetDim = std::make_shared<Fn<void(int, int)>>(std::move(setDimensionsCb));
+
+	inner->resizeToWidth(initW);
+	if (*userResized && *sharedSetDim) {
+		(*sharedSetDim)(initW, initH);
+	}
+
+	auto *grip = Ui::CreateChild<ProxiesBoxResizeGrip>(
+		box.get(), inner, currentDim, userResized,
+		[sharedSetDim](int w, int h) { if (*sharedSetDim) (*sharedSetDim)(w, h); });
+	box->sizeValue() | rpl::on_next([grip](QSize sz) {
+		grip->move(std::max(0, sz.width() - grip->width() - 2), std::max(0, sz.height() - grip->height() - 2));
+		grip->raise();
+	}, grip->lifetime());
+
+	inner->heightValue(
+	) | rpl::map([=](int height) {
+		const int aboutBottom = about ? (about->y() + about->height()) : 0;
+		return std::min(
+			std::max(height, aboutBottom + 3 * rowHeight),
+			st::boxMaxListHeight);
+	}) | rpl::distinct_until_changed(
+	) | rpl::on_next([=](int height) {
+		if (!*userResized) {
+			*currentDim = QSize(currentDim->width(), height);
+			if (*sharedSetDim) (*sharedSetDim)(currentDim->width(), height);
+		}
+	}, inner->lifetime());
 }
 
 } // namespace Settings

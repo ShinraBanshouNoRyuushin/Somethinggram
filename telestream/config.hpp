@@ -8,6 +8,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -168,17 +169,29 @@ struct RuntimeSettings {
     bool mtu_auto_fix_enabled = false;       // Smart MTU guard for download adapter (only applies if MTU != target)
     bool offline_gui_test_mode = false;      // v5.6.1 #94: No-Login Offline GUI & Feature Test Mode (Pseudo-Session)
     bool mpv_internal_player_enabled = true; // v5.7.0: Embedded libmpv internal media player
-    std::string mpv_vo = "gpu-next";         // v5.7.0: libmpv video output (gpu-next|gpu|d3d11)
-    std::string mpv_hwdec = "d3d11va-copy";  // v5.7.0: libmpv hardware decode (d3d11va-copy|d3d11va|auto|no)
+    std::string mpv_vo = "gpu";              // v5.7.4: libmpv video output (gpu+d3d11 default for Win32 child HWND stability; gpu-next|gpu|d3d11)
+    std::string mpv_hwdec = "auto";     // v5.7.4: libmpv hardware decode (auto-safe|d3d11va-copy|d3d11va|no)
     bool mpv_hdr_tonemap = true;             // v5.7.0: libplacebo HDR10/HLG-to-SDR tone-mapping
     std::string mpv_shader_preset = "none";  // v5.7.0: GLSL preset (none|deband|anime4k-fast|anime4k-hq)
     bool mpv_auto_advance = true;            // v5.7.0: Auto-advance playlist queue
     bool mpv_remember_position = true;       // v5.7.0: Persist sanitized resume positions
+    bool mpv_autoplay_on_playlist = true;    // v5.7.6: Auto-play on playlist creation or new file addition
+    std::string mpv_fullscreen_mode = "borderless";   // v5.7.6: "borderless" | "exclusive"
+    std::string mpv_double_click_action = "fullscreen"; // v5.7.6: "fullscreen" | "maximize" | "play_pause"
+    bool mpv_hide_cursor_fullscreen = true;  // v5.7.6: Auto-hide pointer in exclusive/borderless fullscreen
+    int mpv_cursor_hide_delay_ms = 1200;     // v5.7.6: Cursor auto-hide delay in ms (0..10000)
+    bool mpv_fullscreen_show_controls_on_move = true; // v5.7.6: Reveal transport controls on pointer move in fullscreen
+    bool mpv_seekbar_thumbnails = true;      // v5.7.6: Live seekbar hover thumbnail preview
+    bool mpv_fast_seek_keyframes = true;     // v5.7.6: Keyframe-snapped fast seek to eliminate seek lag
+    std::map<std::string, std::string> mpv_custom_options; // v5.7.6: User-modified libmpv options (100% MPV option parity)
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
-    std::string log_level = "INFO"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
+    std::string log_level = "TRACE"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
     json special_messages = json::array(); // Box 8 Section C: pinned sidebar special messages
     int special_pane_height = 0;           // v5.4.0: persisted vertical height of Special Messages dock (0 = auto)
+    bool special_pane_chat_bg = false;     // v5.7.4: optional chat wallpaper behind Special Messages dock (default disabled)
+    int proxy_popup_width = 0;             // v5.7.4: persisted width of resizable Proxy Settings popup (0 = default)
+    int proxy_popup_height = 0;            // v5.7.4: persisted height of resizable Proxy Settings popup (0 = default)
     std::string theme_accent = "#e11d48";  // Optional UI accent color
     std::string chat_bg_url = "";          // Optional chat background/wallpaper URL or preset
     json ui_state = json{
@@ -242,6 +255,8 @@ struct RuntimeSettings {
         } else {
             special_pane_height = 0;
         }
+        proxy_popup_width = (proxy_popup_width > 0) ? std::clamp(proxy_popup_width, 360, 1280) : 0;
+        proxy_popup_height = (proxy_popup_height > 0) ? std::clamp(proxy_popup_height, 420, 980) : 0;
         if (default_send_mode != "media") default_send_mode = "document";
         if (net_iface_upload.empty()) net_iface_upload = "auto";
         if (net_iface_download.empty()) net_iface_download = "auto";
@@ -318,11 +333,23 @@ struct RuntimeSettings {
             {"mpv_shader_preset", mpv_shader_preset},
             {"mpv_auto_advance", mpv_auto_advance},
             {"mpv_remember_position", mpv_remember_position},
+            {"mpv_autoplay_on_playlist", mpv_autoplay_on_playlist},
+            {"mpv_fullscreen_mode", mpv_fullscreen_mode},
+            {"mpv_double_click_action", mpv_double_click_action},
+            {"mpv_hide_cursor_fullscreen", mpv_hide_cursor_fullscreen},
+            {"mpv_cursor_hide_delay_ms", mpv_cursor_hide_delay_ms},
+            {"mpv_fullscreen_show_controls_on_move", mpv_fullscreen_show_controls_on_move},
+            {"mpv_seekbar_thumbnails", mpv_seekbar_thumbnails},
+            {"mpv_fast_seek_keyframes", mpv_fast_seek_keyframes},
+            {"mpv_custom_options", mpv_custom_options},
             {"mtu_target_value", mtu_target_value},
             {"mtu_check_interval_sec", mtu_check_interval_sec},
             {"log_level", log_level},
             {"special_messages", special_messages},
             {"special_pane_height", special_pane_height},
+            {"special_pane_chat_bg", special_pane_chat_bg},
+            {"proxy_popup_width", proxy_popup_width},
+            {"proxy_popup_height", proxy_popup_height},
             {"theme_accent", theme_accent},
             {"chat_bg_url", chat_bg_url},
             {"ui_state", ui_state},
@@ -424,6 +451,30 @@ struct RuntimeSettings {
             base.mpv_auto_advance = j["mpv_auto_advance"].get<bool>();
         if (j.contains("mpv_remember_position") && j["mpv_remember_position"].is_boolean())
             base.mpv_remember_position = j["mpv_remember_position"].get<bool>();
+        if (j.contains("mpv_autoplay_on_playlist") && j["mpv_autoplay_on_playlist"].is_boolean())
+            base.mpv_autoplay_on_playlist = j["mpv_autoplay_on_playlist"].get<bool>();
+        if (j.contains("mpv_fullscreen_mode") && j["mpv_fullscreen_mode"].is_string())
+            base.mpv_fullscreen_mode = j["mpv_fullscreen_mode"].get<std::string>();
+        if (j.contains("mpv_double_click_action") && j["mpv_double_click_action"].is_string())
+            base.mpv_double_click_action = j["mpv_double_click_action"].get<std::string>();
+        if (j.contains("mpv_hide_cursor_fullscreen") && j["mpv_hide_cursor_fullscreen"].is_boolean())
+            base.mpv_hide_cursor_fullscreen = j["mpv_hide_cursor_fullscreen"].get<bool>();
+        if (j.contains("mpv_cursor_hide_delay_ms") && j["mpv_cursor_hide_delay_ms"].is_number())
+            base.mpv_cursor_hide_delay_ms = j["mpv_cursor_hide_delay_ms"].get<int>();
+        if (j.contains("mpv_fullscreen_show_controls_on_move") && j["mpv_fullscreen_show_controls_on_move"].is_boolean())
+            base.mpv_fullscreen_show_controls_on_move = j["mpv_fullscreen_show_controls_on_move"].get<bool>();
+        if (j.contains("mpv_seekbar_thumbnails") && j["mpv_seekbar_thumbnails"].is_boolean())
+            base.mpv_seekbar_thumbnails = j["mpv_seekbar_thumbnails"].get<bool>();
+        if (j.contains("mpv_fast_seek_keyframes") && j["mpv_fast_seek_keyframes"].is_boolean())
+            base.mpv_fast_seek_keyframes = j["mpv_fast_seek_keyframes"].get<bool>();
+        if (j.contains("mpv_custom_options") && j["mpv_custom_options"].is_object()) {
+            base.mpv_custom_options.clear();
+            for (auto it = j["mpv_custom_options"].begin(); it != j["mpv_custom_options"].end(); ++it) {
+                if (it.value().is_string()) {
+                    base.mpv_custom_options[it.key()] = it.value().get<std::string>();
+                }
+            }
+        }
         if (j.contains("mtu_target_value") && j["mtu_target_value"].is_number())
             base.mtu_target_value = std::clamp(j["mtu_target_value"].get<int>(), 576, 1500);
         if (j.contains("mtu_check_interval_sec") && j["mtu_check_interval_sec"].is_number())
@@ -435,6 +486,15 @@ struct RuntimeSettings {
         }
         if (j.contains("special_pane_height") && j["special_pane_height"].is_number()) {
             base.special_pane_height = j["special_pane_height"].get<int>();
+        }
+        if (j.contains("special_pane_chat_bg") && j["special_pane_chat_bg"].is_boolean()) {
+            base.special_pane_chat_bg = j["special_pane_chat_bg"].get<bool>();
+        }
+        if (j.contains("proxy_popup_width") && j["proxy_popup_width"].is_number()) {
+            base.proxy_popup_width = j["proxy_popup_width"].get<int>();
+        }
+        if (j.contains("proxy_popup_height") && j["proxy_popup_height"].is_number()) {
+            base.proxy_popup_height = j["proxy_popup_height"].get<int>();
         }
         if (j.contains("theme_accent") && j["theme_accent"].is_string()) {
             base.theme_accent = j["theme_accent"].get<std::string>();

@@ -539,28 +539,81 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         mm_cpp.write_text(mmtxt, encoding='utf-8')
         print('[OK] Added native TeleStream Engine action to window/window_main_menu.cpp')
 
-    # 5. Telegram/SourceFiles/history/view/history_view_context_menu.cpp — native chat document loopback stream action
+    # 5. Telegram/SourceFiles/history/view/history_view_context_menu.cpp — native chat document loopback stream action + v5.7.6 ordered playlist & menu order
     cm_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_context_menu.cpp'
     cmtxt = cm_cpp.read_text(encoding='utf-8')
     if 'tsb_runtime.hpp' not in cmtxt:
         inc_anchor = '#include "history/view/history_view_context_menu.h"'
-        doc_anchor = '	const auto session = &document->session();'
+        doc_anchor = '\tconst auto session = &document->session();'
         if inc_anchor not in cmtxt or doc_anchor not in cmtxt:
             raise RuntimeError('Could not locate expected anchors in history/view/history_view_context_menu.cpp')
-        cmtxt = cmtxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "settings/sections/sg_media_player_window.h"\n#include "telestream/tsb_runtime.hpp"', 1)
+        cmtxt = cmtxt.replace(
+            inc_anchor,
+            inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "settings/sections/sg_media_player_window.h"\n#include "telestream/tsb_runtime.hpp"\n#include "telestream/selection_order_registry.hpp"\n#include <algorithm>',
+            1,
+        )
         cmtxt = cmtxt.replace(
             doc_anchor,
             doc_anchor
             + """
-	menu->addAction(u"Play in Somethinggram Player (libmpv)"_q, [=] {
-		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
-		if (qurl.isEmpty()) {
-			controller->showToast(u"Unable to register stream target"_q);
-			return;
-		}
-		const auto title = document->filename();
-		Settings::OpenMediaInInternalPlayer(qurl, title);
-	}, &st::menuIconVideoChat);
+	const auto sgSortSelected = [](HistoryView::SelectedItems items) {
+		auto &reg = TeleStream::SelectionOrderRegistry::instance();
+		std::stable_sort(items.begin(), items.end(), [&](const auto &a, const auto &b) {
+			const int sa = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(a.msgId.peer.value, a.msgId.msg.bare));
+			const int sb = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(b.msgId.peer.value, b.msgId.msg.bare));
+			if (sa > 0 && sb > 0) return sa < sb;
+			if (sa > 0) return true;
+			if (sb > 0) return false;
+			return a.msgId.msg.bare < b.msgId.msg.bare;
+		});
+		return items;
+	};
+	const auto sgSelItems = sgSortSelected(list->getSelectedItems());
+	menu->addAction(
+		sgSelItems.size() > 1
+			? u"Play in Somethinggram Player (%1)"_q.arg(int(sgSelItems.size()))
+			: u"Play in Somethinggram Player"_q,
+		[=] {
+			if (sgSelItems.size() > 1) {
+				QVector<Settings::MpvPlaylistItem> plItems;
+				for (const auto &si : sgSelItems) {
+					if (const auto m = session->data().message(si.msgId)) {
+						if (const auto media = m->media()) {
+							if (const auto doc = media->document()) {
+								const auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);
+								if (!u.isEmpty()) {
+									const auto safeName = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+										m->originalText().text.toUtf8().toStdString(),
+										doc->filename().toUtf8().toStdString());
+									Settings::MpvPlaylistItem entry;
+									entry.url = u;
+									entry.title = QString::fromUtf8(safeName.data(), int(safeName.size()));
+									plItems.push_back(std::move(entry));
+								}
+							}
+						}
+					}
+				}
+				if (!plItems.isEmpty()) {
+					Settings::OpenPlaylistEntriesInInternalPlayer(
+						plItems,
+						0,
+						u"Selection Playlist (%1)"_q.arg(plItems.size()));
+					return;
+				}
+			}
+			const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
+			if (qurl.isEmpty()) {
+				controller->showToast(u"Unable to register stream target"_q);
+				return;
+			}
+			const auto histItem = session->data().message(contextId);
+			const auto caption = histItem ? histItem->originalText().text.toUtf8().toStdString() : std::string();
+			const auto cleanTitle = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+				caption, document->filename().toUtf8().toStdString());
+			const auto title = QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));
+			Settings::OpenMediaInInternalPlayer(qurl, title);
+		}, &st::menuIconVideoChat);
 	menu->addAction(u"Stream via Somethinggram Loopback"_q, [=] {
 		const auto qurl = Settings::RegisterCloudStreamUrl(document, contextId);
 		if (qurl.isEmpty()) {
@@ -569,7 +622,58 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 		}
 		QGuiApplication::clipboard()->setText(qurl);
 		controller->showToast(u"Copied Somethinggram 127.0.0.1 Stream URL (zero download required)"_q);
-	}, &st::menuIconLink);""",
+	}, &st::menuIconLink);
+	if (!sgSelItems.empty()) {
+		const auto selCount = int(sgSelItems.size());
+		menu->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {
+			std::vector<std::pair<std::string, std::string>> entries;
+			FullMsgId firstMediaId;
+			for (const auto &si : sgSelItems) {
+				if (const auto m = session->data().message(si.msgId)) {
+					if (const auto media = m->media()) {
+						if (const auto doc = media->document()) {
+							const auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);
+							if (!u.isEmpty()) {
+								const auto safeName = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(
+									m->originalText().text.toUtf8().toStdString(),
+									doc->filename().toUtf8().toStdString());
+								entries.emplace_back(u.toUtf8().toStdString(), safeName);
+								if (firstMediaId.msg == 0) firstMediaId = si.msgId;
+							}
+						}
+					}
+				}
+			}
+			if (entries.empty()) {
+				controller->showToast(u"No streamable media found in selected messages"_q);
+				return;
+			}
+			const auto pl = TeleStream::TeleStreamRuntime::instance().createLivestreamPlaylistFromUrls(entries);
+			const auto qurl = QString::fromUtf8(pl.playlist_url.data(), int(pl.playlist_url.size()));
+			const auto qlocal = QString::fromUtf8(pl.local_path.data(), int(pl.local_path.size()));
+			QGuiApplication::clipboard()->setText(qurl);
+			Settings::ShowLivestreamPlaylistBox(controller, qurl, qlocal, int(pl.item_count), firstMediaId);
+		}, &st::menuIconVideoChat);
+		menu->addAction(u"Copy Stream Links (%1)"_q.arg(selCount), [=] {
+			QStringList urls;
+			for (const auto &si : sgSelItems) {
+				if (const auto m = session->data().message(si.msgId)) {
+					if (const auto media = m->media()) {
+						if (const auto doc = media->document()) {
+							const auto u = Settings::RegisterCloudStreamUrl(doc, si.msgId);
+							if (!u.isEmpty()) urls.push_back(u);
+						}
+					}
+				}
+			}
+			if (urls.isEmpty()) {
+				controller->showToast(u"No streamable media found in selected messages"_q);
+				return;
+			}
+			QGuiApplication::clipboard()->setText(urls.join(QChar('\\n')));
+			controller->showToast(u"Copied %1 Somethinggram stream link(s) (zero download required)"_q.arg(urls.size()));
+		}, &st::menuIconLink);
+	}""",
             1,
         )
         msg_act_anchor = '\tAddMessageActions(result, request, list);'
@@ -577,9 +681,19 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             raise RuntimeError('Missing AddMessageActions anchor in history_view_context_menu.cpp')
         tsb_ctx_extra = (
             msg_act_anchor + '\n'
-            '\tif (!request.selectedItems.empty()) {\n'
-            '\t\tconst auto selCount = int(request.selectedItems.size());\n'
-            '\t\tconst auto selItems = request.selectedItems;\n'
+            '\tconst bool sgDocMenuAdded = (request.item && request.item->media() && request.item->media()->document() && !request.item->media()->document()->loading());\n'
+            '\tif (!request.selectedItems.empty() && !sgDocMenuAdded) {\n'
+            '\t\tauto selItems = request.selectedItems;\n'
+            '\t\tauto &reg = TeleStream::SelectionOrderRegistry::instance();\n'
+            '\t\tstd::stable_sort(selItems.begin(), selItems.end(), [&](const auto &a, const auto &b) {\n'
+            '\t\t\tconst int sa = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(a.msgId.peer.value, a.msgId.msg.bare));\n'
+            '\t\t\tconst int sb = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(b.msgId.peer.value, b.msgId.msg.bare));\n'
+            '\t\t\tif (sa > 0 && sb > 0) return sa < sb;\n'
+            '\t\t\tif (sa > 0) return true;\n'
+            '\t\t\tif (sb > 0) return false;\n'
+            '\t\t\treturn a.msgId.msg.bare < b.msgId.msg.bare;\n'
+            '\t\t});\n'
+            '\t\tconst auto selCount = int(selItems.size());\n'
             '\t\tresult->addAction(u"Create Livestream Playlist (%1)"_q.arg(selCount), [=] {\n'
             '\t\t\tstd::vector<std::pair<std::string, std::string>> entries;\n'
             '\t\t\tFullMsgId firstMediaId;\n'
@@ -673,6 +787,229 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         cmtxt = cmtxt.replace(pin_anchor, special_pin_lambda, 1)
         cm_cpp.write_text(cmtxt, encoding='utf-8')
         print('[OK] Added full TSB right-click context menu parity to history_view_context_menu.cpp')
+
+    # 5b. Telegram/SourceFiles/history/view/history_view_list_widget.cpp — Legacy C++ TSB Windows Explorer + Genshin Impact Selection Order (#7)
+    lw_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_list_widget.cpp'
+    if lw_cpp.exists():
+        lwtxt = lw_cpp.read_text(encoding='utf-8')
+        if 'selection_order_registry.hpp' not in lwtxt:
+            lw_inc = '#include "history/view/history_view_list_widget.h"'
+            assert lw_inc in lwtxt, 'Missing include anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                lw_inc,
+                lw_inc + '\n#include "telestream/selection_order_registry.hpp"\n#include <QtGui/QGuiApplication>',
+                1,
+            )
+            add_sel_anchor = (
+                '\titerator->second.ephemeral = item->isEphemeral();\n'
+                '\treturn true;\n'
+                '}'
+            )
+            assert add_sel_anchor in lwtxt, 'Missing addToSelection anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                add_sel_anchor,
+                '\titerator->second.ephemeral = item->isEphemeral();\n'
+                '\tTeleStream::SelectionOrderRegistry::instance().select(\n'
+                '\t\tTeleStream::SelectionOrderRegistry::makeKey(itemId.peer.value, itemId.msg.bare));\n'
+                '\treturn true;\n'
+                '}',
+                1,
+            )
+            rem_sel_anchor = (
+                'bool ListWidget::removeFromSelection(\n'
+                '\t\tSelectedMap &applyTo,\n'
+                '\t\tFullMsgId itemId) const {\n'
+                '\treturn applyTo.remove(itemId);\n'
+                '}'
+            )
+            assert rem_sel_anchor in lwtxt, 'Missing removeFromSelection anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                rem_sel_anchor,
+                'bool ListWidget::removeFromSelection(\n'
+                '\t\tSelectedMap &applyTo,\n'
+                '\t\tFullMsgId itemId) const {\n'
+                '\tconst bool removed = applyTo.remove(itemId);\n'
+                '\tif (removed) {\n'
+                '\t\tTeleStream::SelectionOrderRegistry::instance().deselect(\n'
+                '\t\t\tTeleStream::SelectionOrderRegistry::makeKey(itemId.peer.value, itemId.msg.bare));\n'
+                '\t}\n'
+                '\treturn removed;\n'
+                '}',
+                1,
+            )
+            clr_sel_anchor = (
+                'void ListWidget::clearSelected() {\n'
+                '\tif (_selected.empty()) {\n'
+                '\t\treturn;\n'
+                '\t}'
+            )
+            assert clr_sel_anchor in lwtxt, 'Missing clearSelected anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                clr_sel_anchor,
+                'void ListWidget::clearSelected() {\n'
+                '\tTeleStream::SelectionOrderRegistry::instance().clear();\n'
+                '\tif (_selected.empty()) {\n'
+                '\t\treturn;\n'
+                '\t}',
+                1,
+            )
+            coll_anchor = (
+                '\t\tstd::transform(\n'
+                '\t\t\t_selected.begin(),\n'
+                '\t\t\t_selected.end(),\n'
+                '\t\t\tstd::back_inserter(items),\n'
+                '\t\t\ttransformation);\n'
+                '\t}\n'
+                '\treturn items;'
+            )
+            assert coll_anchor in lwtxt, 'Missing collectSelectedItems anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                coll_anchor,
+                '\t\tstd::transform(\n'
+                '\t\t\t_selected.begin(),\n'
+                '\t\t\t_selected.end(),\n'
+                '\t\t\tstd::back_inserter(items),\n'
+                '\t\t\ttransformation);\n'
+                '\t\tauto &reg = TeleStream::SelectionOrderRegistry::instance();\n'
+                '\t\tstd::stable_sort(items.begin(), items.end(), [&](const auto &a, const auto &b) {\n'
+                '\t\t\tconst int sa = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(a.msgId.peer.value, a.msgId.msg.bare));\n'
+                '\t\t\tconst int sb = reg.slotFor(TeleStream::SelectionOrderRegistry::makeKey(b.msgId.peer.value, b.msgId.msg.bare));\n'
+                '\t\t\tif (sa > 0 && sb > 0) return sa < sb;\n'
+                '\t\t\tif (sa > 0) return true;\n'
+                '\t\t\tif (sb > 0) return false;\n'
+                '\t\t\treturn a.msgId.msg.bare < b.msgId.msg.bare;\n'
+                '\t\t});\n'
+                '\t}\n'
+                '\treturn items;',
+                1,
+            )
+            toggle_cond_anchor = (
+                '\tauto needItemSelectionToggle = simpleSelectionChange\n'
+                '\t\t&& (!activated || toggleByHandler(activated))\n'
+                '\t\t&& inSelectionMode().inSelectionMode;'
+            )
+            assert toggle_cond_anchor in lwtxt, 'Missing needItemSelectionToggle anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                toggle_cond_anchor,
+                '\tconst auto sgMods = QGuiApplication::keyboardModifiers();\n'
+                '\tconst bool sgExplorerMod = (sgMods.testFlag(Qt::ControlModifier) || sgMods.testFlag(Qt::ShiftModifier)) && !hasSelectRestriction();\n'
+                '\tauto needItemSelectionToggle = simpleSelectionChange\n'
+                '\t\t&& (!activated || toggleByHandler(activated) || sgExplorerMod)\n'
+                '\t\t&& (inSelectionMode().inSelectionMode || sgExplorerMod);',
+                1,
+            )
+            toggle_exec_anchor = (
+                '\tif (needItemSelectionToggle) {\n'
+                '\t\tif (const auto item = session().data().message(pressState.itemId)) {\n'
+                '\t\t\tclearTextSelection();\n'
+                '\t\t\tif (pressState.pointState == PointState::GroupPart) {\n'
+                '\t\t\t\tchangeSelection(\n'
+                '\t\t\t\t\t_selected,\n'
+                '\t\t\t\t\t_overItemExact ? _overItemExact : item,\n'
+                '\t\t\t\t\tSelectAction::Invert);\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tchangeSelectionAsGroup(\n'
+                '\t\t\t\t\t_selected,\n'
+                '\t\t\t\t\titem,\n'
+                '\t\t\t\t\tSelectAction::Invert);\n'
+                '\t\t\t}\n'
+                '\t\t\tpushSelectedItems();\n'
+                '\t\t}\n'
+                '\t}'
+            )
+            assert toggle_exec_anchor in lwtxt, 'Missing needItemSelectionToggle exec anchor in history_view_list_widget.cpp'
+            lwtxt = lwtxt.replace(
+                toggle_exec_anchor,
+                '\tif (needItemSelectionToggle) {\n'
+                '\t\tif (const auto item = session().data().message(pressState.itemId)) {\n'
+                '\t\t\tclearTextSelection();\n'
+                '\t\t\tauto &reg = TeleStream::SelectionOrderRegistry::instance();\n'
+                '\t\t\tconst auto targetItem = (pressState.pointState == PointState::GroupPart && _overItemExact) ? _overItemExact : item;\n'
+                '\t\t\tconst auto targetId = targetItem->fullId();\n'
+                '\t\t\tconst uint64_t targetKey = TeleStream::SelectionOrderRegistry::makeKey(targetId.peer.value, targetId.msg.bare);\n'
+                '\t\t\tif (sgMods.testFlag(Qt::ShiftModifier) && reg.anchor() != 0) {\n'
+                '\t\t\t\tconst uint64_t ancKey = reg.anchor();\n'
+                '\t\t\t\tconst int64_t ancMsg = static_cast<int64_t>(ancKey & 0xFFFFFFFFULL);\n'
+                '\t\t\t\tconst int64_t curMsg = targetId.msg.bare;\n'
+                '\t\t\t\tconst int64_t step = (curMsg >= ancMsg) ? 1 : -1;\n'
+                '\t\t\t\tconst int64_t span = std::min<int64_t>(std::abs(curMsg - ancMsg), 200);\n'
+                '\t\t\t\tfor (int64_t d = 0; d <= span; ++d) {\n'
+                '\t\t\t\t\tconst FullMsgId rid(targetId.peer, MsgId(ancMsg + d * step));\n'
+                '\t\t\t\t\tif (const auto rm = session().data().message(rid)) {\n'
+                '\t\t\t\t\t\tif (_delegate->listIsItemGoodForSelection(rm)) {\n'
+                '\t\t\t\t\t\t\tchangeSelection(_selected, rm, SelectAction::Select);\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t} else if (pressState.pointState == PointState::GroupPart) {\n'
+                '\t\t\t\tchangeSelection(_selected, targetItem, SelectAction::Invert);\n'
+                '\t\t\t\treg.setAnchor(targetKey);\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tchangeSelectionAsGroup(_selected, item, SelectAction::Invert);\n'
+                '\t\t\t\treg.setAnchor(targetKey);\n'
+                '\t\t\t}\n'
+                '\t\t\tpushSelectedItems();\n'
+                '\t\t\tupdate();\n'
+                '\t\t}\n'
+                '\t}',
+                1,
+            )
+            lw_cpp.write_text(lwtxt, encoding='utf-8')
+            print('[OK] Wired Windows Explorer + Genshin Impact SelectionOrderRegistry into history_view_list_widget.cpp')
+
+    # 5c. Telegram/SourceFiles/history/view/history_view_message.cpp — Carved Selection-Order Number Badge (#8)
+    hvm_badge_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_message.cpp'
+    if hvm_badge_cpp.exists():
+        hbtxt = hvm_badge_cpp.read_text(encoding='utf-8')
+        if 'selection_order_registry.hpp' not in hbtxt:
+            hb_inc = '#include "history/view/history_view_message.h"'
+            assert hb_inc in hbtxt, 'Missing include anchor in history_view_message.cpp'
+            hbtxt = hbtxt.replace(
+                hb_inc,
+                hb_inc + '\n#include "telestream/selection_order_registry.hpp"',
+                1,
+            )
+            cb_paint_anchor = (
+                '\t\t\t\tif (_selectionRoundCheckbox) {\n'
+                '\t\t\t\t\t_selectionRoundCheckbox->paint(\n'
+                '\t\t\t\t\t\tp,\n'
+                '\t\t\t\t\t\tpos.x(),\n'
+                '\t\t\t\t\t\tpos.y(),\n'
+                '\t\t\t\t\t\twidth());\n'
+                '\t\t\t\t}'
+            )
+            assert cb_paint_anchor in hbtxt, 'Missing _selectionRoundCheckbox->paint anchor in history_view_message.cpp'
+            hbtxt = hbtxt.replace(
+                cb_paint_anchor,
+                cb_paint_anchor + '\n'
+                '\t\t\t\tconst auto sgId = data()->fullId();\n'
+                '\t\t\t\tconst int sgSlot = TeleStream::SelectionOrderRegistry::instance().slotFor(\n'
+                '\t\t\t\t\tTeleStream::SelectionOrderRegistry::makeKey(sgId.peer.value, sgId.msg.bare));\n'
+                '\t\t\t\tif (sgSlot > 0) {\n'
+                '\t\t\t\t\tp.save();\n'
+                '\t\t\t\t\tauto hqNum = PainterHighQualityEnabler(p);\n'
+                '\t\t\t\t\tconst QRect badgeRect(pos.x() - 1, pos.y() - 1, st.size + 2, st.size + 2);\n'
+                '\t\t\t\t\tp.setPen(QPen(QColor(255, 255, 255, 215), 1.5));\n'
+                '\t\t\t\t\tp.setBrush(QColor(28, 126, 214, 245));\n'
+                '\t\t\t\t\tp.drawEllipse(badgeRect);\n'
+                '\t\t\t\t\tp.setPen(QPen(QColor(10, 35, 66, 140), 1.0));\n'
+                '\t\t\t\t\tp.setBrush(Qt::NoBrush);\n'
+                '\t\t\t\t\tp.drawEllipse(badgeRect.adjusted(2, 2, -2, -2));\n'
+                '\t\t\t\t\tQFont numFont = p.font();\n'
+                '\t\t\t\t\tnumFont.setPixelSize(sgSlot >= 100 ? 9 : (sgSlot >= 10 ? 10 : 12));\n'
+                '\t\t\t\t\tnumFont.setWeight(QFont::Bold);\n'
+                '\t\t\t\t\tp.setFont(numFont);\n'
+                '\t\t\t\t\tconst QString numTxt = QString::number(sgSlot);\n'
+                '\t\t\t\t\tp.setPen(QColor(10, 24, 48, 190));\n'
+                '\t\t\t\t\tp.drawText(badgeRect.translated(0, 1), Qt::AlignCenter, numTxt);\n'
+                '\t\t\t\t\tp.setPen(QColor(255, 255, 255, 255));\n'
+                '\t\t\t\t\tp.drawText(badgeRect, Qt::AlignCenter, numTxt);\n'
+                '\t\t\t\t\tp.restore();\n'
+                '\t\t\t\t}',
+                1,
+            )
+            hvm_badge_cpp.write_text(hbtxt, encoding='utf-8')
+            print('[OK] Wired carved selection-order badge into history_view_message.cpp')
 
     # 6. Telegram/SourceFiles/storage/file_upload.cpp — native Batch-of-8 32 MiB Fair-Share MTProto Upload Pipeline
     fu_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'storage' / 'file_upload.cpp'
@@ -928,8 +1265,11 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\t\t\tcontroller()->searchMessages(q, Dialogs::Key());\n'
             '\t\t\t\treturn;\n'
             '\t\t\t}\n'
-            '\t\t\tif (_inner) _inner->reapplyTsbSearchFilters();\n'
-            '\t\t\tapplySearchUpdate();\n'
+            '\t\t\tif (_inner) {\n'
+            '\t\t\t\t_inner->reapplyTsbSearchFilters();\n'
+            '\t\t\t} else {\n'
+            '\t\t\t\tapplySearchUpdate();\n'
+            '\t\t\t}\n'
             '\t\t});\n'
             '\t\t_tsbSearchFilterStrip->show();\n'
             '\t}\n'
@@ -990,7 +1330,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             dih_pub + '\npublic:\n\tvoid reapplyTsbSearchFilters();\nprivate:', 1)
         dihtxt = dihtxt.replace(
             dih_priv,
-            dih_priv + '\n\tstd::vector<not_null<HistoryItem*>> _tsbRawSearchMessages;\n\tbool _tsbLastSearchToPreview = false;\n\tKey _tsbLastSearchKey;\n\tbool _tsbLastSearchUniquePeers = false;', 1)
+            dih_priv + '\n\tstd::vector<FullMsgId> _tsbRawSearchMsgIds;\n\tbool _tsbLastSearchToPreview = false;\n\tKey _tsbLastSearchKey;\n\tbool _tsbLastSearchUniquePeers = false;', 1)
         di_h.write_text(dihtxt, encoding='utf-8')
         print('[OK] Added reapplyTsbSearchFilters() to dialogs_inner_widget.h')
 
@@ -1004,20 +1344,29 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         dictxt = dictxt.replace(di_inc, di_inc + '\n#include "data/data_document.h"\n#include "telestream/tsb_runtime.hpp"', 1)
         dictxt = dictxt.replace(
             di_clear,
-            di_clear + '\n\t_tsbRawSearchMessages.clear();', 1)
+            di_clear + '\n\t_tsbRawSearchMsgIds.clear();', 1)
         di_filter_code = (
             '\tauto &results = toPreview ? _previewResults : _searchResults;\n'
-            '\t// TSB_SEARCH_FILTER_ENFORCE: cache raw search items & enforce live Aa + All/Media/Text/Other filtering\n'
+            '\t// TSB_SEARCH_FILTER_ENFORCE: cache safe FullMsgId search items & enforce live Aa + All/Media/Text/Other filtering\n'
             '\t_tsbLastSearchToPreview = toPreview;\n'
             '\t_tsbLastSearchKey = key;\n'
             '\t_tsbLastSearchUniquePeers = uniquePeers;\n'
             '\tfor (const auto &rawItem : messages) {\n'
-            '\t\tif (std::find(_tsbRawSearchMessages.begin(), _tsbRawSearchMessages.end(), rawItem) == _tsbRawSearchMessages.end()) {\n'
-            '\t\t\t_tsbRawSearchMessages.push_back(rawItem);\n'
+            '\t\tconst auto fid = rawItem->fullId();\n'
+            '\t\tif (std::find(_tsbRawSearchMsgIds.begin(), _tsbRawSearchMsgIds.end(), fid) == _tsbRawSearchMsgIds.end()) {\n'
+            '\t\t\t_tsbRawSearchMsgIds.push_back(fid);\n'
             '\t\t}\n'
             '\t}\n'
             '\tconst auto tsbFilter = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
             '\tconst auto tsbQueryTrim = _searchState.query.trimmed();\n'
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+            '\t\t"INFO", "SEARCH",\n'
+            '\t\t"Search batch received: query=\'" + tsbQueryTrim.toUtf8().toStdString()\n'
+            '\t\t+ "\' incoming=" + std::to_string(messages.size())\n'
+            '\t\t+ " cachedIds=" + std::to_string(_tsbRawSearchMsgIds.size())\n'
+            '\t\t+ " type=" + tsbFilter.type_filter\n'
+            '\t\t+ " case=" + (tsbFilter.case_sensitive ? "Aa" : "any")\n'
+            '\t\t+ " scope=" + tsbFilter.scope_filter);\n'
             '\tfor (const auto &item : messages) {\n'
             '\t\tif (tsbFilter.type_filter == "Media") {\n'
             '\t\t\tconst auto m = item->media();\n'
@@ -1041,7 +1390,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         dictxt = dictxt.replace(di_loop, di_filter_code, 1)
         reapply_impl = (
             'void InnerWidget::reapplyTsbSearchFilters() {\n'
-            '\tif (_tsbRawSearchMessages.empty()) {\n'
+            '\tif (_tsbRawSearchMsgIds.empty()) {\n'
             '\t\treturn;\n'
             '\t}\n'
             '\tconst bool toPreview = _tsbLastSearchToPreview;\n'
@@ -1051,7 +1400,10 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\tresults.clear();\n'
             '\tconst auto tsbFilter = ::TeleStream::TeleStreamRuntime::instance().searchFilterState();\n'
             '\tconst auto tsbQueryTrim = _searchState.query.trimmed();\n'
-            '\tfor (const auto &item : _tsbRawSearchMessages) {\n'
+            '\tint skippedDeleted = 0;\n'
+            '\tfor (const auto &fid : _tsbRawSearchMsgIds) {\n'
+            '\t\tconst auto item = session().data().message(fid);\n'
+            '\t\tif (!item) { ++skippedDeleted; continue; }\n'
             '\t\tif (tsbFilter.type_filter == "Media") {\n'
             '\t\t\tconst auto m = item->media();\n'
             '\t\t\tif (!m || (!m->photo() && !m->document())) continue;\n'
@@ -1074,12 +1426,20 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             '\t\tif (toPreview || !uniquePeers || !hasHistoryInResults(history)) {\n'
             '\t\t\tconst auto index = int(results.size());\n'
             '\t\t\tconst auto repaint = toPreview\n'
-            '\t\t\t\t? Fn<void()>([=] { repaintPreviewResult(index); })\n'
-            '\t\t\t\t: [=] { repaintSearchResult(index); };\n'
+            '\t\t\t\t? Fn<void()>([=] { repaintSearchResult(index); })\n'
+            '\t\t\t\t: [=] { repaintPreviewResult(index); };\n'
             '\t\t\tresults.push_back(std::make_unique<FakeRow>(key, item, repaint));\n'
             '\t\t\ttrackResultsHistory(history);\n'
             '\t\t}\n'
             '\t}\n'
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+            '\t\t"INFO", "SEARCH",\n'
+            '\t\t"Reapplied search filters: query=\'" + tsbQueryTrim.toUtf8().toStdString()\n'
+            '\t\t+ "\' cached=" + std::to_string(_tsbRawSearchMsgIds.size())\n'
+            '\t\t+ " shown=" + std::to_string(results.size())\n'
+            '\t\t+ " skippedDeleted=" + std::to_string(skippedDeleted)\n'
+            '\t\t+ " type=" + tsbFilter.type_filter\n'
+            '\t\t+ " case=" + (tsbFilter.case_sensitive ? "Aa" : "any"));\n'
             '\tif (!toPreview) {\n'
             '\t\t_searchedCount = int(results.size());\n'
             '\t} else {\n'
@@ -1092,6 +1452,24 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         )
         assert 'void InnerWidget::peerSearchReceived(' in dictxt, 'Missing peerSearchReceived anchor'
         dictxt = dictxt.replace('void InnerWidget::peerSearchReceived(', reapply_impl, 1)
+        di_choose = '\t\t_chosenRow.fire_copy(chosen);'
+        if di_choose in dictxt and 'TSB_NAV_CHOOSE_ROW_DIAG' not in dictxt:
+            di_choose_diag = (
+                '\t\t// TSB_NAV_CHOOSE_ROW_DIAG: log every dialog/search row click for [NAV] diagnostics\n'
+                '\t\t{\n'
+                '\t\t\tconst auto navPeer = chosen.key.peer();\n'
+                '\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t"INFO", "NAV",\n'
+                '\t\t\t\t"Row clicked: peerId=" + std::to_string(navPeer ? navPeer->id.value : 0)\n'
+                '\t\t\t\t+ " peerName=\'" + (navPeer ? navPeer->name().toUtf8().toStdString() : std::string("null"))\n'
+                '\t\t\t\t+ "\' isChannel=" + ((navPeer && navPeer->isChannel()) ? "true" : "false")\n'
+                '\t\t\t\t+ " msgId=" + std::to_string(chosen.message.fullId.msg.bare)\n'
+                '\t\t\t\t+ " msgPeerId=" + std::to_string(chosen.message.fullId.peer.value)\n'
+                '\t\t\t\t+ " query=\'" + _searchState.query.trimmed().toUtf8().toStdString() + "\'");\n'
+                '\t\t}\n'
+                + di_choose
+            )
+            dictxt = dictxt.replace(di_choose, di_choose_diag, 1)
         di_cpp.write_text(dictxt, encoding='utf-8')
         print('[OK] Wired live Aa + All/Media/Text/Other search filtering & instant reapplyTsbSearchFilters into dialogs_inner_widget.cpp')
 
@@ -1452,6 +1830,404 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         print(f'[OK] Renamed {replaced_cnt} UI strings Telegram -> Somethinggram in lang.strings')
 
 
+def patch_v573_split_nic_and_diagnostics(tdesktop_dir: pathlib.Path) -> None:
+    """v5.7.3 (#112, #113, #114): Per-direction Split-NIC MTProto routing + [NAV]/[RPC] diagnostics."""
+    # 1. mtproto/session_private.cpp — True Per-Direction Split-NIC MTProto Routing (#112)
+    sp_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'mtproto' / 'session_private.cpp'
+    if sp_cpp.exists():
+        sptxt = sp_cpp.read_text(encoding='utf-8')
+        if 'TSB_SPLIT_NIC_MTPROTO_ROUTING' not in sptxt:
+            sp_inc = '#include "mtproto/session_private.h"'
+            sp_create = (
+                'AbstractConnection::Create(\n'
+                '\t\t\t_instance,\n'
+                '\t\t\tprotocol,\n'
+                '\t\t\tthread(),\n'
+                '\t\t\tprotocolSecret,\n'
+                '\t\t\t_options->proxy)'
+            )
+            assert sp_inc in sptxt and sp_create in sptxt, 'Missing AbstractConnection::Create anchor in mtproto/session_private.cpp'
+            if True:
+                sptxt = sptxt.replace(
+                    sp_inc,
+                    sp_inc + '\n#include "mtproto/facade.h"\n#include "telestream/tsb_runtime.hpp"',
+                    1)
+                replacement = (
+                    'AbstractConnection::Create(\n'
+                    '\t\t_instance,\n'
+                    '\t\tprotocol,\n'
+                    '\t\tthread(),\n'
+                    '\t\tprotocolSecret,\n'
+                    '\t\t[&]() -> MTP::ProxyData {\n'
+                    '\t\t\t// TSB_SPLIT_NIC_MTPROTO_ROUTING: route upload vs download DCs through dedicated Split-NIC SOCKS5 relays\n'
+                    '\t\t\tauto &rt = ::TeleStream::TeleStreamRuntime::instance();\n'
+                    '\t\t\tif (MTP::isUploadDcId(_shiftedDcId)) {\n'
+                    '\t\t\t\tif (const uint16_t upPort = rt.uploadAdapterProxyPort(); upPort != 0) {\n'
+                    '\t\t\t\t\tMTP::ProxyData p;\n'
+                    '\t\t\t\t\tp.type = MTP::ProxyData::Type::Socks5;\n'
+                    '\t\t\t\t\tp.host = u"127.0.0.1"_q;\n'
+                    '\t\t\t\t\tp.port = static_cast<uint32>(upPort);\n'
+                    '\t\t\t\t\trt.hub().log_module("INFO", "ADAPTER",\n'
+                    '\t\t\t\t\t\t"MTProto UPLOAD session shiftedDcId=" + std::to_string(_shiftedDcId)\n'
+                    '\t\t\t\t\t\t+ " -> 127.0.0.1:" + std::to_string(upPort) + " (" + rt.uploadAdapterName() + ")");\n'
+                    '\t\t\t\t\treturn p;\n'
+                    '\t\t\t\t}\n'
+                    '\t\t\t} else if (MTP::isDownloadDcId(_shiftedDcId) || MTP::isMediaClusterDcId(_shiftedDcId)) {\n'
+                    '\t\t\t\tif (const uint16_t dlPort = rt.downloadAdapterProxyPort(); dlPort != 0) {\n'
+                    '\t\t\t\t\tMTP::ProxyData p;\n'
+                    '\t\t\t\t\tp.type = MTP::ProxyData::Type::Socks5;\n'
+                    '\t\t\t\t\tp.host = u"127.0.0.1"_q;\n'
+                    '\t\t\t\t\tp.port = static_cast<uint32>(dlPort);\n'
+                    '\t\t\t\t\trt.hub().log_module("INFO", "ADAPTER",\n'
+                    '\t\t\t\t\t\t"MTProto DOWNLOAD session shiftedDcId=" + std::to_string(_shiftedDcId)\n'
+                    '\t\t\t\t\t\t+ " -> 127.0.0.1:" + std::to_string(dlPort) + " (" + rt.downloadAdapterName() + ")");\n'
+                    '\t\t\t\t\treturn p;\n'
+                    '\t\t\t\t}\n'
+                    '\t\t\t}\n'
+                    '\t\t\trt.hub().log_module("DEBUG", "ADAPTER",\n'
+                    '\t\t\t\t"MTProto GENERIC session shiftedDcId=" + std::to_string(_shiftedDcId)\n'
+                    '\t\t\t\t+ " -> proxy=" + _options->proxy.host.toUtf8().toStdString()\n'
+                    '\t\t\t\t+ ":" + std::to_string(_options->proxy.port));\n'
+                    '\t\t\treturn _options->proxy;\n'
+                    '\t\t}())'
+                )
+                sptxt = sptxt.replace(sp_create, replacement, 1)
+                sp_cpp.write_text(sptxt, encoding='utf-8')
+                print('[OK] Wired per-direction Split-NIC MTProto routing into mtproto/session_private.cpp')
+            else:
+                print('[WARN] Could not find AbstractConnection::Create anchor in mtproto/session_private.cpp')
+
+    # 2. history/history_widget.cpp — Fix #113 ("Message does not exist") + deep [NAV] diagnostics (#114)
+    hw_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'history_widget.cpp'
+    if hw_cpp.exists():
+        hwtxt = hw_cpp.read_text(encoding='utf-8')
+        if 'TSB_NAV_MSG_NOT_FOUND_FIX' not in hwtxt:
+            hw_inc = '#include "history/history_widget.h"'
+            hw_block = (
+                '\t\tconst auto item = getItemFromHistoryOrMigrated(_showAtMsgId);\n'
+                '\t\tconst auto itemTop = _list->itemTop(item);\n'
+                '\t\tif (itemTop < 0) {\n'
+                '\t\t\tif (_showAtMsgParams.silentMissingMessage) {\n'
+                '\t\t\t\tconst auto id = _showAtMsgId;\n'
+                '\t\t\t\tif (const auto view = closestLoadedView(id)) {\n'
+                '\t\t\t\t\treturn itemTopForHighlight(view);\n'
+                '\t\t\t\t}\n'
+                '\t\t\t} else {\n'
+                '\t\t\t\tcontroller()->showToast(\n'
+                '\t\t\t\t\ttr::lng_message_not_found(tr::now));\n'
+                '\t\t\t}\n'
+                '\t\t\tsetMsgId(ShowAtUnreadMsgId);\n'
+                '\t\t\treturn countInitialScrollTop();\n'
+                '\t\t}'
+            )
+            assert hw_inc in hwtxt and hw_block in hwtxt, 'Missing countInitialScrollTop anchor in history/history_widget.cpp'
+            if '#include "telestream/tsb_runtime.hpp"' not in hwtxt:
+                hwtxt = hwtxt.replace(hw_inc, hw_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
+            new_hw_block = (
+                '\t\t// TSB_NAV_MSG_NOT_FOUND_FIX: resolve grouped album leaders & closestLoadedView cleanly so searched messages never show false "Message does not exist"\n'
+                '\t\tconst auto item = getItemFromHistoryOrMigrated(_showAtMsgId);\n'
+                '\t\tconst auto itemTop = _list->itemTop(item);\n'
+                '\t\tif (itemTop < 0) {\n'
+                '\t\t\t// 1) Check if target item belongs to a grouped media album whose leader IS rendered in _list\n'
+                '\t\t\tif (item) {\n'
+                '\t\t\t\tif (const auto group = session().data().groups().find(item)) {\n'
+                '\t\t\t\t\tif (!group->items.empty()) {\n'
+                '\t\t\t\t\t\tconst auto leader = group->items.front();\n'
+                '\t\t\t\t\t\tif (const auto leaderView = leader->mainView()) {\n'
+                '\t\t\t\t\t\t\tif (_list->itemTop(leaderView) >= 0) {\n'
+                '\t\t\t\t\t\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t\t\t\t\t\t"INFO", "NAV",\n'
+                '\t\t\t\t\t\t\t\t\t"Resolved grouped message via album leader: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                '\t\t\t\t\t\t\t\t\t+ " targetMsgId=" + std::to_string(_showAtMsgId.bare)\n'
+                '\t\t\t\t\t\t\t\t\t+ " leaderMsgId=" + std::to_string(leader->id.bare));\n'
+                '\t\t\t\t\t\t\t\treturn itemTopForHighlight(leaderView);\n'
+                '\t\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t\t// 2) Always fall back to closestLoadedView in the loaded slice without firing spurious lng_message_not_found toast\n'
+                '\t\t\tif (const auto view = closestLoadedView(_showAtMsgId)) {\n'
+                '\t\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t\t"INFO", "NAV",\n'
+                '\t\t\t\t\t"Resolved missing itemTop via closestLoadedView: peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                '\t\t\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
+                '\t\t\t\t\t+ "\' targetMsgId=" + std::to_string(_showAtMsgId.bare)\n'
+                '\t\t\t\t\t+ " resolvedMsgId=" + std::to_string(view->data()->id.bare)\n'
+                '\t\t\t\t\t+ " itemInCache=" + (item ? "true" : "false"));\n'
+                '\t\t\t\treturn itemTopForHighlight(view);\n'
+                '\t\t\t}\n'
+                '\t\t\t// 3) Neither album leader nor loaded slice view exists: log full diagnostics & jump cleanly without broken toast\n'
+                '\t\t\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t"WARN", "NAV",\n'
+                '\t\t\t\t"Target message not rendered in slice (suppressed false toast): peerId=" + std::to_string(_peer ? _peer->id.value : 0)\n'
+                '\t\t\t\t+ " peerName=\'" + (_peer ? _peer->name().toUtf8().toStdString() : std::string("null"))\n'
+                '\t\t\t\t+ "\' isChannel=" + ((_peer && _peer->isChannel()) ? "true" : "false")\n'
+                '\t\t\t\t+ " hasMigrated=" + (_migrated ? "true" : "false")\n'
+                '\t\t\t\t+ " showAtMsgId=" + std::to_string(_showAtMsgId.bare)\n'
+                '\t\t\t\t+ " itemInCache=" + (item ? "true" : "false")\n'
+                '\t\t\t\t+ " blocks=" + std::to_string(_history ? _history->blocks.size() : 0));\n'
+                '\t\t\tsetMsgId(ShowAtUnreadMsgId);\n'
+                '\t\t\treturn countInitialScrollTop();\n'
+                '\t\t}'
+            )
+            hwtxt = hwtxt.replace(hw_block, new_hw_block, 1)
+            hw_cpp.write_text(hwtxt, encoding='utf-8')
+            print('[OK] Wired Fix #113 (group leader + closestLoadedView + [NAV] diagnostics) into history/history_widget.cpp')
+
+    # 3. mtproto/mtp_instance.cpp — [RPC] structured error diagnostics (#114)
+    mtp_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'mtproto' / 'mtp_instance.cpp'
+    if mtp_cpp.exists():
+        mtxt = mtp_cpp.read_text(encoding='utf-8')
+        if 'TSB_RPC_ERROR_DIAG' not in mtxt:
+            m_inc = '#include "mtproto/mtp_instance.h"'
+            m_log = '\tLOG(("RPC Error: request %1 got fail with code %2, error %3%4").arg('
+            assert m_inc in mtxt and m_log in mtxt, 'Missing RPC Error anchor in mtproto/mtp_instance.cpp'
+            if True:
+                if '#include "telestream/tsb_runtime.hpp"' not in mtxt:
+                    mtxt = mtxt.replace(m_inc, m_inc + '\n#include "telestream/tsb_runtime.hpp"', 1)
+                rpc_diag = (
+                    '\t// TSB_RPC_ERROR_DIAG: mirror structured RPC errors with DC & description to Somethinggram [RPC] log channel\n'
+                    '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                    '\t\t"WARN", "RPC",\n'
+                    '\t\t"RPC Error reqId=" + std::to_string(response.requestId)\n'
+                    '\t\t+ " dc=" + std::to_string(queryRequestByDc(response.requestId).value_or(0))\n'
+                    '\t\t+ " code=" + std::to_string(error.code())\n'
+                    '\t\t+ " type=" + error.type().toUtf8().toStdString()\n'
+                    '\t\t+ " desc=\'" + error.description().toUtf8().toStdString() + "\'"\n'
+                    '\t\t+ " hasFail=" + (onFail ? "true" : "false"));\n'
+                    + m_log
+                )
+                mtxt = mtxt.replace(m_log, rpc_diag, 1)
+                sc_anc = 'void Instance::Private::onStateChange(ShiftedDcId dcWithShift, int32 state) {'
+                if sc_anc in mtxt:
+                    mtxt = mtxt.replace(
+                        sc_anc,
+                        sc_anc + '\n\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("DEBUG", "MTPROTO", "DC state change shiftedDcId=" + std::to_string(dcWithShift) + " state=" + std::to_string(state));',
+                        1,
+                    )
+                mtp_cpp.write_text(mtxt, encoding='utf-8')
+                print('[OK] Wired [RPC] structured diagnostics into mtproto/mtp_instance.cpp')
+
+    # 4. history/view/history_view_message.cpp — allow RichPage tables to reflow to full width
+    #    when UnlimitedMessageWidth is active (scoped to Special Messages dock only)
+    hvm_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'history' / 'view' / 'history_view_message.cpp'
+    if hvm_cpp.exists():
+        htxt = hvm_cpp.read_text(encoding='utf-8')
+        if 'SG_RICHPAGE_UNLIMITED_WIDTH' not in htxt:
+            old_geom = (
+                '\taccumulate_min(contentWidth, maxWidth());\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));\n'
+                '\tif (mediaWidth < contentWidth) {\n'
+                '\t\tconst auto textualWidth = bubbleTextualWidth();\n'
+                '\t\tif (mediaWidth < textualWidth\n'
+                '\t\t\t&& (!media || !media->enforceBubbleWidth())) {\n'
+                '\t\t\taccumulate_min(contentWidth, textualWidth);\n'
+                '\t\t} else {\n'
+                '\t\t\tcontentWidth = mediaWidth;\n'
+                '\t\t}\n'
+                '\t} else if (!mediaDisplayed) {\n'
+                '\t\tconst auto appearing = Get<TextAppearing>();\n'
+                '\t\tconst auto use = (appearing && appearing->use)\n'
+                '\t\t\t? appearing->shownWidth\n'
+                '\t\t\t: textRealWidth();\n'
+                '\t\tif (use > 0) {\n'
+                '\t\t\tconst auto shrunk = std::max(\n'
+                '\t\t\t\tuse + st::msgPadding.left() + st::msgPadding.right(),\n'
+                '\t\t\t\tint(_nonTextMaxWidth));\n'
+                '\t\t\taccumulate_min(contentWidth, shrunk);\n'
+                '\t\t}\n'
+                '\t}'
+            )
+            new_geom = (
+                '\t// SG_RICHPAGE_UNLIMITED_WIDTH: honor full available width for RichPage bubbles when UnlimitedMessageWidth is active\n'
+                '\tconst auto sgUnlimited = (_bubbleWidthLimit == 0x3FFFFFF);\n'
+                '\tif (!sgUnlimited) {\n'
+                '\t\taccumulate_min(contentWidth, maxWidth());\n'
+                '\t}\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));\n'
+                '\tif (mediaWidth < contentWidth) {\n'
+                '\t\tconst auto textualWidth = bubbleTextualWidth();\n'
+                '\t\tif (mediaWidth < textualWidth\n'
+                '\t\t\t&& (!media || !media->enforceBubbleWidth())) {\n'
+                '\t\t\tif (!sgUnlimited) {\n'
+                '\t\t\t\taccumulate_min(contentWidth, textualWidth);\n'
+                '\t\t\t}\n'
+                '\t\t} else {\n'
+                '\t\t\tcontentWidth = mediaWidth;\n'
+                '\t\t}\n'
+                '\t} else if (!mediaDisplayed && !(sgUnlimited && hasRichPage())) {\n'
+                '\t\tconst auto appearing = Get<TextAppearing>();\n'
+                '\t\tconst auto use = (appearing && appearing->use)\n'
+                '\t\t\t? appearing->shownWidth\n'
+                '\t\t\t: textRealWidth();\n'
+                '\t\tif (use > 0) {\n'
+                '\t\t\tconst auto shrunk = std::max(\n'
+                '\t\t\t\tuse + st::msgPadding.left() + st::msgPadding.right(),\n'
+                '\t\t\t\tint(_nonTextMaxWidth));\n'
+                '\t\t\taccumulate_min(contentWidth, shrunk);\n'
+                '\t\t}\n'
+                '\t}'
+            )
+            old_resize = (
+                '\taccumulate_min(contentWidth, maxWidth());\n'
+                '\t_bubbleWidthLimit = (UnlimitedMessageWidth.value() && !mediaDisplayed)\n'
+                '\t\t? 0x3FFFFFF\n'
+                '\t\t: std::max({\n'
+                '\t\t\tst::msgMaxWidth,\n'
+                '\t\t\tmonospaceMaxWidth(),\n'
+                '\t\t\tmediaDisplayed ? media->bubbleWidthLimit() : 0,\n'
+                '\t\t});\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));'
+            )
+            new_resize = (
+                '\tconst auto sgUnlimited = (UnlimitedMessageWidth.value() && !mediaDisplayed);\n'
+                '\tif (!sgUnlimited) {\n'
+                '\t\taccumulate_min(contentWidth, maxWidth());\n'
+                '\t}\n'
+                '\t_bubbleWidthLimit = sgUnlimited\n'
+                '\t\t? 0x3FFFFFF\n'
+                '\t\t: std::max({\n'
+                '\t\t\tst::msgMaxWidth,\n'
+                '\t\t\tmonospaceMaxWidth(),\n'
+                '\t\t\tmediaDisplayed ? media->bubbleWidthLimit() : 0,\n'
+                '\t\t});\n'
+                '\taccumulate_min(contentWidth, int(_bubbleWidthLimit));'
+            )
+            old_probe = (
+                '\tif (!mediaDisplayed && bubble && hasVisibleText()) {\n'
+                '\t\tconst auto probeTextWidth = bubbleTextWidth(contentWidth);\n'
+                '\t\t[[maybe_unused]] const auto probe = textHeightFor(probeTextWidth);\n'
+                '\t\tif (hasRichPage() || !Get<TextAppearing>()) {'
+            )
+            new_probe = (
+                '\tif (!mediaDisplayed && bubble && hasVisibleText()) {\n'
+                '\t\tconst auto probeTextWidth = bubbleTextWidth(contentWidth);\n'
+                '\t\t[[maybe_unused]] const auto probe = textHeightFor(probeTextWidth);\n'
+                '\t\tif (!(sgUnlimited && hasRichPage()) && (hasRichPage() || !Get<TextAppearing>())) {'
+            )
+            assert old_geom in htxt and old_resize in htxt and old_probe in htxt, 'Missing RichPage width anchors in history_view_message.cpp'
+            htxt = htxt.replace(old_geom, new_geom, 1).replace(old_resize, new_resize, 1).replace(old_probe, new_probe, 1)
+            hvm_cpp.write_text(htxt, encoding='utf-8')
+            print('[OK] Wired SG_RICHPAGE_UNLIMITED_WIDTH reflow into history/view/history_view_message.cpp')
+
+
+    # 5. boxes/connection_box.cpp — Routed NIC System label + Upload/Download adapter selectors + Live Speed Graph (#112)
+    cb_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'boxes' / 'connection_box.cpp'
+    if cb_cpp.exists():
+        cbtxt = cb_cpp.read_text(encoding='utf-8')
+        if 'TSB_PROXIES_BOX_ROUTED_NIC' not in cbtxt:
+            cb_inc = '#include "boxes/connection_box.h"'
+            cb_radio = (
+                '\tinner->add(\n'
+                '\t\tobject_ptr<Ui::Radioenum<ProxyData::Settings>>(\n'
+                '\t\t\tinner,\n'
+                '\t\t\t_proxySettings,\n'
+                '\t\t\tProxyData::Settings::Enabled,\n'
+                '\t\t\ttr::lng_proxy_use_custom(tr::now)),\n'
+                '\t\tst::proxyUsePadding);'
+            )
+            cb_about = '\t_about = inner->add('
+            assert cb_inc in cbtxt and cb_radio in cbtxt and cb_about in cbtxt, 'Missing anchors in boxes/connection_box.cpp'
+            cbtxt = cbtxt.replace(
+                cb_inc,
+                cb_inc + '\n// [TSB_PROXIES_BOX_ROUTED_NIC]\n#include "settings/sections/settings_telestream.h"',
+                1,
+            )
+            cb_radio_new = (
+                '\tconst auto tsbRoutedRadio = inner->add(\n'
+                '\t\tobject_ptr<Ui::Radioenum<ProxyData::Settings>>(\n'
+                '\t\t\tinner,\n'
+                '\t\t\t_proxySettings,\n'
+                '\t\t\tProxyData::Settings::Enabled,\n'
+                '\t\t\tSettings::IsSomethinggramSplitNicActive()\n'
+                '\t\t\t\t? u"Use Routed NIC System (Split-NIC Active)"_q\n'
+                '\t\t\t\t: tr::lng_proxy_use_custom(tr::now)),\n'
+                '\t\tst::proxyUsePadding);'
+            )
+            cbtxt = cbtxt.replace(cb_radio, cb_radio_new, 1)
+            cb_about_new = (
+                '\tSettings::AddSomethinggramRoutedNicSection(inner, uiShow(), [=] {\n'
+                '\t\tif (tsbRoutedRadio) {\n'
+                '\t\t\ttsbRoutedRadio->setText(\n'
+                '\t\t\t\tSettings::IsSomethinggramSplitNicActive()\n'
+                '\t\t\t\t\t? u"Use Routed NIC System (Split-NIC Active)"_q\n'
+                '\t\t\t\t\t: tr::lng_proxy_use_custom(tr::now));\n'
+                '\t\t}\n'
+                '\t});\n'
+                + cb_about
+            )
+            cbtxt = cbtxt.replace(cb_about, cb_about_new, 1)
+            cb_dims = (
+                '\tinner->resizeToWidth(st::boxWideWidth);\n'
+                '\n'
+                '\tinner->heightValue(\n'
+                '\t) | rpl::map([=](int height) {\n'
+                '\t\treturn std::min(\n'
+                '\t\t\tstd::max(height, _about->y()\n'
+                '\t\t\t\t+ _about->height()\n'
+                '\t\t\t\t+ 3 * rowHeight()),\n'
+                '\t\t\tst::boxMaxListHeight);\n'
+                '\t}) | rpl::distinct_until_changed(\n'
+                '\t) | rpl::on_next([=](int height) {\n'
+                '\t\tsetDimensions(st::boxWideWidth, height);\n'
+                '\t}, inner->lifetime());'
+            )
+            assert cb_dims in cbtxt, 'Missing setDimensions anchor in boxes/connection_box.cpp'
+            cbtxt = cbtxt.replace(
+                cb_dims,
+                '\tSettings::SetupSomethinggramResizableProxiesBox(this, inner, _about, rowHeight(), [=](int w, int h) { setDimensions(w, h); });',
+                1,
+            )
+            cb_cpp.write_text(cbtxt, encoding='utf-8')
+            print('[OK] Wired Routed NIC System label, adapter selectors, live speed graph & resizable persistence into boxes/connection_box.cpp')
+
+    # 6. Telegram/SourceFiles/window/window_session_controller.cpp — Intercept upstream video playback into internal libmpv player (#108)
+    wsc_cpp = tdesktop_dir / 'Telegram' / 'SourceFiles' / 'window' / 'window_session_controller.cpp'
+    if wsc_cpp.exists():
+        wsctxt = wsc_cpp.read_text(encoding='utf-8')
+        if 'TSB_MPV_INTERCEPT' not in wsctxt:
+            wsc_inc = '#include "window/window_session_controller.h"'
+            wsc_anchor = '\t} else if (showInMediaView) {'
+            assert wsc_inc in wsctxt and wsc_anchor in wsctxt, 'Missing anchors in window/window_session_controller.cpp'
+            wsctxt = wsctxt.replace(
+                wsc_inc,
+                wsc_inc + '\n// [TSB_MPV_INTERCEPT]\n#include "settings/sections/sg_media_player_window.h"\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_runtime.hpp"',
+                1,
+            )
+            wsc_inject = (
+                wsc_anchor + '\n'
+                '\t\t// [TSB_MPV_INTERCEPT] Route videos to Somethinggram internal libmpv player when enabled\n'
+                '\t\tif (document->isVideoFile()\n'
+                '\t\t\t&& !document->isGifv()\n'
+                '\t\t\t&& !document->isVideoMessage()\n'
+                '\t\t\t&& !document->isTheme()\n'
+                '\t\t\t&& TeleStream::TeleStreamRuntime::instance().config().get_runtime().mpv_internal_player_enabled\n'
+                '\t\t\t&& Settings::SgMpvPlayer::probeLibraryAvailable()) {\n'
+                '\t\t\tconst auto localPath = document->filepath();\n'
+                '\t\t\tconst auto streamUrl = !localPath.isEmpty()\n'
+                '\t\t\t\t? localPath\n'
+                '\t\t\t\t: Settings::RegisterCloudStreamUrl(document, message.id);\n'
+                '\t\t\tif (!streamUrl.isEmpty()) {\n'
+                '\t\t\t\tconst auto histItem = session().data().message(message.id);\n'
+                '\t\t\t\tconst auto caption = histItem ? histItem->originalText().text.toUtf8().toStdString() : std::string();\n'
+                '\t\t\t\tconst auto cleanTitle = TeleStream::TeleStreamRuntime::sanitizePlaylistDisplayName(\n'
+                '\t\t\t\t\tcaption, document->filename().toUtf8().toStdString());\n'
+                '\t\t\t\tconst auto title = cleanTitle.empty()\n'
+                '\t\t\t\t\t? u"Telegram Video"_q\n'
+                '\t\t\t\t\t: QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));\n'
+                '\t\t\t\tTeleStream::TeleStreamRuntime::instance().hub().log_module(\n'
+                '\t\t\t\t\t"INFO", "MPV", "Intercepted video playback -> internal libmpv player: " + title.toUtf8().toStdString());\n'
+                '\t\t\t\tSettings::OpenMediaInInternalPlayer(streamUrl, title);\n'
+                '\t\t\t\tif (opened) { opened(); }\n'
+                '\t\t\t\treturn;\n'
+                '\t\t\t}\n'
+                '\t\t}'
+            )
+            wsctxt = wsctxt.replace(wsc_anchor, wsc_inject, 1)
+            wsc_cpp.write_text(wsctxt, encoding='utf-8')
+            print('[OK] Wired TSB_MPV_INTERCEPT into window/window_session_controller.cpp')
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--tdesktop', required=True, help='Path to cloned tdesktop directory')
@@ -1464,6 +2240,7 @@ def main() -> int:
     patch_msvc_hardening(td)
     stage_telestream_module(td)
     patch_tsb_native_hooks(td)
+    patch_v573_split_nic_and_diagnostics(td)
     patch_unified_logging_and_brand(td)
     return 0
 

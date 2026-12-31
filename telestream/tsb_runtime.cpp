@@ -359,9 +359,95 @@ std::string TeleStreamRuntime::redactUrlToken(const std::string& url) {
     return url.substr(0, pos + 6) + "<redacted>" + url.substr(end);
 }
 
+uint16_t TeleStreamRuntime::uploadAdapterProxyPort() const {
+    std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+    return upload_adapter_port_;
+}
+
+uint16_t TeleStreamRuntime::downloadAdapterProxyPort() const {
+    std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+    return download_adapter_port_;
+}
+
+std::string TeleStreamRuntime::uploadAdapterName() const {
+    std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+    return upload_adapter_name_;
+}
+
+std::string TeleStreamRuntime::downloadAdapterName() const {
+    std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+    return download_adapter_name_;
+}
+
+std::pair<int, int> TeleStreamRuntime::proxyPopupSize() const {
+    const auto rs = cfg_.get_runtime();
+    return { rs.proxy_popup_width, rs.proxy_popup_height };
+}
+
+void TeleStreamRuntime::setProxyPopupSize(int width, int height) {
+    auto rs = cfg_.get_runtime();
+    const int cw = (width > 0) ? std::clamp(width, 360, 1280) : 0;
+    const int ch = (height > 0) ? std::clamp(height, 420, 980) : 0;
+    if (rs.proxy_popup_width == cw && rs.proxy_popup_height == ch) return;
+    rs.proxy_popup_width = cw;
+    rs.proxy_popup_height = ch;
+    tsb::RuntimeSettings saved;
+    std::string err;
+    cfg_.save_runtime(rs, saved, err);
+    hub_.log_module("DEBUG", "UI", "Persisted Proxy Settings popup size: " + std::to_string(cw) + "x" + std::to_string(ch));
+}
+
+AdapterTelemetrySnapshot TeleStreamRuntime::adapterTelemetrySnapshot() const {
+    AdapterTelemetrySnapshot snap;
+    {
+        std::lock_guard<std::mutex> lk(proxy_cb_mu_);
+        snap.upload.adapter_name = upload_adapter_name_;
+        snap.download.adapter_name = download_adapter_name_;
+        snap.split_nic_active = (active_adapter_port_ != 0);
+    }
+    snap.upload.running = upload_proxy_.is_running();
+    snap.upload.port = upload_proxy_.port();
+    snap.upload.bytes_tx = upload_proxy_.bytes_tx();
+    snap.upload.bytes_rx = upload_proxy_.bytes_rx();
+    snap.upload.active_conns = upload_proxy_.active_connections();
+    snap.upload.routed_conns = upload_proxy_.routed_connections();
+    if (snap.upload.running) {
+        const auto ic = upload_proxy_.bound_interface();
+        snap.upload.bind_ip = ic.ipv4;
+        snap.upload.if_index = ic.if_index;
+        if (!ic.name.empty()) snap.upload.adapter_name = ic.name;
+    }
+
+    snap.download.running = download_proxy_.is_running();
+    snap.download.port = download_proxy_.port();
+    snap.download.bytes_tx = download_proxy_.bytes_tx();
+    snap.download.bytes_rx = download_proxy_.bytes_rx();
+    snap.download.active_conns = download_proxy_.active_connections();
+    snap.download.routed_conns = download_proxy_.routed_connections();
+    if (snap.download.running) {
+        const auto ic = download_proxy_.bound_interface();
+        snap.download.bind_ip = ic.ipv4;
+        snap.download.if_index = ic.if_index;
+        if (!ic.name.empty()) snap.download.adapter_name = ic.name;
+    }
+    return snap;
+}
+
 bool TeleStreamRuntime::applyNetworkRouting() {
     auto rs = cfg_.get_runtime();
     auto ifaces = tsb::scan_network_interfaces();
+    {
+        std::string summary;
+        for (size_t i = 0; i < ifaces.size(); ++i) {
+            if (i > 0) summary += "; ";
+            summary += ifaces[i].name + "[idx=" + std::to_string(ifaces[i].if_index)
+                + ",ip=" + (ifaces[i].ipv4.empty() ? "none" : ifaces[i].ipv4)
+                + "," + (ifaces[i].is_up ? "UP" : "DOWN") + "]";
+        }
+        hub_.log_module("INFO", "ADAPTER",
+            "Enumerated " + std::to_string(ifaces.size()) + " OS adapters (cfg up='"
+            + rs.net_iface_upload + "', dl='" + rs.net_iface_download + "'): " + summary);
+    }
     upload_proxy_.stop();
     download_proxy_.stop();
 
@@ -369,13 +455,38 @@ bool TeleStreamRuntime::applyNetworkRouting() {
     auto log_cb = [this](const std::string& lv, const std::string& msg) {
         hub_.log_module(lv, "ADAPTER", msg);
     };
+    auto make_trace_cb = [this](const std::string& role) {
+        return [this, role](const std::string& ev, const std::string& target, int64_t bytes,
+                            const std::string& adapter, const std::string& bind_ip,
+                            int64_t tx_b, int64_t rx_b, const std::string& detail) {
+            if (ev == "RELAY_CLOSE" || ev == "START" || ev == "STOP") {
+                hub_.log_module("INFO", "ADAPTER",
+                    "[" + role + "] " + ev + " target=" + target + " adapter='" + adapter
+                    + "' bind_ip=" + bind_ip + " tx=" + std::to_string(tx_b)
+                    + " rx=" + std::to_string(rx_b) + " total=" + std::to_string(bytes)
+                    + " detail=" + detail);
+            }
+        };
+    };
+
+    upload_proxy_.set_direction_tag("UPLOAD");
+    upload_proxy_.set_trace_callback(make_trace_cb("UPLOAD"));
+    download_proxy_.set_direction_tag("DOWNLOAD");
+    download_proxy_.set_trace_callback(make_trace_cb("DOWNLOAD"));
 
     std::string resolved_up;
     std::string resolved_dl;
+    uint16_t up_port = 0;
+    uint16_t dl_port = 0;
+    std::string up_name = "auto";
+    std::string dl_name = "auto";
+
     if (!rs.net_iface_upload.empty() && rs.net_iface_upload != "auto") {
         if (const auto* up = tsb::resolve_interface_for_direction(ifaces, rs.net_iface_upload)) {
             if (upload_proxy_.start(*up, log_cb)) {
-                resolved_up = up->name + " (" + up->ipv4 + ") -> 127.0.0.1:" + std::to_string(upload_proxy_.port());
+                up_port = upload_proxy_.port();
+                up_name = up->name;
+                resolved_up = up->name + " (if=" + std::to_string(up->if_index) + ", " + up->ipv4 + ") -> 127.0.0.1:" + std::to_string(up_port);
             } else {
                 ok = false;
                 hub_.log_module("WARN", "ADAPTER", "Failed to start Upload SOCKS5 relay for adapter: " + rs.net_iface_upload);
@@ -388,7 +499,9 @@ bool TeleStreamRuntime::applyNetworkRouting() {
     if (!rs.net_iface_download.empty() && rs.net_iface_download != "auto") {
         if (const auto* dl = tsb::resolve_interface_for_direction(ifaces, rs.net_iface_download)) {
             if (download_proxy_.start(*dl, log_cb)) {
-                resolved_dl = dl->name + " (" + dl->ipv4 + ") -> 127.0.0.1:" + std::to_string(download_proxy_.port());
+                dl_port = download_proxy_.port();
+                dl_name = dl->name;
+                resolved_dl = dl->name + " (if=" + std::to_string(dl->if_index) + ", " + dl->ipv4 + ") -> 127.0.0.1:" + std::to_string(dl_port);
             } else {
                 ok = false;
                 hub_.log_module("WARN", "ADAPTER", "Failed to start Download SOCKS5 relay for adapter: " + rs.net_iface_download);
@@ -401,12 +514,12 @@ bool TeleStreamRuntime::applyNetworkRouting() {
 
     uint16_t chosen_port = 0;
     std::string chosen_name = "auto";
-    if (download_proxy_.is_running()) {
-        chosen_port = download_proxy_.port();
-        chosen_name = rs.net_iface_download;
-    } else if (upload_proxy_.is_running()) {
-        chosen_port = upload_proxy_.port();
-        chosen_name = rs.net_iface_upload;
+    if (dl_port != 0) {
+        chosen_port = dl_port;
+        chosen_name = dl_name;
+    } else if (up_port != 0) {
+        chosen_port = up_port;
+        chosen_name = up_name;
     }
 
     ProxyApplyCallback cb_copy;
@@ -414,10 +527,16 @@ bool TeleStreamRuntime::applyNetworkRouting() {
         std::lock_guard<std::mutex> lk(proxy_cb_mu_);
         active_adapter_port_ = chosen_port;
         active_adapter_name_ = chosen_name;
+        upload_adapter_port_ = up_port;
+        upload_adapter_name_ = up_name;
+        download_adapter_port_ = dl_port;
+        download_adapter_name_ = dl_name;
         cb_copy = proxy_apply_cb_;
     }
-    if (chosen_port != 0) {
-        hub_.log_module("INFO", "ADAPTER", "Active Split-NIC MTProto SOCKS5 relay bound: 127.0.0.1:" + std::to_string(chosen_port) + " via " + chosen_name + " [up=" + (resolved_up.empty() ? "auto" : resolved_up) + ", dl=" + (resolved_dl.empty() ? "auto" : resolved_dl) + "]");
+    if (up_port != 0 || dl_port != 0) {
+        hub_.log_module("INFO", "ADAPTER",
+            "Split-NIC per-direction MTProto relays active [up=" + (resolved_up.empty() ? "auto" : resolved_up)
+            + ", dl=" + (resolved_dl.empty() ? "auto" : resolved_dl) + "]");
     } else {
         hub_.log_module("INFO", "ADAPTER", "Split-NIC routing set to System Default (auto) — no local SOCKS5 relay active.");
     }
@@ -1585,6 +1704,18 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             {"mtu_target_value", rs.mtu_target_value},
             {"stream_max_cache_seconds", rs.stream_max_cache_seconds},
             {"log_level", hub_.get_log_level()},
+            {"upload_nic", uploadAdapterName()},
+            {"upload_port", uploadProxyPort()},
+            {"upload_tx_bytes", upload_proxy_.bytes_tx()},
+            {"upload_rx_bytes", upload_proxy_.bytes_rx()},
+            {"upload_active_conns", upload_proxy_.active_connections()},
+            {"upload_routed_conns", upload_proxy_.routed_connections()},
+            {"download_nic", downloadAdapterName()},
+            {"download_port", downloadProxyPort()},
+            {"download_tx_bytes", download_proxy_.bytes_tx()},
+            {"download_rx_bytes", download_proxy_.bytes_rx()},
+            {"download_active_conns", download_proxy_.active_connections()},
+            {"download_routed_conns", download_proxy_.routed_connections()},
             {"logging_health", hub_.logging_health_json()}
         });
     } else if (target == "/api/feature-parity") {
@@ -1750,9 +1881,23 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
             const auto t_stream_start = std::chrono::steady_clock::now();
             uint64_t total_streamed_bytes = 0;
             if (is_cloud) {
+                auto isClientAlive = [cs]() -> bool {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(cs, &rfds);
+                    timeval tv{0, 0};
+                    int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+                    if (sel > 0 && FD_ISSET(cs, &rfds)) {
+                        char peekBuf[1];
+                        int pn = ::recv(cs, peekBuf, 1, MSG_PEEK);
+                        if (pn <= 0) return false; // client closed/aborted Range socket (e.g. rapid seek)
+                    }
+                    return true;
+                };
                 uint64_t cur = start;
                 uint64_t remaining = content_len;
                 while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
+                    if (!isClientAlive()) break;
                     size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, req_chunk_bytes));
                     std::string data = st.chunk_fetcher(cur, to_read);
                     if (data.empty()) break;
