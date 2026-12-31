@@ -80,6 +80,12 @@ public:
 	void reportAngleSwap();
 	void freeAngleRenderContext();
 	[[nodiscard]] bool isAngleRenderActive() const { return _renderCtx != nullptr; }
+	// v5.7.11 (#170): Universal Qt 6.12.1 D3D11/ANGLE-safe libmpv SW-render surface (vo=libmpv + hwdec=auto-copy)
+	bool initializeSoftwareRender(std::function<void()> onFrameUpdate);
+	bool renderSoftwareFrame(QImage &outImg, int widthPx, int heightPx);
+	[[nodiscard]] bool isSoftwareRenderActive() const { return _renderCtx != nullptr && _isSoftwareRender; }
+	bool setOptionLive(const QString &key, const QString &value);
+	void setColorControl(const QString &prop, int value);
 	// Legacy fallback if OpenGL context is unavailable.
 	bool initialize(quintptr windowId);
 	void shutdown();
@@ -252,6 +258,8 @@ private:
 	Api *_api = nullptr;
 	void *_handle = nullptr; // mpv_handle*
 	void *_renderCtx = nullptr; // mpv_render_context*
+	bool _isSoftwareRender = false;
+	std::atomic<bool> _loggedFirstFrame{ false };
 	std::function<void()> _onAngleFrameUpdate;
 	QString _libraryPath;
 	QString _lastError;

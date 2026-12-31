@@ -158,6 +158,10 @@ public:
 
     bool is_running() const { return running_.load() && port_.load() > 0; }
     uint16_t port() const { return port_.load(); }
+    void update_interface(const NetworkInterfaceInfo& iface) {
+        std::lock_guard<std::mutex> lk(mu_);
+        iface_ = iface;
+    }
     uint64_t routed_connections() const { return routed_conns_.load(); }
     uint64_t active_connections() const { return active_conns_.load(); }
     uint64_t bytes_tx() const { return bytes_tx_.load(); }
@@ -491,8 +495,67 @@ private:
         }
 
         // Explicitly bind outbound TCP socket to the chosen OS Network Adapter!
+        // v5.7.11 (#171): If bind fails (e.g. WSAEADDRNOTAVAIL 10049 after Phone USB Tethering DHCP/index flap),
+        // immediately re-enumerate OS adapters and retry binding on a fresh socket so traffic NEVER silently leaks to Wi-Fi!
         SocketBindDiagnostics bdiag{};
         bool bound = bind_outbound_socket_to_interface(rfd, &iface_copy, &bdiag);
+        if (!bound && !iface_copy.name.empty()) {
+            const int first_err = bdiag.os_err;
+            const auto all_ifaces = scan_network_interfaces();
+            NetworkInterfaceInfo refreshed;
+            bool found_fresh = false;
+            for (const auto& cand : all_ifaces) {
+                if (!cand.is_up || cand.ipv4.empty() || cand.is_loopback) continue;
+                if (cand.name == iface_copy.name || (!iface_copy.id.empty() && cand.id == iface_copy.id)) {
+                    refreshed = cand;
+                    found_fresh = true;
+                    break;
+                }
+            }
+            if (!found_fresh) {
+                std::string low_want = iface_copy.name;
+                std::transform(low_want.begin(), low_want.end(), low_want.begin(), ::tolower);
+                const bool want_usb = (low_want.find("usb") != std::string::npos || low_want.find("phone") != std::string::npos || low_want.find("rndis") != std::string::npos || low_want.find("tether") != std::string::npos);
+                if (want_usb) {
+                    for (const auto& cand : all_ifaces) {
+                        if (!cand.is_up || cand.ipv4.empty() || cand.is_loopback) continue;
+                        std::string ln = cand.name + " " + cand.description;
+                        std::transform(ln.begin(), ln.end(), ln.begin(), ::tolower);
+                        if (ln.find("usb") != std::string::npos || ln.find("rndis") != std::string::npos || ln.find("phone") != std::string::npos || ln.find("tether") != std::string::npos || ln.find("android") != std::string::npos) {
+                            refreshed = cand;
+                            found_fresh = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (found_fresh) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    iface_ = refreshed;
+                }
+                iface_copy = refreshed;
+                close_sock(rfd);
+                rfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (rfd != INVALID_SOCK) {
+                    int nodelay_re = 1;
+                    int big_buf_re = 4 * 1024 * 1024;
+                    setsockopt(rfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay_re), sizeof(nodelay_re));
+                    setsockopt(rfd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big_buf_re), sizeof(big_buf_re));
+                    setsockopt(rfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big_buf_re), sizeof(big_buf_re));
+                    bdiag = SocketBindDiagnostics{};
+                    bound = bind_outbound_socket_to_interface(rfd, &iface_copy, &bdiag);
+                }
+                if (log_cb) {
+                    log_cb(bound ? "INFO" : "WARN", "SOCKS5 ADAPTER_BIND_RETRY [" + dir_tag + "] adapter='" + iface_copy.name
+                           + "' first_err=" + std::to_string(first_err) + " refreshed_ip=" + iface_copy.ipv4
+                           + " refreshed_idx=" + std::to_string(iface_copy.if_index) + " retry_bound=" + (bound ? "true" : "false"));
+                }
+            } else if (log_cb) {
+                log_cb("WARN", "SOCKS5 ADAPTER_UNAVAILABLE [" + dir_tag + "] adapter='" + iface_copy.name
+                       + "' bind_os_err=" + std::to_string(first_err) + " — adapter offline during OS scan");
+            }
+        }
         const auto t_connect_start = std::chrono::steady_clock::now();
         const std::string bind_meta_pre = "dir=" + dir_tag
             + " if_index=" + std::to_string(bdiag.if_index)
@@ -554,7 +617,7 @@ private:
             if (recent_targets_.size() > 12) recent_targets_.erase(recent_targets_.begin());
         }
         if (log_cb) {
-            log_cb("INFO", "SOCKS5 CONNECT_OK [" + dir_tag + "] target=" + target_ep
+            log_cb(bound ? "INFO" : "WARN", std::string(bound ? "SOCKS5 CONNECT_OK [" : "SOCKS5 ADAPTER_BIND_FALLBACK [") + dir_tag + "] target=" + target_ep
                            + " adapter='" + iface_copy.name + "' bound=" + (bound ? "true" : "false")
                            + " " + bind_meta);
         }
@@ -581,6 +644,11 @@ private:
         pipe_one_way(rfd, cfd, &bytes_rx_, &conn_rx, &r2c_err);
         if (t1.joinable()) t1.join();
         --active_conns_;
+        const int r2c = r2c_err.load(std::memory_order_relaxed);
+        const int c2r = c2r_err.load(std::memory_order_relaxed);
+        if (r2c == 10053 || r2c == 10054 || r2c == 10060 || c2r == 10053 || c2r == 10054) {
+            maybe_refresh_interface_on_failure(r2c ? r2c : c2r, log_cb, dir_tag);
+        }
         if (trace_cb) {
             const auto dur_ms = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t_relay_start).count());

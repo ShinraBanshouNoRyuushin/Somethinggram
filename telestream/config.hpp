@@ -196,6 +196,18 @@ struct RuntimeSettings {
     int mpv_playlist_width = 300;                     // v5.7.9 (#156): Draggable playlist drawer width (160..640 px)
     int mpv_control_bar_height = 108;                 // v5.7.10 (#157): Draggable playback control bar height (min locked 108..168 px)
     std::map<std::string, std::string> mpv_custom_options; // v5.7.6: User-modified libmpv options (100% MPV option parity)
+    std::string mpv_playlist_readd_mode = "append";        // v5.7.11 (#173): "append" (MPC-HC/VLC duplicate append) | "move_to_end"
+    std::string mpv_after_playback = "do_nothing";         // v5.7.11 (#167): "do_nothing" | "play_next" | "exit"
+    std::string mpv_view_preset = "normal";                // v5.7.11 (#167): "minimal" | "compact" | "normal"
+    bool mpv_show_caption_menu = true;                     // v5.7.11 (#167): MPC-HC View -> Caption&Menu
+    bool mpv_show_seekbar = true;                          // v5.7.11 (#167): MPC-HC View -> Seek Bar
+    bool mpv_show_controls = true;                         // v5.7.11 (#167): MPC-HC View -> Controls
+    bool mpv_show_status_bar = true;                       // v5.7.11 (#167): MPC-HC View -> Status
+    int mpv_color_brightness = 0;                          // v5.7.11 (#167): -100..100
+    int mpv_color_contrast = 0;                            // v5.7.11 (#167): -100..100
+    int mpv_color_saturation = 0;                          // v5.7.11 (#167): -100..100
+    int mpv_color_gamma = 0;                               // v5.7.11 (#167): -100..100
+    int mpv_color_hue = 0;                                 // v5.7.11 (#167): -100..100
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
     std::string log_level = "TRACE"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
@@ -363,6 +375,18 @@ struct RuntimeSettings {
             {"mpv_playlist_width", mpv_playlist_width},
             {"mpv_control_bar_height", mpv_control_bar_height},
             {"mpv_custom_options", mpv_custom_options},
+            {"mpv_playlist_readd_mode", mpv_playlist_readd_mode},
+            {"mpv_after_playback", mpv_after_playback},
+            {"mpv_view_preset", mpv_view_preset},
+            {"mpv_show_caption_menu", mpv_show_caption_menu},
+            {"mpv_show_seekbar", mpv_show_seekbar},
+            {"mpv_show_controls", mpv_show_controls},
+            {"mpv_show_status_bar", mpv_show_status_bar},
+            {"mpv_color_brightness", mpv_color_brightness},
+            {"mpv_color_contrast", mpv_color_contrast},
+            {"mpv_color_saturation", mpv_color_saturation},
+            {"mpv_color_gamma", mpv_color_gamma},
+            {"mpv_color_hue", mpv_color_hue},
             {"mtu_target_value", mtu_target_value},
             {"mtu_check_interval_sec", mtu_check_interval_sec},
             {"log_level", log_level},
@@ -514,6 +538,30 @@ struct RuntimeSettings {
                 }
             }
         }
+        if (j.contains("mpv_playlist_readd_mode") && j["mpv_playlist_readd_mode"].is_string())
+            base.mpv_playlist_readd_mode = j["mpv_playlist_readd_mode"].get<std::string>();
+        if (j.contains("mpv_after_playback") && j["mpv_after_playback"].is_string())
+            base.mpv_after_playback = j["mpv_after_playback"].get<std::string>();
+        if (j.contains("mpv_view_preset") && j["mpv_view_preset"].is_string())
+            base.mpv_view_preset = j["mpv_view_preset"].get<std::string>();
+        if (j.contains("mpv_show_caption_menu") && j["mpv_show_caption_menu"].is_boolean())
+            base.mpv_show_caption_menu = j["mpv_show_caption_menu"].get<bool>();
+        if (j.contains("mpv_show_seekbar") && j["mpv_show_seekbar"].is_boolean())
+            base.mpv_show_seekbar = j["mpv_show_seekbar"].get<bool>();
+        if (j.contains("mpv_show_controls") && j["mpv_show_controls"].is_boolean())
+            base.mpv_show_controls = j["mpv_show_controls"].get<bool>();
+        if (j.contains("mpv_show_status_bar") && j["mpv_show_status_bar"].is_boolean())
+            base.mpv_show_status_bar = j["mpv_show_status_bar"].get<bool>();
+        if (j.contains("mpv_color_brightness") && j["mpv_color_brightness"].is_number())
+            base.mpv_color_brightness = std::clamp(j["mpv_color_brightness"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_contrast") && j["mpv_color_contrast"].is_number())
+            base.mpv_color_contrast = std::clamp(j["mpv_color_contrast"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_saturation") && j["mpv_color_saturation"].is_number())
+            base.mpv_color_saturation = std::clamp(j["mpv_color_saturation"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_gamma") && j["mpv_color_gamma"].is_number())
+            base.mpv_color_gamma = std::clamp(j["mpv_color_gamma"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_hue") && j["mpv_color_hue"].is_number())
+            base.mpv_color_hue = std::clamp(j["mpv_color_hue"].get<int>(), -100, 100);
         if (j.contains("mtu_target_value") && j["mtu_target_value"].is_number())
             base.mtu_target_value = std::clamp(j["mtu_target_value"].get<int>(), 576, 1500);
         if (j.contains("mtu_check_interval_sec") && j["mtu_check_interval_sec"].is_number())

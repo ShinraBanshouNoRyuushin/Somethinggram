@@ -1317,13 +1317,26 @@ void TeleStreamRuntime::mtuGuardLoop() {
         auto rs = cfg_.get_runtime();
         int sleep_sec = std::clamp(rs.mtu_check_interval_sec, 5, 600);
         if (rs.mtu_auto_fix_enabled && !rs.net_iface_download.empty() && rs.net_iface_download != "auto") {
-            auto r = tsb::check_and_apply_adapter_mtu(rs.net_iface_download, rs.mtu_target_value);
-            if (r.changed) {
-                hub_.log(r.ok ? "INFO" : "WARN", "MTU Guard: " + r.detail);
-                warned_admin = false;
-            } else if (r.needs_admin && !warned_admin) {
-                hub_.log("WARN", "MTU Guard: " + r.detail + " (further identical warnings suppressed)");
-                warned_admin = true;
+            // v5.7.11 (#171): Never run netsh MTU reset mid-session while active download sockets are streaming
+            // (netsh resets Windows TCP/IP subinterface state and drops DC5 500ms later).
+            const bool has_active_dl = (download_proxy_.active_connections() > 0);
+            if (!has_active_dl) {
+                auto r = tsb::check_and_apply_adapter_mtu(rs.net_iface_download, rs.mtu_target_value);
+                if (r.changed) {
+                    hub_.log_module(r.ok ? "INFO" : "WARN", "MTU_GUARD", r.detail);
+                    warned_admin = false;
+                    // Immediately refresh Split-NIC proxy adapter IP/if_index after any MTU update
+                    auto fresh = tsb::scan_network_interfaces();
+                    for (const auto& cand : fresh) {
+                        if (cand.name == rs.net_iface_download && cand.is_up && !cand.ipv4.empty()) {
+                            download_proxy_.update_interface(cand);
+                            break;
+                        }
+                    }
+                } else if (r.needs_admin && !warned_admin) {
+                    hub_.log_module("WARN", "MTU_GUARD", r.detail + " (further identical warnings suppressed)");
+                    warned_admin = true;
+                }
             }
         }
         for (int i = 0; i < sleep_sec * 2 && !stop_workers_.load(std::memory_order_relaxed); ++i) {

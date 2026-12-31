@@ -547,6 +547,206 @@ void SgMpvPlayer::reportAngleSwap() {
 	}
 }
 
+bool SgMpvPlayer::initializeSoftwareRender(std::function<void()> onFrameUpdate) {
+	if (_initialized.load() && _renderCtx != nullptr) {
+		if (onFrameUpdate) {
+			_onAngleFrameUpdate = std::move(onFrameUpdate);
+		}
+		return true;
+	}
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV_DEEP", "initializeSoftwareRender() starting (Qt 6.12.1 D3D11/ANGLE-safe vo=libmpv SW-render)");
+	if (!loadLibrary()) {
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"ERROR", "MPV_DEEP", "loadLibrary() failed: " + _lastError.toUtf8().toStdString());
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV_DEEP", "Loaded libmpv DLL: " + _libraryPath.toUtf8().toStdString());
+	if (!_api->render_context_create || !_api->render_context_render || !_api->render_context_free) {
+		_lastError = u"libmpv-2.dll is missing mpv_render_context symbols."_q;
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"ERROR", "MPV_DEEP", _lastError.toUtf8().toStdString());
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	auto *ctx = _api->create();
+	if (!ctx) {
+		_lastError = u"mpv_create() returned null."_q;
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module("ERROR", "MPV_DEEP", "mpv_create() returned null");
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	_handle = ctx;
+	const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+	setOptionStr("vo", "libmpv");
+	const QByteArray hwChoice = (rs.mpv_hwdec == "no" || rs.mpv_hwdec == "none")
+		? QByteArray("no")
+		: QByteArray("auto-copy");
+	setOptionStr("hwdec", hwChoice.constData());
+	setOptionStr("hwdec-codecs", "all");
+	setOptionStr("keep-open", _autoAdvance ? "yes" : "always");
+	setOptionStr("idle", "yes");
+	setOptionStr("osc", "no");
+	setOptionStr("osd-level", "1");
+	setOptionStr("osd-bar", "no");
+	setOptionStr("osd-duration", "1600");
+	setOptionStr("input-default-bindings", "no");
+	setOptionStr("input-vo-keyboard", "no");
+	setOptionStr("input-cursor", "no");
+	setOptionStr("cursor-autohide", "no");
+	setOptionStr("volume-max", "200");
+	setOptionStr("cache", "yes");
+	setOptionStr("demuxer-max-bytes", "134217728");
+	setOptionStr("demuxer-max-back-bytes", "67108864");
+	setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+	setOptionStr("sub-auto", "fuzzy");
+	setOptionStr("slang", "en,eng,ja,jpn");
+	setOptionStr("alang", "ja,jpn,en,eng");
+	setOptionStr("audio-file-auto", "fuzzy");
+	setOptionStr("tone-mapping", _hdrToneMap ? "auto" : "clip");
+	setOptionStr("demuxer-seekable-cache", "yes");
+	setOptionStr("cache-pause-initial", "no");
+	setOptionStr("demuxer-readahead-secs", "15");
+	setOptionStr("hr-seek", _fastSeekKeyframes ? "default" : "yes");
+	setOptionStr("hr-seek-framedrop", "yes");
+	setOptionStr("save-position-on-quit", "no");
+	setOptionStr("network-timeout", "30");
+	if (rs.mpv_color_brightness != 0) setOptionStr("brightness", std::to_string(rs.mpv_color_brightness).c_str());
+	if (rs.mpv_color_contrast != 0) setOptionStr("contrast", std::to_string(rs.mpv_color_contrast).c_str());
+	if (rs.mpv_color_saturation != 0) setOptionStr("saturation", std::to_string(rs.mpv_color_saturation).c_str());
+	if (rs.mpv_color_gamma != 0) setOptionStr("gamma", std::to_string(rs.mpv_color_gamma).c_str());
+	if (rs.mpv_color_hue != 0) setOptionStr("hue", std::to_string(rs.mpv_color_hue).c_str());
+	for (const auto &[k, v] : rs.mpv_custom_options) {
+		if (!k.empty() && k != "vo" && k != "wid") {
+			setOptionStr(k.c_str(), v.c_str());
+		}
+	}
+	if (_api->request_log_messages) {
+		_api->request_log_messages(ctx, "warn");
+	}
+	const int initRc = _api->initialize(ctx);
+	if (initRc < 0) {
+		const char *err = _api->error_string(initRc);
+		_lastError = u"mpv_initialize(SW) failed: %1"_q.arg(QString::fromUtf8(err ? err : "unknown"));
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module("ERROR", "MPV_DEEP", _lastError.toUtf8().toStdString());
+		_api->terminate_destroy(ctx);
+		_handle = nullptr;
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+
+	MpvRenderParam params[] = {
+		{ kMpvRenderParamApiType, const_cast<char*>("sw") },
+		{ kMpvRenderParamInvalid, nullptr },
+	};
+	mpv_render_context *rctx = nullptr;
+	const int rrc = _api->render_context_create(&rctx, ctx, params);
+	if (rrc < 0 || !rctx) {
+		const char *err = _api->error_string(rrc);
+		_lastError = u"mpv_render_context_create(SW) failed: %1"_q.arg(QString::fromUtf8(err ? err : "unknown"));
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module("ERROR", "MPV_DEEP", _lastError.toUtf8().toStdString());
+		_api->terminate_destroy(ctx);
+		_handle = nullptr;
+		Q_EMIT errorOccurred(_lastError);
+		return false;
+	}
+	_renderCtx = rctx;
+	_isSoftwareRender = true;
+	_loggedFirstFrame.store(false);
+	_onAngleFrameUpdate = std::move(onFrameUpdate);
+	if (_api->render_context_set_update_callback) {
+		_api->render_context_set_update_callback(
+			rctx,
+			[](void *cbCtx) {
+				auto *self = static_cast<SgMpvPlayer*>(cbCtx);
+				if (self && self->_onAngleFrameUpdate) {
+					self->_onAngleFrameUpdate();
+				}
+			},
+			this);
+	}
+
+	_api->observe_property(ctx, kObsTimePos, "time-pos", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsDuration, "duration", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsPause, "pause", kMpvFormatFlag);
+	_api->observe_property(ctx, kObsVolume, "volume", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsMute, "mute", kMpvFormatFlag);
+	_api->observe_property(ctx, kObsSpeed, "speed", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsMediaTitle, "media-title", kMpvFormatString);
+	_api->observe_property(ctx, kObsTrackListCount, "track-list/count", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPlaylistCount, "playlist-count", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPlaylistPos, "playlist-pos", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPausedForCache, "paused-for-cache", kMpvFormatFlag);
+	_api->observe_property(ctx, kObsAudioDelay, "audio-delay", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsSubDelay, "sub-delay", kMpvFormatDouble);
+	_api->observe_property(ctx, kObsVideoParamsW, "video-params/w", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsChapterListCount, "chapter-list/count", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsPath, "path", kMpvFormatString);
+	_api->observe_property(ctx, kObsChapter, "chapter", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsAid, "aid", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsSid, "sid", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsVid, "vid", kMpvFormatInt64);
+	_api->observe_property(ctx, kObsCacheTime, "demuxer-cache-time", kMpvFormatDouble);
+
+	_initialized.store(true);
+	startEventThread();
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "MPV_DEEP", "Initialized libmpv SW-render surface (vo=libmpv, api=sw, hwdec=" + std::string(hwChoice.constData()) + ") — ready for playback!");
+	return true;
+}
+
+bool SgMpvPlayer::renderSoftwareFrame(QImage &outImg, int widthPx, int heightPx) {
+	if (!_renderCtx || !_isSoftwareRender || !_api || !_api->render_context_render || widthPx <= 0 || heightPx <= 0) {
+		return false;
+	}
+	if (_api->render_context_update) {
+		_api->render_context_update(static_cast<mpv_render_context*>(_renderCtx));
+	}
+	const int w = std::clamp(widthPx, 2, 3840);
+	const int h = std::clamp(heightPx, 2, 2160);
+	if (outImg.width() != w || outImg.height() != h || outImg.format() != QImage::Format_RGB32) {
+		outImg = QImage(w, h, QImage::Format_RGB32);
+		outImg.fill(Qt::black);
+	}
+	int swSize[2] = { w, h };
+	size_t swStride = static_cast<size_t>(outImg.bytesPerLine());
+	const char *swFmt = "bgr0";
+	MpvRenderParam params[] = {
+		{ kMpvRenderParamSwSize, swSize },
+		{ kMpvRenderParamSwFormat, const_cast<char*>(swFmt) },
+		{ kMpvRenderParamSwStride, &swStride },
+		{ kMpvRenderParamSwPointer, outImg.bits() },
+		{ kMpvRenderParamInvalid, nullptr },
+	};
+	const int rc = _api->render_context_render(static_cast<mpv_render_context*>(_renderCtx), params);
+	if (rc == 0 && !_loggedFirstFrame.exchange(true)) {
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"INFO", "MPV_DEEP", "First video frame rendered cleanly (" + std::to_string(w) + "x" + std::to_string(h) + " bgr0)");
+	}
+	return rc == 0;
+}
+
+bool SgMpvPlayer::setOptionLive(const QString &key, const QString &value) {
+	const QByteArray k = key.trimmed().toUtf8();
+	const QByteArray v = value.trimmed().toUtf8();
+	if (k.isEmpty()) return false;
+	bool ok = true;
+	if (_handle && _api && _api->set_property_string) {
+		const int rc = _api->set_property_string(static_cast<mpv_handle*>(_handle), k.constData(), v.constData());
+		ok = (rc >= 0);
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			ok ? "INFO" : "WARN", "MPV_DEEP",
+			"setOptionLive(" + std::string(k.constData()) + "=" + std::string(v.constData()) + ") rc=" + std::to_string(rc));
+	}
+	return ok;
+}
+
+void SgMpvPlayer::setColorControl(const QString &prop, int value) {
+	setOptionLive(prop, QString::number(std::clamp(value, -100, 100)));
+}
+
 bool SgMpvPlayer::initialize(quintptr windowId) {
 	if (_initialized.load()) {
 		return true;
@@ -1066,7 +1266,13 @@ void SgMpvPlayer::openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, i
 		+ " items, start=" + std::to_string(idx) + ")");
 
 	if (!_initialized.load()) {
-		return;
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"WARN", "MPV_DEEP", "openPlaylistEntries() called before init — auto-initializing SW render now!");
+		if (!initializeSoftwareRender(_onAngleFrameUpdate)) {
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"ERROR", "MPV_DEEP", "Auto-init failed in openPlaylistEntries() — cannot play!");
+			return;
+		}
 	}
 	_loadingPlaylistBatch.store(true);
 	_pendingResumeSec = _rememberPosition ? loadResumePosition(_playlist[idx].url) : 0.0;
@@ -2263,8 +2469,14 @@ void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries)
 		openPlaylistEntries(entries, 0);
 		return;
 	}
-	int movedDuplicates = 0;
+	if (!_initialized.load()) {
+		initializeSoftwareRender(_onAngleFrameUpdate);
+	}
+	const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+	const bool moveMode = (rs.mpv_playlist_readd_mode == "move_to_end");
+	const int beforeCount = int(_playlist.size());
 	int addedFresh = 0;
+	int readdedDup = 0;
 	for (const auto &rawItem : entries) {
 		const QString cleanUrl = rawItem.url.trimmed();
 		if (cleanUrl.isEmpty()) {
@@ -2277,7 +2489,6 @@ void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries)
 		item.playing = false;
 		rememberSanitizedTitle(item.url, item.title);
 
-		// v5.7.10 (#164): Deterministic duplicate re-add placement.
 		int existingIdx = -1;
 		for (int i = 0; i < _playlist.size(); ++i) {
 			if (_playlist[i].url == cleanUrl) {
@@ -2285,8 +2496,11 @@ void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries)
 				break;
 			}
 		}
-		if (existingIdx >= 0) {
-			const int targetIdx = _playlist.size() - 1;
+
+		// v5.7.11 (#173): Default "append" mode (MPC-HC/VLC standard) ALWAYS appends the re-added item
+		// at the exact tail position where the user added it (so re-adding an already-present item NEVER silently no-ops!).
+		if (existingIdx >= 0 && moveMode) {
+			const int targetIdx = int(_playlist.size()) - 1;
 			if (existingIdx != targetIdx) {
 				const auto existingItem = _playlist.takeAt(existingIdx);
 				_playlist.append(existingItem);
@@ -2299,25 +2513,27 @@ void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries)
 					commandAsync({ u"playlist-move"_q, QString::number(existingIdx), QString::number(_playlist.size()) });
 				}
 			}
-			++movedDuplicates;
-			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-				"INFO", "PLAYLIST_DEDUP",
-				"Re-added existing item relocated from idx=" + std::to_string(existingIdx)
-				+ " to target idx=" + std::to_string(_playlist.size() - 1)
-				+ " title=" + item.title.toUtf8().toStdString());
+			++readdedDup;
 		} else {
 			_playlist.append(item);
 			if (_initialized.load()) {
 				commandAsync({ u"loadfile"_q, item.url, u"append"_q });
 			}
-			++addedFresh;
+			if (existingIdx >= 0) {
+				++readdedDup;
+			} else {
+				++addedFresh;
+			}
 		}
 	}
 	Q_EMIT playlistChanged(_playlist, _playlistPos);
 	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-		"INFO", "MPV", "Appended " + std::to_string(addedFresh)
-		+ " fresh + " + std::to_string(movedDuplicates)
-		+ " relocated duplicate item(s) (total=" + std::to_string(_playlist.size()) + ")");
+		"INFO", "PLAYLIST_ADD",
+		"Appended batch mode=" + rs.mpv_playlist_readd_mode
+		+ " before=" + std::to_string(beforeCount)
+		+ " fresh=" + std::to_string(addedFresh)
+		+ " readded_dup=" + std::to_string(readdedDup)
+		+ " after=" + std::to_string(_playlist.size()));
 }
 
 // v5.7.10 (#160): Persistent background libmpv SW-render thumbnail engine.
