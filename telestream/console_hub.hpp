@@ -652,10 +652,102 @@ private:
 
     static LONG WINAPI win32_unhandled_exception_filter(EXCEPTION_POINTERS* ep) {
         if (auto* hub = active_crash_hub_.load(std::memory_order_acquire)) {
-            char buf[128]{};
             unsigned long code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
-            std::snprintf(buf, sizeof(buf), "Unhandled Win32 SEH exception 0x%08lX — flushing transactions and logs.", code);
+            void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+            char modName[MAX_PATH] = "unknown";
+            uintptr_t modOffset = 0;
+            if (addr) {
+                HMODULE hMod = nullptr;
+                if (::GetModuleHandleExA(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        reinterpret_cast<LPCSTR>(addr), &hMod) && hMod) {
+                    ::GetModuleFileNameA(hMod, modName, MAX_PATH);
+                    modOffset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hMod);
+                }
+            }
+            char buf[512]{};
+            std::snprintf(
+                buf, sizeof(buf),
+                "Unhandled Win32 SEH exception 0x%08lX at %p (%s+0x%llX) — capturing stack & minidump.",
+                code, addr, modName, static_cast<unsigned long long>(modOffset));
             hub->log_module("FATAL", "CRASH_GUARD", buf);
+
+            // Capture raw stack frames via RtlCaptureStackBackTrace (zero external link deps)
+            void* frames[32]{};
+            USHORT frameCount = ::CaptureStackBackTrace(0, 32, frames, nullptr);
+
+            // Dynamic DbgHelp load for symbolized stack trace + MiniDumpWriteDump (.dmp)
+            HMODULE hDbg = ::LoadLibraryW(L"dbghelp.dll");
+            using SymInitializeFn = BOOL(WINAPI*)(HANDLE, PCSTR, BOOL);
+            using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, void*);
+            using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, UINT, void*, void*, void*);
+            auto pSymInit = hDbg ? reinterpret_cast<SymInitializeFn>(::GetProcAddress(hDbg, "SymInitialize")) : nullptr;
+            auto pSymFromAddr = hDbg ? reinterpret_cast<SymFromAddrFn>(::GetProcAddress(hDbg, "SymFromAddr")) : nullptr;
+            auto pMiniDump = hDbg ? reinterpret_cast<MiniDumpWriteDumpFn>(::GetProcAddress(hDbg, "MiniDumpWriteDump")) : nullptr;
+            HANDLE hProc = ::GetCurrentProcess();
+            bool symReady = (pSymInit && pSymFromAddr && pSymInit(hProc, nullptr, TRUE));
+
+            struct SgSymbolInfo {
+                ULONG SizeOfStruct;
+                ULONG TypeIndex;
+                ULONG64 Reserved[2];
+                ULONG Index;
+                ULONG Size;
+                ULONG64 ModBase;
+                ULONG Flags;
+                ULONG64 Value;
+                ULONG64 Address;
+                ULONG Register;
+                ULONG Scope;
+                ULONG Tag;
+                ULONG NameLen;
+                ULONG MaxNameLen;
+                CHAR Name[256];
+            };
+
+            std::ostringstream stackOss;
+            stackOss << "SEH Backtrace (" << frameCount << " frames):";
+            for (USHORT i = 0; i < frameCount; ++i) {
+                char fbuf[384]{};
+                if (symReady) {
+                    SgSymbolInfo si{};
+                    si.SizeOfStruct = offsetof(SgSymbolInfo, Name) + 1;
+                    si.MaxNameLen = 255;
+                    DWORD64 disp = 0;
+                    if (pSymFromAddr(hProc, reinterpret_cast<DWORD64>(frames[i]), &disp, &si)) {
+                        std::snprintf(fbuf, sizeof(fbuf), " #%02u %s+0x%llX [%p]",
+                            static_cast<unsigned>(i), si.Name, static_cast<unsigned long long>(disp), frames[i]);
+                        stackOss << fbuf;
+                        continue;
+                    }
+                }
+                std::snprintf(fbuf, sizeof(fbuf), " #%02u [%p]", static_cast<unsigned>(i), frames[i]);
+                stackOss << fbuf;
+            }
+            hub->log_module("FATAL", "CRASH_GUARD", stackOss.str());
+
+            if (pMiniDump && ep) {
+                struct SgMiniDumpExceptionInfo {
+                    DWORD ThreadId;
+                    EXCEPTION_POINTERS* ExceptionPointers;
+                    BOOL ClientPointers;
+                };
+                std::string dmpPath = hub->log_dir_ + "/somethinggram_crash_" + make_tsb_log_stamp() + ".dmp";
+                HANDLE hFile = ::CreateFileA(dmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hFile != INVALID_HANDLE_VALUE) {
+                    SgMiniDumpExceptionInfo mei{};
+                    mei.ThreadId = ::GetCurrentThreadId();
+                    mei.ExceptionPointers = ep;
+                    mei.ClientPointers = FALSE;
+                    BOOL ok = pMiniDump(hProc, ::GetCurrentProcessId(), hFile, 0 /* MiniDumpNormal */, &mei, nullptr, nullptr);
+                    ::CloseHandle(hFile);
+                    hub->log_module(ok ? "INFO" : "WARN", "CRASH_GUARD",
+                        ok ? ("Crash minidump written: " + dmpPath) : ("MiniDumpWriteDump failed for: " + dmpPath));
+                }
+            }
+            if (hDbg) {
+                ::FreeLibrary(hDbg);
+            }
             if (hub->crash_cb_) {
                 try { hub->crash_cb_(); } catch (...) {}
             }
