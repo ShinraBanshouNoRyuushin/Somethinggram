@@ -110,3 +110,4 @@
   1. `sg_media_player_window.cpp(214): error C2039: 'handleVideoPointerMove': is not a member of 'Settings::SgMediaPlayerWindow'`
   2. `sg_media_player_window.cpp(249): error C2660: 'Settings::SgMediaPlayerWindow::handleVideoWheel': function does not take 1 arguments`
 - **Fix Applied:** Wired `SgAngleVideoViewport::mouseMoveEvent` to `_owner->handleVideoMouseMove(_owner->mapFromGlobal(e->globalPosition().toPoint()))` and `SgAngleVideoViewport::wheelEvent` to `_owner->handleVideoWheel(e->angleDelta().y(), shiftHeld, ctrlHeld)`.
+| 53094455703 | `fb6e358` | Step #14 Fast Build (`tsb_runtime.cpp.obj`) | `tsb_runtime.cpp(1915,1925,1943): error C2110: '+': cannot add two pointers` / `C2660` (`uint64_t sid` added directly to `const char*` literal in `HTTP_RANGE` `hub_.log_module` calls; `1019/1024` sccache hits, all other TUs passed) | Wrapped `sid` in `std::to_string(sid)` across all 3 `HTTP_RANGE` `log_module` calls in `telestream/tsb_runtime.cpp` |

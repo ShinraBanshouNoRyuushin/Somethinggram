@@ -1912,7 +1912,7 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                 uint64_t remaining = content_len;
                 const char* stop_reason = "eof";
                 hub_.log_module("INFO", "HTTP_RANGE",
-                    "open sid=" + sid + " range=" + std::to_string(start) + "-" + std::to_string(end)
+                    "open sid=" + std::to_string(sid) + " range=" + std::to_string(start) + "-" + std::to_string(end)
                     + "/" + std::to_string(total_size) + " chunk_kb=" + std::to_string(rs_stream.stream_chunk_size_kb)
                     + " prefetch=" + std::to_string(rs_stream.stream_prefetch_chunks));
                 while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
@@ -1922,7 +1922,7 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                     if (data.empty()) {
                         stop_reason = "fetcher_empty";
                         hub_.log_module("WARN", "HTTP_RANGE",
-                            "abort_empty sid=" + sid + " offset=" + std::to_string(cur)
+                            "abort_empty sid=" + std::to_string(sid) + " offset=" + std::to_string(cur)
                             + " sent=" + std::to_string(total_streamed_bytes)
                             + " remaining=" + std::to_string(remaining));
                         break;
@@ -1940,7 +1940,7 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                     remaining -= std::min<uint64_t>(remaining, data.size());
                 }
                 hub_.log_module("INFO", "HTTP_RANGE",
-                    "close sid=" + sid + " start=" + std::to_string(start)
+                    "close sid=" + std::to_string(sid) + " start=" + std::to_string(start)
                     + " sent=" + std::to_string(total_streamed_bytes)
                     + " reason=" + std::string(stop_reason));
             } else {
