@@ -67,6 +67,7 @@ Fixes & Features (v5.7.10-tdesktop-7.5.3):
 #include <vector>
 
 namespace Settings {
+void NotifyInternalPlayerPlaylistCount(int count);
 namespace {
 
 QString FormatTime(double sec) {
@@ -2245,8 +2246,7 @@ void SgMediaPlayerWindow::connectPlayerEvents() {
 		if (_playlistDrawer) {
 			_playlistDrawer->setItems(_cachedItems, _cachedCurrentIndex);
 		}
-		extern void NotifyInternalPlayerPlaylistCount(int count);
-		NotifyInternalPlayerPlaylistCount(int(_cachedItems.size()));
+		Settings::NotifyInternalPlayerPlaylistCount(int(_cachedItems.size()));
 	});
 	QObject::connect(_player, &SgMpvPlayer::idleFlushed, this, [this](const QString &reason) {
 		const QString idleMsg = (reason == u"playlist_last_item_deleted"_q || reason == u"playlist_cleared"_q)
