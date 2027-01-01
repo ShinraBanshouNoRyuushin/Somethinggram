@@ -429,9 +429,11 @@ bool SgMpvPlayer::initializeAngleGl(
 	setOptionStr("cursor-autohide", "no");
 	setOptionStr("volume-max", "200");
 	setOptionStr("cache", "yes");
-	setOptionStr("demuxer-max-bytes", "134217728");
-	setOptionStr("demuxer-max-back-bytes", "67108864");
-	setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+	setOptionStr("demuxer-max-bytes", "268435456");
+	setOptionStr("demuxer-max-back-bytes", "134217728");
+	setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5");
+	setOptionStr("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5");
+	setOptionStr("force-seekable", "yes");
 	setOptionStr("sub-auto", "fuzzy");
 	setOptionStr("slang", "en,eng,ja,jpn");
 	setOptionStr("alang", "ja,jpn,en,eng");
@@ -439,7 +441,7 @@ bool SgMpvPlayer::initializeAngleGl(
 	setOptionStr("tone-mapping", _hdrToneMap ? "auto" : "clip");
 	setOptionStr("demuxer-seekable-cache", "yes");
 	setOptionStr("cache-pause-initial", "no");
-	setOptionStr("demuxer-readahead-secs", "15");
+	setOptionStr("demuxer-readahead-secs", "60");
 	setOptionStr("hr-seek", _fastSeekKeyframes ? "default" : "yes");
 	setOptionStr("hr-seek-framedrop", "yes");
 	setOptionStr("save-position-on-quit", "no");
@@ -598,9 +600,11 @@ bool SgMpvPlayer::initializeSoftwareRender(std::function<void()> onFrameUpdate) 
 	setOptionStr("cursor-autohide", "no");
 	setOptionStr("volume-max", "200");
 	setOptionStr("cache", "yes");
-	setOptionStr("demuxer-max-bytes", "134217728");
-	setOptionStr("demuxer-max-back-bytes", "67108864");
-	setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+	setOptionStr("demuxer-max-bytes", "268435456");
+	setOptionStr("demuxer-max-back-bytes", "134217728");
+	setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5");
+	setOptionStr("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5");
+	setOptionStr("force-seekable", "yes");
 	setOptionStr("sub-auto", "fuzzy");
 	setOptionStr("slang", "en,eng,ja,jpn");
 	setOptionStr("alang", "ja,jpn,en,eng");
@@ -608,7 +612,7 @@ bool SgMpvPlayer::initializeSoftwareRender(std::function<void()> onFrameUpdate) 
 	setOptionStr("tone-mapping", _hdrToneMap ? "auto" : "clip");
 	setOptionStr("demuxer-seekable-cache", "yes");
 	setOptionStr("cache-pause-initial", "no");
-	setOptionStr("demuxer-readahead-secs", "15");
+	setOptionStr("demuxer-readahead-secs", "60");
 	setOptionStr("hr-seek", _fastSeekKeyframes ? "default" : "yes");
 	setOptionStr("hr-seek-framedrop", "yes");
 	setOptionStr("save-position-on-quit", "no");
@@ -799,9 +803,11 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 		setOptionStr("cursor-autohide", "no");
 		setOptionStr("volume-max", "200");
 		setOptionStr("cache", "yes");
-		setOptionStr("demuxer-max-bytes", "134217728");
-		setOptionStr("demuxer-max-back-bytes", "67108864");
-		setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+		setOptionStr("demuxer-max-bytes", "268435456");
+		setOptionStr("demuxer-max-back-bytes", "134217728");
+		setOptionStr("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5");
+		setOptionStr("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5");
+		setOptionStr("force-seekable", "yes");
 		setOptionStr("sub-auto", "fuzzy");
 		setOptionStr("slang", "en,eng,ja,jpn");
 		setOptionStr("alang", "ja,jpn,en,eng");
@@ -810,7 +816,7 @@ bool SgMpvPlayer::initialize(quintptr windowId) {
 		setOptionStr("target-colorspace-hint", _hdrToneMap ? "yes" : "no");
 		setOptionStr("demuxer-seekable-cache", "yes");
 		setOptionStr("cache-pause-initial", "no");
-		setOptionStr("demuxer-readahead-secs", "15");
+		setOptionStr("demuxer-readahead-secs", "60");
 		setOptionStr("d3d11-exclusive-fs", (rs.mpv_fullscreen_mode == "exclusive") ? "yes" : "no");
 		setOptionStr("hr-seek", _fastSeekKeyframes ? "default" : "yes");
 		setOptionStr("hr-seek-framedrop", "yes");
@@ -2461,12 +2467,37 @@ void SgMpvPlayer::applyCustomMpvOptions(const std::map<std::string, std::string>
 }
 
 
-void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries) {
+void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool autoPlayIfEmpty) {
 	if (entries.isEmpty()) {
 		return;
 	}
-	if (_playlist.isEmpty()) {
+	const bool wasEmpty = _playlist.isEmpty();
+	if (wasEmpty && autoPlayIfEmpty) {
 		openPlaylistEntries(entries, 0);
+		return;
+	}
+	if (wasEmpty && !autoPlayIfEmpty) {
+		// v5.7.12: Queue directly into playlist without auto-playing or spawning mpv yet
+		for (const auto &rawItem : entries) {
+			const QString cleanUrl = rawItem.url.trimmed();
+			if (cleanUrl.isEmpty()) continue;
+			MpvPlaylistItem item = rawItem;
+			item.url = cleanUrl;
+			item.title = sanitizeDisplayTitle(rawItem.title, cleanUrl);
+			item.current = false;
+			item.playing = false;
+			rememberSanitizedTitle(item.url, item.title);
+			_playlist.append(item);
+			if (_initialized.load()) {
+				setPropertyBool("pause", true);
+				commandAsync({ u"loadfile"_q, item.url, u"append"_q });
+			}
+		}
+		savePersistentPlaylist();
+		Q_EMIT playlistChanged(_playlist, _playlistPos);
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"INFO", "PLAYLIST_ADD",
+			"queued_without_autoplay count=" + std::to_string(_playlist.size()));
 		return;
 	}
 	if (!_initialized.load()) {

@@ -20,6 +20,7 @@ Fixes & Features (v5.7.10-tdesktop-7.5.3):
   - #166: 100% native Telegram ANGLE + 4x MSAA + lib_ui glossy player foundation.
 */
 #include "settings/sections/sg_media_player_window.h"
+#include "rpl/variable.h"
 
 #include "base/call_delayed.h"
 #include "base/qt/qt_common_adapters.h"
@@ -217,6 +218,23 @@ protected:
 	}
 
 	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() == Qt::LeftButton && _owner) {
+			setFocus(Qt::MouseFocusReason);
+			const auto mods = e->modifiers();
+			if (mods.testFlag(Qt::ShiftModifier) || mods.testFlag(Qt::ControlModifier)) {
+				const double delta = (e->position().x() < width() * 0.5) ? -10.0 : 10.0;
+				_owner->handleVideoSeekClick(delta);
+			} else {
+				_owner->handleVideoSingleClick();
+			}
+			e->accept();
+			return;
+		}
+		if (e->button() == Qt::MiddleButton && _owner) {
+			_owner->handleVideoMiddleClick();
+			e->accept();
+			return;
+		}
 		if (e->button() == Qt::RightButton && _owner) {
 			_owner->handleVideoContextMenu(e->globalPosition().toPoint());
 			e->accept();
@@ -237,7 +255,7 @@ protected:
 
 	void mouseDoubleClickEvent(QMouseEvent *e) override {
 		if (e->button() == Qt::LeftButton && _owner) {
-			_owner->handleVideoDoubleClick();
+			_owner->handleVideoDoubleClickAt(e->position().toPoint(), width());
 			e->accept();
 			return;
 		}
@@ -1921,7 +1939,11 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 	_telemetryTimer.callEach(800);
 
 	_singleClickTimer.setCallback([=] {
-		if (_player) _player->togglePause();
+		if (_player) {
+			_player->togglePause();
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "PLAYER_CLICK", "single_left_click -> togglePause");
+		}
 	});
 
 	_thumbDebounceTimer.setCallback([=] {
@@ -2080,6 +2102,8 @@ void SgMediaPlayerWindow::connectPlayerEvents() {
 		if (_playlistDrawer) {
 			_playlistDrawer->setItems(_cachedItems, _cachedCurrentIndex);
 		}
+		extern void NotifyInternalPlayerPlaylistCount(int count);
+		NotifyInternalPlayerPlaylistCount(int(_cachedItems.size()));
 	});
 	QObject::connect(_player, &SgMpvPlayer::errorOccurred, this, [this](const QString &err) {
 		if (_videoViewport) _videoViewport->setStatusMessage(err);
@@ -2295,34 +2319,42 @@ void SgMediaPlayerWindow::restoreFullscreenCursor() {
 }
 
 void SgMediaPlayerWindow::bringToForegroundClean(const char *reason) {
-	// v5.7.11 (#172): Clean Win32 AttachThreadInput + SetForegroundWindow (zero TOPMOST flicker!)
-	// plus a single 60ms post-menu-close foreground guard so Telegram's closing popup menu never steals focus back.
+	// v5.7.12: Flicker-free Win32 foreground activation + same-PID 50ms/180ms post-popup guards.
+	// Avoids redundant raise()/BringWindowToTop() when already foreground (eliminates ANGLE/DWM flicker)
+	// while reclaiming focus after Telegram popup-menu teardown returns focus to MainWindow.
 	const bool wasVisible = isVisible();
 	if (isMinimized()) {
 		showNormal();
 	} else if (!wasVisible) {
 		show();
 	}
-	raise();
-	activateWindow();
-	auto activateWin32Once = [this](const char *phase, const char *why) {
+	auto activateWin32Once = [this](const char *phase, const char *why, bool onlyIfSamePid) {
 #ifdef Q_OS_WIN
 		HWND hwnd = reinterpret_cast<HWND>(winId());
 		if (!hwnd) return;
 		HWND beforeFg = ::GetForegroundWindow();
+		DWORD fgPid = 0;
+		DWORD fgTid = beforeFg ? ::GetWindowThreadProcessId(beforeFg, &fgPid) : 0;
+		const DWORD myPid = ::GetCurrentProcessId();
+		const bool samePid = (fgPid == myPid);
 		if (beforeFg == hwnd) {
 			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-				"INFO", "FOCUS", std::string(phase) + " reason=" + (why ? why : "unknown") + " already_fg=1");
+				"INFO", "FOCUS_HWND",
+				std::string(phase) + " reason=" + (why ? why : "unknown") + " already_fg=1");
 			return;
 		}
-		DWORD fgTid = beforeFg ? ::GetWindowThreadProcessId(beforeFg, nullptr) : 0;
-		DWORD myTid = ::GetCurrentThreadId();
+		if (onlyIfSamePid && beforeFg != nullptr && !samePid) {
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "FOCUS_HWND",
+				std::string(phase) + " reason=" + (why ? why : "unknown") + " skipped_external_app=1");
+			return;
+		}
+		const DWORD myTid = ::GetCurrentThreadId();
 		bool attached = false;
 		if (fgTid != 0 && fgTid != myTid) {
 			attached = (::AttachThreadInput(fgTid, myTid, TRUE) != FALSE);
 		}
 		::AllowSetForegroundWindow(ASFW_ANY);
-		::BringWindowToTop(hwnd);
 		::SetForegroundWindow(hwnd);
 		::SetFocus(hwnd);
 		if (attached) {
@@ -2330,21 +2362,32 @@ void SgMediaPlayerWindow::bringToForegroundClean(const char *reason) {
 		}
 		HWND afterFg = ::GetForegroundWindow();
 		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
-			"INFO", "FOCUS",
+			"INFO", "FOCUS_HWND",
 			std::string(phase) + " reason=" + (why ? why : "unknown")
+			+ " same_pid=" + std::string(samePid ? "1" : "0")
 			+ " ok=" + std::string(afterFg == hwnd ? "1" : "0"));
 #else
+		raise();
+		activateWindow();
 		(void)phase;
 		(void)why;
+		(void)onlyIfSamePid;
 #endif
 	};
-	activateWin32Once("immediate", reason);
-	const QByteArray reasonCopy = reason ? QByteArray(reason) : QByteArray("unknown");
-	base::call_delayed(60, this, [this, activateWin32Once, reasonCopy] {
+	activateWin32Once("immediate", reason, false);
+	_pendingFocusReason = reason ? QByteArray(reason) : QByteArray("unknown");
+	_focusGuard50Timer.setCallback([this, activateWin32Once] {
 		if (isVisible() && !isMinimized()) {
-			activateWin32Once("post_popup_guard_60ms", reasonCopy.constData());
+			activateWin32Once("post_popup_guard_50ms", _pendingFocusReason.constData(), true);
 		}
 	});
+	_focusGuard180Timer.setCallback([this, activateWin32Once] {
+		if (isVisible() && !isMinimized()) {
+			activateWin32Once("post_popup_guard_180ms", _pendingFocusReason.constData(), true);
+		}
+	});
+	_focusGuard50Timer.callOnce(50);
+	_focusGuard180Timer.callOnce(180);
 }
 
 void SgMediaPlayerWindow::openSingleUrl(const QString &url, const QString &title) {
@@ -2372,16 +2415,28 @@ void SgMediaPlayerWindow::openPlaylistEntries(const QVector<MpvPlaylistItem> &en
 	}
 }
 
-void SgMediaPlayerWindow::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool showDrawer) {
-	// Issue #162: Immediately focus player & update ONLY the playlist without theme teardown or flicker!
-	if (showDrawer && !_playlistVisible && !_isCustomFullscreen) {
+void SgMediaPlayerWindow::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool showDrawer, bool autoPlayIfEmpty) {
+	const bool wasOpen = isVisible();
+	if (wasOpen && showDrawer && !_playlistVisible && !_isCustomFullscreen) {
 		_playlistVisible = true;
 		layoutChildren();
 	}
 	if (_player) {
-		_player->appendPlaylistEntries(entries);
+		_player->appendPlaylistEntries(entries, autoPlayIfEmpty);
 	}
-	bringToForegroundClean("append_playlist");
+	// v5.7.12: If player is ALREADY open, immediately focus cleanly without flicker;
+	// if closed and queueing without auto-play, keep player hidden so user can queue multiple files.
+	if (wasOpen || autoPlayIfEmpty) {
+		bringToForegroundClean("append_playlist");
+	}
+}
+
+void SgMediaPlayerWindow::openOrFocusPlayer() {
+	if (!_playlistVisible && !_cachedItems.isEmpty() && !_isCustomFullscreen) {
+		_playlistVisible = true;
+		layoutChildren();
+	}
+	bringToForegroundClean("floating_launcher");
 }
 
 bool SgMediaPlayerWindow::hasPlaylistItems() const {
@@ -2444,8 +2499,38 @@ void SgMediaPlayerWindow::handleVideoDoubleClick() {
 	toggleFullscreenMode();
 }
 
+void SgMediaPlayerWindow::handleVideoDoubleClickAt(const QPoint &localPos, int viewportWidth) {
+	_singleClickTimer.cancel();
+	if (_player && viewportWidth > 0) {
+		const double ratio = double(localPos.x()) / double(viewportWidth);
+		if (ratio < 0.20) {
+			handleVideoSeekClick(-10.0);
+			return;
+		} else if (ratio > 0.80) {
+			handleVideoSeekClick(10.0);
+			return;
+		}
+	}
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYER_CLICK", "double_left_click -> toggleFullscreen");
+	toggleFullscreenMode();
+}
+
+void SgMediaPlayerWindow::handleVideoSeekClick(double deltaSec) {
+	_singleClickTimer.cancel();
+	if (!_player) return;
+	_player->seekRelative(deltaSec);
+	_player->showOsdMessage(deltaSec >= 0.0 ? QString("+%1s").arg(int(deltaSec)) : QString("%1s").arg(int(deltaSec)), 900);
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYER_CLICK", "seek_click delta=" + std::to_string(int(deltaSec)) + "s");
+}
+
 void SgMediaPlayerWindow::handleVideoMiddleClick() {
-	if (_player) _player->togglePause();
+	if (_player) {
+		_player->togglePause();
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"INFO", "PLAYER_CLICK", "middle_click -> togglePause");
+	}
 }
 
 void SgMediaPlayerWindow::handleVideoWheel(int delta, bool shiftHeld, bool ctrlHeld) {
@@ -2774,12 +2859,39 @@ void OpenPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries
 	SgMediaPlayerWindow::instance()->openPlaylistEntries(entries, startIndex, label, true);
 }
 
+namespace {
+rpl::variable<int> &GlobalPlaylistCountVar() {
+	static rpl::variable<int> s_count(0);
+	return s_count;
+}
+} // namespace
+
+void NotifyInternalPlayerPlaylistCount(int count) {
+	GlobalPlaylistCountVar() = std::max(0, count);
+}
+
 void AppendPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries) {
-	SgMediaPlayerWindow::instance()->appendPlaylistEntries(entries, true);
+	SgMediaPlayerWindow::instance()->appendPlaylistEntries(entries, true, false);
+}
+
+void OpenOrFocusInternalPlayer() {
+	SgMediaPlayerWindow::instance()->openOrFocusPlayer();
 }
 
 bool HasInternalPlayerPlaylist() {
 	return SgMediaPlayerWindow::instance()->hasPlaylistItems();
+}
+
+bool IsInternalPlayerVisible() {
+	return SgMediaPlayerWindow::instance()->isVisible();
+}
+
+int InternalPlayerPlaylistCount() {
+	return GlobalPlaylistCountVar().current();
+}
+
+rpl::producer<int> InternalPlayerPlaylistCountValue() {
+	return GlobalPlaylistCountVar().value();
 }
 
 } // namespace Settings

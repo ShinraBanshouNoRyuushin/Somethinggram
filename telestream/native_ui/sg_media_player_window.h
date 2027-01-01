@@ -3,6 +3,7 @@
 #include "base/timer.h"
 #include "base/unique_qptr.h"
 #include "rpl/lifetime.h"
+#include "rpl/producer.h"
 #include "settings/sections/sg_mpv_player.h"
 #include "ui/rp_widget.h"
 
@@ -37,8 +38,10 @@ public:
 	void openSingleUrl(const QString &url, const QString &title = QString());
 	void openPlaylistUrl(const QString &playlistUrlOrLocalPath, const QString &label = QString(), bool showDrawer = true);
 	void openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex = 0, const QString &label = QString(), bool showDrawer = true);
-	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool showDrawer = true);
+	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool showDrawer = true, bool autoPlayIfEmpty = false);
+	void openOrFocusPlayer();
 	[[nodiscard]] bool hasPlaylistItems() const;
+	[[nodiscard]] int playlistCount() const { return int(_cachedItems.size()); }
 
 	void setPlaylistDrawerVisible(bool visible);
 	[[nodiscard]] bool isPlaylistDrawerVisible() const;
@@ -51,6 +54,8 @@ public:
 	// Video viewport interaction entry points (composited directly via ANGLE QOpenGLWidget).
 	void handleVideoSingleClick();
 	void handleVideoDoubleClick();
+	void handleVideoDoubleClickAt(const QPoint &localPos, int viewportWidth);
+	void handleVideoSeekClick(double deltaSec);
 	void handleVideoContextMenu(const QPoint &globalPos);
 	void handleVideoMiddleClick();
 	void handleVideoWheel(int delta, bool shiftHeld, bool ctrlHeld);
@@ -136,6 +141,9 @@ private:
 	base::Timer _telemetryTimer;
 	base::Timer _singleClickTimer;
 	base::Timer _thumbDebounceTimer;
+	base::Timer _focusGuard50Timer;
+	base::Timer _focusGuard180Timer;
+	QByteArray _pendingFocusReason;
 	double _pendingThumbSec = -1.0;
 	QPoint _pendingThumbGlobalPos;
 	uint64_t _thumbReqGen = 0;
@@ -150,6 +158,10 @@ void OpenMediaInInternalPlayer(const QString &url, const QString &title = QStrin
 void OpenPlaylistInInternalPlayer(const QString &playlistUrlOrLocalPath, const QString &label = QString());
 void OpenPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries, int startIndex = 0, const QString &label = QString());
 void AppendPlaylistEntriesInInternalPlayer(const QVector<MpvPlaylistItem> &entries);
+void OpenOrFocusInternalPlayer();
 [[nodiscard]] bool HasInternalPlayerPlaylist();
+[[nodiscard]] bool IsInternalPlayerVisible();
+[[nodiscard]] int InternalPlayerPlaylistCount();
+[[nodiscard]] rpl::producer<int> InternalPlayerPlaylistCountValue();
 
 } // namespace Settings

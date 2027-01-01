@@ -564,8 +564,31 @@ private:
             + " bind_os_err=" + std::to_string(bdiag.os_err) + "(" + sock_err_name(bdiag.os_err) + ")"
             + " local=" + (bdiag.local_ip.empty() ? iface_copy.ipv4 : bdiag.local_ip) + ":" + std::to_string(bdiag.local_port);
 
+        int keepalive = 1;
+        setsockopt(rfd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
         int conn_err = 0;
-        if (!connect_with_timeout(rfd, dest4, 8000, conn_err)) {
+        bool connected = connect_with_timeout(rfd, dest4, 5000, conn_err);
+        if (!connected) {
+            // v5.7.12: Fast 1-time retry on transient mobile/USB tethering blip with fresh socket + interface check
+            maybe_refresh_interface_on_failure(conn_err, log_cb, dir_tag);
+            close_sock(rfd);
+            rfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (rfd != kInvalidSock) {
+                int nodelay_r = 1;
+                int big_buf_r = 4 * 1024 * 1024;
+                int ka_r = 1;
+                setsockopt(rfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay_r), sizeof(nodelay_r));
+                setsockopt(rfd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big_buf_r), sizeof(big_buf_r));
+                setsockopt(rfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big_buf_r), sizeof(big_buf_r));
+                setsockopt(rfd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&ka_r), sizeof(ka_r));
+                { std::lock_guard<std::mutex> lk(mu_); iface_copy = iface_; }
+                bdiag = SocketBindDiagnostics{};
+                bound = bind_outbound_socket_to_interface(rfd, &iface_copy, &bdiag);
+                conn_err = 0;
+                connected = connect_with_timeout(rfd, dest4, 5000, conn_err);
+            }
+        }
+        if (!connected) {
             maybe_refresh_interface_on_failure(conn_err, log_cb, dir_tag);
             const auto connect_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t_connect_start).count();

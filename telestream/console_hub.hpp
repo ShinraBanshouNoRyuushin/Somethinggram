@@ -413,7 +413,17 @@ public:
     // Lock-fast, non-blocking async log: NEVER calls synchronous fflush() on UI/MTProto threads!
     void log_module(const std::string& level, const std::string& module, const std::string& msg) {
         const int rank = level_rank(level);
-        if (rank < min_level_rank_.load(std::memory_order_relaxed)) return;
+        const int min_rank = min_level_rank_.load(std::memory_order_relaxed);
+        if (rank < min_rank) return;
+        // v5.7.12: Suppress per-packet MTProto/DEBUG spam from default logs unless TRACE is explicitly active
+        if (min_rank > 0 && rank <= 1) {
+            if (module == "MTPROTO" && rank == 0) return;
+            if (module == "DEBUG" && (
+                msg.find("Download (") != std::string::npos ||
+                msg.find("RPC Info:") != std::string::npos ||
+                msg.find("Message Info:") != std::string::npos ||
+                msg.find("Session Info:") != std::string::npos)) return;
+        }
 
         std::string ts = iso_now_ms();
         std::string tid = current_tid_str();

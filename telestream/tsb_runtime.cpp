@@ -1609,7 +1609,8 @@ int TeleStreamRuntime::maxConcurrentUploads() const {
 }
 
 int TeleStreamRuntime::fairSharePerSessionBytes() const {
-    return fair_share_32mb_.load(std::memory_order_relaxed) ? (4 * 1024 * 1024) : (1024 * 1024);
+    // v5.7.12: 8 MiB per-session window x 8 sessions = 64 MiB pipeline for full upload saturation
+    return fair_share_32mb_.load(std::memory_order_relaxed) ? (8 * 1024 * 1024) : (2 * 1024 * 1024);
 }
 
 void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
@@ -1909,11 +1910,23 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                 };
                 uint64_t cur = start;
                 uint64_t remaining = content_len;
+                const char* stop_reason = "eof";
+                hub_.log_module("INFO", "HTTP_RANGE",
+                    "open sid=" + sid + " range=" + std::to_string(start) + "-" + std::to_string(end)
+                    + "/" + std::to_string(total_size) + " chunk_kb=" + std::to_string(rs_stream.stream_chunk_size_kb)
+                    + " prefetch=" + std::to_string(rs_stream.stream_prefetch_chunks));
                 while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
-                    if (!isClientAlive()) break;
+                    if (!isClientAlive()) { stop_reason = "client_closed"; break; }
                     size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, req_chunk_bytes));
                     std::string data = st.chunk_fetcher(cur, to_read);
-                    if (data.empty()) break;
+                    if (data.empty()) {
+                        stop_reason = "fetcher_empty";
+                        hub_.log_module("WARN", "HTTP_RANGE",
+                            "abort_empty sid=" + sid + " offset=" + std::to_string(cur)
+                            + " sent=" + std::to_string(total_streamed_bytes)
+                            + " remaining=" + std::to_string(remaining));
+                        break;
+                    }
                     total_streamed_bytes += data.size();
                     size_t offset_in_buf = 0;
                     bool send_ok = true;
@@ -1922,10 +1935,14 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                         if (sent <= 0) { send_ok = false; break; }
                         offset_in_buf += static_cast<size_t>(sent);
                     }
-                    if (!send_ok) break;
+                    if (!send_ok) { stop_reason = "send_err"; break; }
                     cur += data.size();
                     remaining -= std::min<uint64_t>(remaining, data.size());
                 }
+                hub_.log_module("INFO", "HTTP_RANGE",
+                    "close sid=" + sid + " start=" + std::to_string(start)
+                    + " sent=" + std::to_string(total_streamed_bytes)
+                    + " reason=" + std::string(stop_reason));
             } else {
                 ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
                 std::vector<char> chunk(64 * 1024);

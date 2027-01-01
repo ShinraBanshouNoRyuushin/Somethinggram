@@ -2,6 +2,18 @@
 
 All notable changes to **Somethinggram** are documented in this file.
 
+## [v5.7.12-tdesktop-7.5.3] - 2027-01-01
+### Fixed
+- **Player Focus & Zero Flicker**: Replaced redundant `raise()`/`BringWindowToTop()` calls with flicker-free Win32 foreground activation and same-PID 50ms/180ms post-popup guards (`[FOCUS_HWND]`), ensuring the open Player immediately receives focus on playlist append without flickering or stealing focus from external apps.
+- **Single In-Card Selection Order Pill**: Eliminated duplicate selection-order badges and embedded a single native Telegram selection-order pill (`#1`, `#2`, …) directly inside the top-right corner of the message card `g` using `PainterHighQualityEnabler` and `st::activeButtonBg`.
+- **Right-Click `"Add to Playlist"` Always Available**: Renamed `"Add to Player Playlist"` to `"Add to Playlist"`, removed the non-empty playlist gate, and enabled queueing directly into an empty playlist without auto-playing (with toast confirmation when the player is closed).
+- **Network Interruption Recovery, Cached-Fragment Integrity & Up/Down Saturation**: Validated exact expected part byte lengths in `CloudStreamBridge` (eliminating `Invalid NAL unit size` / corrupt cached-fragment playback), expanded per-stream RAM LRU cache to 64 MiB (512 parts), added 3x per-chunk retry with automatic `loader` reset + `refreshFileReference` recovery while preserving cached parts, increased default streaming lookahead prefetch to 16 chunks, saturated uploads to 8 concurrent sessions × 8 MiB (64 MiB pipeline), added `SO_KEEPALIVE` + fast 1-retry in `LocalAdapterSocks5Proxy`, and configured libmpv with `stream-lavf-o` reconnect + 256/128 MiB cache + 60s readahead.
+- **Video Area Mouse Click Controls**: Wired `Qt::LeftButton` (single-click Pause/Resume with 210ms double-click debounce, center double-click Fullscreen, left/right 20% double-click or Shift/Ctrl+Click ±10s seek) and `Qt::MiddleButton` (Pause/Resume) in `SgAngleVideoViewport` with `[PLAYER_CLICK]` telemetry.
+
+### Added
+- **Floating Player Launcher Button Above Proxy Icon**: Added native Telegram `SgFloatingPlayerButton` (`Ui::AbstractButton` + `PainterHighQualityEnabler` + `rpl` reactive playlist count) directly above the floating Proxy icon in `Dialogs::Widget`. Displays active accent color and numeric playlist count badge when items exist; renders in monochrome/disabled-like styling with hidden badge when empty while remaining 100% clickable to open/focus the Player.
+- **Decisive Logging Overhaul**: Suppressed noisy per-packet `TRACE/MTPROTO` and `Download (` / `RPC Info:` / `Message Info:` spam from default logs while adding decisive `[HTTP_RANGE]`, `[CACHE_IO]`, `[FOCUS_HWND]`, `[PLAYER_CLICK]`, and `[PLAYER_LAUNCHER]` diagnostics.
+
 ## [v5.7.7-tdesktop-7.5.3] - 2026-12-30
 
 ### Fixed

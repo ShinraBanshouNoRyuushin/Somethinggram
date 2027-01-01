@@ -53,6 +53,9 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
+#include "styles/palette.h"
+#include <thread>
+#include "ui/painter.h"
 #include "styles/style_widgets.h"
 #include "styles/style_window.h"
 
@@ -149,9 +152,11 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 	std::deque<int64> cacheOrder;
 	base::flat_map<int64, std::vector<std::shared_ptr<std::promise<QByteArray>>>> inflight;
 	base::flat_set<int64> prefetchedInflight;
-	size_t maxCacheParts = 96;
+	size_t maxCacheParts = 512; // v5.7.12: 64 MiB RAM LRU cache per stream so cached fragments never evict mid-playback
 	int64 lastRequestedAligned = -1;
 	int sequentialReadsAfterSeek = 0;
+	uint64_t cacheHits = 0;
+	uint64_t cacheMisses = 0;
 
 	~CloudStreamBridge() {
 		if (loader) {
@@ -161,6 +166,26 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 				if (rawLoader) rawLoader->stop();
 			});
 		}
+	}
+
+	void resetLoaderAndRefreshRefOnMain(bool refreshRef) {
+		auto self = shared_from_this();
+		crl::on_main(weakSession, [self, refreshRef] {
+			if (self->loader) {
+				self->loader->stop();
+				self->loader.reset();
+				self->loaderLife.destroy();
+			}
+			if (refreshRef) {
+				if (const auto session = self->weakSession.get()) {
+					if (self->origin) {
+						session->api().refreshFileReference(
+							self->origin,
+							[](const Data::UpdatedFileReferences &) {});
+					}
+				}
+			}
+		});
 	}
 
 	void cancelStalePartsOnMain(std::vector<int64> staleOffsets) {
@@ -197,7 +222,11 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 				self->loader->parts(
 				) | rpl::on_next([self](Media::Streaming::LoadedPart &&part) {
 					if (part.offset == Media::Streaming::LoadedPart::kFailedOffset) {
+						::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+							"WARN", "CACHE_IO",
+							"loader_failed_offset doc=" + std::to_string(self->docId) + " -> resetting loader & preserving cache");
 						self->failAllInflight();
+						self->resetLoaderAndRefreshRefOnMain(true);
 					} else {
 						self->resolveOffset(part.offset, part.bytes);
 					}
@@ -219,75 +248,93 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 		const int prefetchCount = std::clamp(rs.stream_prefetch_chunks, 4, 32);
 
 		QByteArray partData;
-		std::future<QByteArray> fut;
-		std::vector<int64> toSchedule;
-		std::vector<int64> toCancel;
-
-		{
-			std::lock_guard<std::mutex> lk(mu);
-			maxCacheParts = std::max<size_t>(96, size_t(prefetchCount) * 4);
-			// Fast-seek detection (v5.7.6 #9): if offset jumped by > 2 parts, cancel stale MTProto prefetches
-			// so Telegram DC5 does not stall or trigger RPC 420 FLOOD_WAIT during rapid scrubbing!
-			const bool isSeekJump = (lastRequestedAligned >= 0)
-				&& (std::abs(aligned - lastRequestedAligned) > int64(2 * kPart));
-			if (isSeekJump) {
-				sequentialReadsAfterSeek = 0;
-				for (auto pit = prefetchedInflight.begin(); pit != prefetchedInflight.end(); ) {
-					const int64 staleOff = *pit;
-					if ((staleOff < aligned || staleOff > aligned + int64(2 * kPart))
-						&& inflight.find(staleOff) == inflight.end()) {
-						toCancel.push_back(staleOff);
-						pit = prefetchedInflight.erase(pit);
-					} else {
-						++pit;
+		// v5.7.12: Up to 3 resilient attempts per chunk; preserves all cached parts across loader/ref recovery!
+		for (int attempt = 0; attempt < 3; ++attempt) {
+			std::future<QByteArray> fut;
+			std::vector<int64> toSchedule;
+			std::vector<int64> toCancel;
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				maxCacheParts = std::max<size_t>(512, size_t(prefetchCount) * 16);
+				const bool isSeekJump = (attempt == 0) && (lastRequestedAligned >= 0)
+					&& (std::abs(aligned - lastRequestedAligned) > int64(2 * kPart));
+				if (isSeekJump) {
+					sequentialReadsAfterSeek = 0;
+					for (auto pit = prefetchedInflight.begin(); pit != prefetchedInflight.end(); ) {
+						const int64 staleOff = *pit;
+						if ((staleOff < aligned || staleOff > aligned + int64(2 * kPart))
+							&& inflight.find(staleOff) == inflight.end()) {
+							toCancel.push_back(staleOff);
+							pit = prefetchedInflight.erase(pit);
+						} else {
+							++pit;
+						}
+					}
+				} else if (attempt == 0 && lastRequestedAligned >= 0) {
+					sequentialReadsAfterSeek = std::min(sequentialReadsAfterSeek + 1, 16);
+				}
+				lastRequestedAligned = aligned;
+				const int effectivePrefetch = (sequentialReadsAfterSeek < 2)
+					? std::min(4, prefetchCount)
+					: prefetchCount;
+				auto cit = cache.find(aligned);
+				if (cit != cache.end() && !cit->second.isEmpty()) {
+					partData = cit->second;
+					++cacheHits;
+				} else {
+					++cacheMisses;
+					auto prom = std::make_shared<std::promise<QByteArray>>();
+					fut = prom->get_future();
+					auto &waiters = inflight[aligned];
+					if (attempt > 0 || (waiters.empty() && prefetchedInflight.find(aligned) == prefetchedInflight.end())) {
+						prefetchedInflight.insert(aligned);
+						toSchedule.push_back(aligned);
+					}
+					waiters.push_back(std::move(prom));
+				}
+				// Parallel lookahead prefetch of next stream_prefetch_chunks parts to saturate download link!
+				for (int k = 1; k <= effectivePrefetch; ++k) {
+					const uint64_t nextOff = uint64_t(aligned) + uint64_t(k) * kPart;
+					if (totalSize > 0 && nextOff >= totalSize) break;
+					const int64 nextAligned = int64(nextOff);
+					if (cache.find(nextAligned) == cache.end()
+						&& inflight.find(nextAligned) == inflight.end()
+						&& prefetchedInflight.find(nextAligned) == prefetchedInflight.end()) {
+						prefetchedInflight.insert(nextAligned);
+						toSchedule.push_back(nextAligned);
 					}
 				}
-			} else if (lastRequestedAligned >= 0) {
-				sequentialReadsAfterSeek = std::min(sequentialReadsAfterSeek + 1, 16);
 			}
-			lastRequestedAligned = aligned;
-			const int effectivePrefetch = (sequentialReadsAfterSeek < 2)
-				? std::min(2, prefetchCount)
-				: prefetchCount;
-			auto cit = cache.find(aligned);
-			if (cit != cache.end()) {
-				partData = cit->second;
-			} else {
-				auto prom = std::make_shared<std::promise<QByteArray>>();
-				fut = prom->get_future();
-				auto &waiters = inflight[aligned];
-				if (waiters.empty() && prefetchedInflight.find(aligned) == prefetchedInflight.end()) {
-					prefetchedInflight.insert(aligned);
-					toSchedule.push_back(aligned);
-				}
-				waiters.push_back(std::move(prom));
+
+			if (!toCancel.empty()) {
+				cancelStalePartsOnMain(std::move(toCancel));
 			}
-			// Parallel lookahead prefetch of next stream_prefetch_chunks parts (eliminates 1-part RTT bottleneck!)
-			for (int k = 1; k <= effectivePrefetch; ++k) {
-				const uint64_t nextOff = uint64_t(aligned) + uint64_t(k) * kPart;
-				if (totalSize > 0 && nextOff >= totalSize) break;
-				const int64 nextAligned = int64(nextOff);
-				if (cache.find(nextAligned) == cache.end()
-					&& inflight.find(nextAligned) == inflight.end()
-					&& prefetchedInflight.find(nextAligned) == prefetchedInflight.end()) {
-					prefetchedInflight.insert(nextAligned);
-					toSchedule.push_back(nextAligned);
+			if (!toSchedule.empty()) {
+				schedulePartsOnMain(std::move(toSchedule));
+			}
+
+			if (!partData.isEmpty()) {
+				break;
+			}
+			if (fut.valid()) {
+				if (fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready) {
+					partData = fut.get();
+					if (!partData.isEmpty()) break;
+				} else {
+					std::lock_guard<std::mutex> lk(mu);
+					prefetchedInflight.erase(aligned);
+					inflight.erase(aligned);
 				}
 			}
-		}
-
-		if (!toCancel.empty()) {
-			cancelStalePartsOnMain(std::move(toCancel));
-		}
-		if (!toSchedule.empty()) {
-			schedulePartsOnMain(std::move(toSchedule));
-		}
-
-		if (partData.isEmpty() && fut.valid()) {
-			if (fut.wait_for(std::chrono::seconds(20)) == std::future_status::ready) {
-				partData = fut.get();
-			} else {
-				return {};
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"WARN", "CACHE_IO",
+				"chunk_retry attempt=" + std::to_string(attempt + 1)
+				+ " doc=" + std::to_string(docId)
+				+ " aligned=" + std::to_string(aligned)
+				+ " cache_parts=" + std::to_string(cache.size()));
+			if (attempt < 2) {
+				resetLoaderAndRefreshRefOnMain(attempt == 0);
+				std::this_thread::sleep_for(std::chrono::milliseconds(300 * (attempt + 1)));
 			}
 		}
 
@@ -299,8 +346,11 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 		const size_t firstTake = std::min(length, firstAvail);
 		out.append(partData.constData() + innerOff, firstTake);
 
-		// Coalesce any contiguous prefetched parts already warm in RAM cache
-		if (out.size() < length && firstTake == firstAvail) {
+		// Coalesce ONLY full contiguous prefetched parts already warm in RAM cache (prevents partial-part corruption)
+		const size_t expectedFirstPartLen = (totalSize > 0 && uint64_t(aligned) < totalSize)
+			? size_t(std::min<uint64_t>(kPart, totalSize - uint64_t(aligned)))
+			: size_t(kPart);
+		if (out.size() < length && firstTake == firstAvail && size_t(partData.size()) == expectedFirstPartLen) {
 			std::lock_guard<std::mutex> lk(mu);
 			uint64_t nextOff = uint64_t(aligned) + kPart;
 			while (out.size() < length) {
@@ -321,7 +371,12 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 		{
 			std::lock_guard<std::mutex> lk(mu);
 			prefetchedInflight.erase(offset);
-			if (!bytes.isEmpty()) {
+			constexpr uint64_t kPartLen = uint64_t(Media::Streaming::Loader::kPartSize);
+			const size_t expectedLen = (totalSize > 0 && offset >= 0 && uint64_t(offset) < totalSize)
+				? size_t(std::min<uint64_t>(kPartLen, totalSize - uint64_t(offset)))
+				: 0;
+			const bool lenValid = !bytes.isEmpty() && (expectedLen == 0 || size_t(bytes.size()) == expectedLen);
+			if (lenValid) {
 				if (cache.find(offset) == cache.end()) {
 					cacheOrder.push_back(offset);
 					while (cacheOrder.size() > maxCacheParts) {
@@ -330,6 +385,12 @@ struct CloudStreamBridge : std::enable_shared_from_this<CloudStreamBridge> {
 					}
 				}
 				cache[offset] = bytes;
+			} else if (!bytes.isEmpty()) {
+				::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+					"WARN", "CACHE_IO",
+					"reject_short_part offset=" + std::to_string(offset)
+					+ " got=" + std::to_string(bytes.size())
+					+ " expected=" + std::to_string(expectedLen));
 			}
 			auto it = inflight.find(offset);
 			if (it != inflight.end()) {
@@ -3425,6 +3486,98 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 	}
 
 	p.restore();
+}
+
+// ============================================================================
+// SgFloatingPlayerButton — Floating Player Launcher Above Proxy Icon (v5.7.12)
+// 100% Native Telegram Division A (Ui::AbstractButton + PainterHighQualityEnabler
+// + style::palette) & Division B (rpl::lifetime reactive playlist count).
+// ============================================================================
+SgFloatingPlayerButton::SgFloatingPlayerButton(QWidget *parent)
+: Ui::AbstractButton(parent)
+, _playlistCount(InternalPlayerPlaylistCount()) {
+	resize(46, 46);
+	setCursor(style::cur_pointer);
+	setClickedCallback([] {
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"INFO", "PLAYER_LAUNCHER",
+			"Floating player button clicked (playlist_count=" + std::to_string(InternalPlayerPlaylistCount()) + ")");
+		OpenOrFocusInternalPlayer();
+	});
+	InternalPlayerPlaylistCountValue(
+	) | rpl::on_next([=](int count) {
+		if (_playlistCount != count) {
+			_playlistCount = count;
+			update();
+		}
+	}, lifetime());
+	style::PaletteChanged(
+	) | rpl::on_next([=] {
+		update();
+	}, lifetime());
+}
+
+void SgFloatingPlayerButton::paintEvent(QPaintEvent *) {
+	QPainter p(this);
+	PainterHighQualityEnabler hq(p);
+
+	const bool hasItems = (_playlistCount > 0);
+	const bool over = isOver();
+	const bool down = isDown();
+	const QRectF circle(2.0, 6.0, 38.0, 38.0);
+
+	// Subtle elevation shadow matching Telegram floating Proxy pill
+	p.setPen(Qt::NoPen);
+	p.setBrush(QColor(0, 0, 0, 68));
+	p.drawEllipse(circle.translated(0.0, 1.5));
+
+	QColor fillColor;
+	QColor borderColor;
+	QColor iconColor;
+	if (hasItems) {
+		fillColor = down ? st::activeButtonBg->c.darker(115)
+			: (over ? st::activeButtonBgOver->c : st::activeButtonBg->c);
+		borderColor = WithAlpha(Qt::white, over ? 110 : 60);
+		iconColor = st::activeButtonFg->c;
+	} else {
+		// Monochrome / disabled-like appearance when playlist is empty — still 100% clickable!
+		fillColor = down ? st::windowBgRipple->c
+			: (over ? st::windowBgOver->c.lighter(112) : st::windowBgOver->c);
+		borderColor = WithAlpha(st::windowSubTextFg->c, over ? 140 : 85);
+		iconColor = WithAlpha(st::windowSubTextFg->c, over ? 235 : 175);
+	}
+	p.setPen(QPen(borderColor, 1.2));
+	p.setBrush(fillColor);
+	p.drawEllipse(circle);
+
+	// Crisp centered Play triangle icon
+	const double cx = circle.center().x() + 1.2;
+	const double cy = circle.center().y();
+	QPainterPath tri;
+	tri.moveTo(cx - 5.5, cy - 7.0);
+	tri.lineTo(cx + 7.0, cy);
+	tri.lineTo(cx - 5.5, cy + 7.0);
+	tri.closeSubpath();
+	p.setPen(Qt::NoPen);
+	p.setBrush(iconColor);
+	p.drawPath(tri);
+
+	// Numeric playlist-count badge at top-right (hidden when playlist is empty)
+	if (hasItems) {
+		const QString badgeTxt = (_playlistCount > 99) ? u"99+"_q : QString::number(_playlistCount);
+		QFont bf = st::semiboldFont;
+		bf.setPixelSize(badgeTxt.size() >= 3 ? 9 : 10);
+		bf.setWeight(QFont::Bold);
+		p.setFont(bf);
+		const int bw = std::max(18, QFontMetrics(bf).horizontalAdvance(badgeTxt) + 9);
+		const int bh = 18;
+		const QRectF badgeRect(width() - bw - 1.0, 1.0, double(bw), double(bh));
+		p.setPen(QPen(st::windowBg->c, 1.6));
+		p.setBrush(st::dialogsUnreadBg->c);
+		p.drawRoundedRect(badgeRect, 9.0, 9.0);
+		p.setPen(st::dialogsUnreadFg->c);
+		p.drawText(badgeRect, Qt::AlignCenter, badgeTxt);
+	}
 }
 
 } // namespace Settings

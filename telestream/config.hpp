@@ -149,7 +149,7 @@ struct RuntimeSettings {
     std::vector<std::string> worker_bot_tokens;
     double bot_rate_rps = 10.0;
     int bot_rate_burst = 10;
-    int stream_prefetch_chunks = 4;
+    int stream_prefetch_chunks = 16;
     int stream_max_cache_seconds = 60;
     int stream_chunk_size_kb = 1024;
     bool stream_adaptive_fallback = true;
@@ -157,7 +157,7 @@ struct RuntimeSettings {
     // v4.7.0: Upload Auto-Retry, UI Defaults, Channel Order & Network Interface Routing
     int upload_retry_interval_sec = 15;
     int upload_max_retries = 0; // 0 = retry indefinitely in-order until succeeded or cancelled
-    int max_concurrent_uploads = 4; // 1..8 parallel upload slots (TDLib 32 MiB Fair-Share UploadResourceManager)
+    int max_concurrent_uploads = 8; // 1..8 parallel upload slots (full upload link saturation)
     bool upload_cross_group_pipeline = true; // v4.47.0: Borrow freed slots from finishing Album K to pre-upload Album K+1 (strict FIFO commit)
     bool upload_staggered_hybrid = false;    // v4.47.0: Hybrid 4+4 Staggered mode (launch next wave at 50%, disabled by default)
     std::string default_send_mode = "document";
@@ -268,7 +268,7 @@ struct RuntimeSettings {
         worker_bot_tokens = normalize_worker_tokens(worker_bot_tokens, primary_bot_token);
         bot_rate_rps = std::clamp(bot_rate_rps, 0.0, 200.0);
         bot_rate_burst = std::clamp(bot_rate_burst, 1, 200);
-        stream_prefetch_chunks = std::clamp(stream_prefetch_chunks, 1, 16);
+        stream_prefetch_chunks = std::clamp(stream_prefetch_chunks, 1, 32);
         stream_max_cache_seconds = std::clamp(stream_max_cache_seconds, 10, 3600);
         stream_chunk_size_kb = normalize_chunk_size_kb(stream_chunk_size_kb);
         upload_retry_interval_sec = std::clamp(upload_retry_interval_sec, 3, 600);
@@ -861,7 +861,7 @@ struct AppConfig {
         rs.worker_bot_tokens = normalize_worker_tokens(multi_tokens, bot_token);
         rs.bot_rate_rps = get_dbl("BOT_RATE_RPS", 10.0);
         rs.bot_rate_burst = get_int("BOT_RATE_BURST", 10);
-        rs.stream_prefetch_chunks = get_int("STREAM_PREFETCH_CHUNKS", 4);
+        rs.stream_prefetch_chunks = get_int("STREAM_PREFETCH_CHUNKS", 16);
         rs.stream_max_cache_seconds = get_int("STREAM_MAX_CACHE_SECONDS", 60);
         rs.stream_chunk_size_kb = get_int("STREAM_CHUNK_SIZE_KB", 1024);
         rs.stream_adaptive_fallback = get_bool("STREAM_ADAPTIVE_FALLBACK", true);

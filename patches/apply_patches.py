@@ -612,9 +612,9 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 			const auto title = QString::fromUtf8(cleanTitle.data(), int(cleanTitle.size()));
 			Settings::OpenMediaInInternalPlayer(qurl, title);
 		}, &st::menuIconVideoChat);
-	if (Settings::HasInternalPlayerPlaylist()) {
+	{
 		menu->addAction(
-			u"Add to Player Playlist"_q,
+			u"Add to Playlist"_q,
 			[=] {
 				QVector<Settings::MpvPlaylistItem> plItems;
 				if (sgSelItems.size() > 1) {
@@ -650,7 +650,13 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 					}
 				}
 				if (!plItems.isEmpty()) {
+					const bool playerWasOpen = Settings::IsInternalPlayerVisible();
 					Settings::AppendPlaylistEntriesInInternalPlayer(plItems);
+					if (!playerWasOpen) {
+						controller->showToast(QString("Added %1 to Playlist (Total: %2)")
+							.arg(plItems.size())
+							.arg(Settings::InternalPlayerPlaylistCount()));
+					}
 				}
 			}, &st::menuIconVideoChat);
 	}
@@ -1108,40 +1114,23 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
                 '\t\t\t\tif (sgSlot > 0) {\n'
                 '\t\t\t\t\tp.save();\n'
                 '\t\t\t\t\tauto hqNum = PainterHighQualityEnabler(p);\n'
-                '\t\t\t\t\t// v5.7.8 (#135): Paint carved metallic-enamel order badge on BOTH the message bubble corner AND the selection checkbox\n'
-                '\t\t\t\t\tconst auto paintCarvedBadge = [&](const QRect &r) {\n'
-                '\t\t\t\t\t\tp.setPen(Qt::NoPen);\n'
-                '\t\t\t\t\t\tp.setBrush(QColor(0, 0, 0, 150));\n'
-                '\t\t\t\t\t\tp.drawEllipse(r.adjusted(-1, 1, 1, 3));\n'
-                '\t\t\t\t\t\tQLinearGradient grad(r.topLeft(), r.bottomRight());\n'
-                '\t\t\t\t\t\tgrad.setColorAt(0.0, QColor(88, 192, 255, 255));\n'
-                '\t\t\t\t\t\tgrad.setColorAt(0.5, QColor(24, 118, 214, 255));\n'
-                '\t\t\t\t\t\tgrad.setColorAt(1.0, QColor(10, 56, 128, 255));\n'
-                '\t\t\t\t\t\tp.setPen(QPen(QColor(225, 245, 255, 235), 1.6));\n'
-                '\t\t\t\t\t\tp.setBrush(grad);\n'
-                '\t\t\t\t\t\tp.drawEllipse(r);\n'
-                '\t\t\t\t\t\tp.setPen(QPen(QColor(255, 255, 255, 210), 1.3));\n'
-                '\t\t\t\t\t\tp.setBrush(Qt::NoBrush);\n'
-                '\t\t\t\t\t\tp.drawArc(r.adjusted(2, 2, -2, -2), 40 * 16, 150 * 16);\n'
-                '\t\t\t\t\t\tp.setPen(QPen(QColor(6, 26, 58, 190), 1.1));\n'
-                '\t\t\t\t\t\tp.drawEllipse(r.adjusted(3, 3, -3, -3));\n'
-                '\t\t\t\t\t\tQFont numFont = p.font();\n'
-                '\t\t\t\t\t\tnumFont.setPixelSize(sgSlot >= 100 ? 10 : (sgSlot >= 10 ? 12 : 14));\n'
+                '\t\t\t\t\t// v5.7.12: Single native Telegram selection-order pill embedded directly INSIDE message card `g` (zero duplicate at checkbox)\n'
+                '\t\t\t\t\tif (g.isValid() && g.width() >= 48 && g.height() >= 24) {\n'
+                '\t\t\t\t\t\tconst QString orderTxt = QString("#%1").arg(sgSlot);\n'
+                '\t\t\t\t\t\tQFont numFont = st::semiboldFont;\n'
+                '\t\t\t\t\t\tnumFont.setPixelSize(sgSlot >= 100 ? 10 : 11);\n'
                 '\t\t\t\t\t\tnumFont.setWeight(QFont::Bold);\n'
                 '\t\t\t\t\t\tp.setFont(numFont);\n'
-                '\t\t\t\t\t\tconst QString numTxt = QString::number(sgSlot);\n'
-                '\t\t\t\t\t\tp.setPen(QColor(4, 14, 34, 230));\n'
-                '\t\t\t\t\t\tp.drawText(r.translated(0, 1), Qt::AlignCenter, numTxt);\n'
-                '\t\t\t\t\t\tp.setPen(QColor(255, 255, 255, 255));\n'
-                '\t\t\t\t\t\tp.drawText(r, Qt::AlignCenter, numTxt);\n'
-                '\t\t\t\t\t};\n'
-                '\t\t\t\t\tpaintCarvedBadge(QRect(pos.x() - 2, pos.y() - 2, st.size + 4, st.size + 4));\n'
-                '\t\t\t\t\tconst QRect sgBubble = innerGeometry();\n'
-                '\t\t\t\t\tif (sgBubble.isValid() && sgBubble.width() >= 48) {\n'
-                '\t\t\t\t\t\tconst QRect bBadge(sgBubble.right() - 34, sgBubble.top() + 8, 28, 28);\n'
-                '\t\t\t\t\t\tif (std::abs(bBadge.center().x() - pos.x()) > 24) {\n'
-                '\t\t\t\t\t\t\tpaintCarvedBadge(bBadge);\n'
-                '\t\t\t\t\t\t}\n'
+                '\t\t\t\t\t\tconst int pillW = std::max(28, QFontMetrics(numFont).horizontalAdvance(orderTxt) + 14);\n'
+                '\t\t\t\t\t\tconst int pillH = 20;\n'
+                '\t\t\t\t\t\tconst QRectF pillRect(g.right() - pillW - 8.0, g.top() + 6.0, double(pillW), double(pillH));\n'
+                '\t\t\t\t\t\tQColor bg = st::activeButtonBg->c;\n'
+                '\t\t\t\t\t\tbg.setAlpha(232);\n'
+                '\t\t\t\t\t\tp.setPen(QPen(QColor(255, 255, 255, 110), 1.0));\n'
+                '\t\t\t\t\t\tp.setBrush(bg);\n'
+                '\t\t\t\t\t\tp.drawRoundedRect(pillRect, 10.0, 10.0);\n'
+                '\t\t\t\t\t\tp.setPen(st::activeButtonFg->c);\n'
+                '\t\t\t\t\t\tp.drawText(pillRect, Qt::AlignCenter, orderTxt);\n'
                 '\t\t\t\t\t}\n'
                 '\t\t\t\t\tp.restore();\n'
                 '\t\t\t\t}',
@@ -1358,14 +1347,15 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         assert fwd_anchor in dwhtxt and mem_anchor in dwhtxt, 'Missing anchors in dialogs_widget.h'
         dwhtxt = dwhtxt.replace(
             fwd_anchor,
-            'namespace Settings {\nclass TsbSearchFilterStrip;\nclass TsbSpecialMessagesDock;\n} // namespace Settings\n\n' + fwd_anchor,
+            'namespace Settings {\nclass TsbSearchFilterStrip;\nclass TsbSpecialMessagesDock;\nclass SgFloatingPlayerButton;\n} // namespace Settings\n\n' + fwd_anchor,
             1,
         )
         dwhtxt = dwhtxt.replace(
             mem_anchor,
             mem_anchor
             + '\n\tobject_ptr<Settings::TsbSearchFilterStrip> _tsbSearchFilterStrip = { nullptr };'
-            + '\n\tobject_ptr<Settings::TsbSpecialMessagesDock> _tsbSpecialMessagesDock = { nullptr };',
+            + '\n\tobject_ptr<Settings::TsbSpecialMessagesDock> _tsbSpecialMessagesDock = { nullptr };'
+            + '\n\tobject_ptr<Settings::SgFloatingPlayerButton> _sgFloatingPlayerBtn = { nullptr };',
             1,
         )
         dw_h.write_text(dwhtxt, encoding='utf-8')
@@ -1384,7 +1374,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
         )
         bot_anchor = '\tputBottomButton(_loadMoreChats);'
         assert inc_anchor in dwctxt and search_geom_anchor in dwctxt and bot_anchor in dwctxt, 'Missing anchors in dialogs_widget.cpp'
-        dwctxt = dwctxt.replace(inc_anchor, inc_anchor + '\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_runtime.hpp"', 1)
+        dwctxt = dwctxt.replace(inc_anchor, inc_anchor + '\n#include "core/core_settings.h"\n#include "settings/sections/tsb_ui_widgets.h"\n#include "telestream/tsb_runtime.hpp"', 1)
 
         # Inline Aa / All / Filter controls inside the top search bar (same background color as search bar)
         search_geom_inject = (
@@ -1450,6 +1440,21 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             + '\t\tif (showDock) {\n'
             + '\t\t\t_tsbSpecialMessagesDock->resize(barw, _tsbSpecialMessagesDock->preferredHeight());\n'
             + '\t\t\tputBottomButton(_tsbSpecialMessagesDock);\n'
+            + '\t\t}\n'
+            + '\t}\n'
+            + '\tif (!_sgFloatingPlayerBtn && _layout != Layout::Child) {\n'
+            + '\t\t_sgFloatingPlayerBtn.create(this);\n'
+            + '\t\t_sgFloatingPlayerBtn->show();\n'
+            + '\t}\n'
+            + '\tif (_sgFloatingPlayerBtn) {\n'
+            + '\t\tconst auto showPlayerBtn = (narrowRatio < 0.25) && (barw >= 120);\n'
+            + '\t\t_sgFloatingPlayerBtn->setVisible(showPlayerBtn);\n'
+            + '\t\tif (showPlayerBtn) {\n'
+            + '\t\t\tconst int proxySlotH = Core::App().settings().proxy().isEnabled() ? 48 : 8;\n'
+            + '\t\t\t_sgFloatingPlayerBtn->moveToLeft(\n'
+            + '\t\t\t\tst::connectingMargin.left(),\n'
+            + '\t\t\t\tstd::max(0, height() - bottomSkip - proxySlotH - _sgFloatingPlayerBtn->height()));\n'
+            + '\t\t\t_sgFloatingPlayerBtn->raise();\n'
             + '\t\t}\n'
             + '\t}'
         )

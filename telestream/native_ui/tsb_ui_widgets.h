@@ -10,6 +10,7 @@ Somethinggram Version/Release Info Box).
 
 #include "data/data_msg_id.h"
 #include "ui/rp_widget.h"
+#include "ui/abstract_button.h"
 
 #include "base/flat_set.h"
 #include "base/timer.h"
@@ -173,6 +174,20 @@ private:
 	QPoint _hoverPos{ -1, -1 };
 	bool _hoverAdd = false;
 	bool _hoverCollapse = false;
+};
+
+// v5.7.12: Native Telegram floating Player launcher button positioned directly above the Proxy icon.
+// Shows active accent color + numeric playlist badge when count > 0; monochrome/disabled-like color
+// with hidden badge when count == 0, while remaining 100% clickable to spawn/focus the Player.
+class SgFloatingPlayerButton final : public Ui::AbstractButton {
+public:
+	explicit SgFloatingPlayerButton(QWidget *parent);
+
+protected:
+	void paintEvent(QPaintEvent *e) override;
+
+private:
+	int _playlistCount = 0;
 };
 
 } // namespace Settings
