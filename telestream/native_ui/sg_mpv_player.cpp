@@ -1325,21 +1325,79 @@ void SgMpvPlayer::playlistAdd(const QString &url, const QString &title, bool app
 	}
 }
 
+void SgMpvPlayer::flushToIdle(const QString &reason) {
+	const QString prevTitle = _mediaTitle;
+	const bool hadMedia = !_currentUrl.isEmpty();
+	_currentUrl.clear();
+	_mediaTitle.clear();
+	_videoInfoBadge.clear();
+	_position = 0.0;
+	_duration = 0.0;
+	_cacheTime = 0.0;
+	_paused = true;
+	_buffering = false;
+	_abLoopA = -1.0;
+	_abLoopB = -1.0;
+	_chapters.clear();
+	_currentChapter = -1;
+	_videoTracks.clear();
+	_audioTracks.clear();
+	_subtitleTracks.clear();
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYER",
+		"flushToIdle reason=" + reason.toStdString()
+		+ " hadMedia=" + std::to_string(int(hadMedia))
+		+ " prevTitle='" + prevTitle.toStdString()
+		+ "' remainingPlaylist=" + std::to_string(_playlist.size()));
+	Q_EMIT mediaTitleChanged(QString());
+	Q_EMIT videoInfoChanged(QString());
+	Q_EMIT positionChanged(0.0);
+	Q_EMIT durationChanged(0.0);
+	Q_EMIT cacheTimeChanged(0.0);
+	Q_EMIT pauseChanged(true);
+	Q_EMIT bufferingChanged(false);
+	Q_EMIT abLoopChanged(-1.0, -1.0);
+	Q_EMIT chaptersChanged(_chapters);
+	Q_EMIT chapterIndexChanged(-1);
+	Q_EMIT tracksChanged(_audioTracks, _subtitleTracks);
+	Q_EMIT videoTracksChanged(_videoTracks);
+	Q_EMIT idleFlushed(reason);
+}
+
 void SgMpvPlayer::playlistRemove(int index) {
 	if (index < 0 || index >= _playlist.size()) {
 		return;
 	}
+	const bool wasPlayingItem = (index == _playlistPos);
+	const QString removedTitle = _playlist[index].title;
+	const int prevCount = _playlist.size();
 	_playlist.removeAt(index);
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYLIST",
+		"playlistRemove idx=" + std::to_string(index)
+		+ " title='" + removedTitle.toStdString()
+		+ "' wasPlaying=" + std::to_string(int(wasPlayingItem))
+		+ " count=" + std::to_string(prevCount) + "->" + std::to_string(_playlist.size()));
 	if (_playlist.isEmpty()) {
 		_playlistPos = -1;
-	} else if (index < _playlistPos) {
+		if (_initialized.load()) {
+			commandAsync({ u"stop"_q });
+			commandAsync({ u"playlist-clear"_q });
+		}
+		flushToIdle(u"playlist_last_item_deleted"_q);
+		savePersistentPlaylist();
+		Q_EMIT playlistChanged(_playlist, -1);
+		return;
+	}
+	if (index < _playlistPos) {
 		--_playlistPos;
-	} else if (index == _playlistPos) {
+	} else if (wasPlayingItem) {
 		_playlistPos = std::min(_playlistPos, int(_playlist.size()) - 1);
 	}
 	if (_initialized.load()) {
 		commandAsync({ u"playlist-remove"_q, QString::number(index) });
 	}
+	savePersistentPlaylist();
 	Q_EMIT playlistChanged(_playlist, _playlistPos);
 }
 
@@ -1397,11 +1455,18 @@ void SgMpvPlayer::playlistPrev() {
 }
 
 void SgMpvPlayer::playlistClear() {
+	const int prevCount = _playlist.size();
 	_playlist.clear();
 	_playlistPos = -1;
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYLIST",
+		"playlistClear cleared=" + std::to_string(prevCount));
 	if (_initialized.load()) {
+		commandAsync({ u"stop"_q });
 		commandAsync({ u"playlist-clear"_q });
 	}
+	flushToIdle(u"playlist_cleared"_q);
+	savePersistentPlaylist();
 	Q_EMIT playlistChanged(_playlist, -1);
 }
 
@@ -1447,13 +1512,12 @@ void SgMpvPlayer::setPaused(bool paused) {
 }
 
 void SgMpvPlayer::stop() {
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYER", "transport stop requested");
 	if (_initialized.load()) {
 		commandAsync({ u"stop"_q });
 	}
-	_paused = true;
-	_position = 0.0;
-	Q_EMIT pauseChanged(true);
-	Q_EMIT positionChanged(0.0);
+	flushToIdle(u"transport_stop"_q);
 }
 
 void SgMpvPlayer::seekAbsolute(double seconds) {

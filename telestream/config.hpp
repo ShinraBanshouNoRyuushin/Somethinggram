@@ -190,6 +190,9 @@ struct RuntimeSettings {
     bool mpv_fast_seek_keyframes = true;     // v5.7.6: Keyframe-snapped fast seek to eliminate seek lag
     bool mpv_fullscreen_instant_hide_overlays = true; // v5.7.9 (#142): Hide fullscreen overlays immediately (0ms) when cursor leaves
     bool mpv_options_always_on_top = false;           // v5.7.9 (#148): Keep Player Options window always on top (default: disabled)
+    bool mpv_settings_close_on_outside_click = false; // v5.7.12: Close Player Settings when clicking outside (default: disabled)
+    bool mpv_settings_remember_last_page = true;      // v5.7.12: Restore last opened Player Settings section on open (default: enabled)
+    int mpv_settings_last_page = 0;                   // v5.7.12: Persisted last opened Player Settings section index (0..19)
     bool mpv_playlist_delete_select_prev = true;      // v5.7.10 (#164): Select previous item when deleting playlist item (default: enabled)
     bool mpv_detailed_stats_status_bar = true;        // v5.7.9 (#155): Show MPC-HC live bitrate/codec/FPS telemetry in status bar
     bool mpv_detailed_stats_extended = false;         // v5.7.9 (#155): Show extended telemetry (hwdec, pixfmt, drops, cache, A/V sync)
@@ -369,6 +372,9 @@ struct RuntimeSettings {
             {"mpv_fast_seek_keyframes", mpv_fast_seek_keyframes},
             {"mpv_fullscreen_instant_hide_overlays", mpv_fullscreen_instant_hide_overlays},
             {"mpv_options_always_on_top", mpv_options_always_on_top},
+            {"mpv_settings_close_on_outside_click", mpv_settings_close_on_outside_click},
+            {"mpv_settings_remember_last_page", mpv_settings_remember_last_page},
+            {"mpv_settings_last_page", mpv_settings_last_page},
             {"mpv_playlist_delete_select_prev", mpv_playlist_delete_select_prev},
             {"mpv_detailed_stats_status_bar", mpv_detailed_stats_status_bar},
             {"mpv_detailed_stats_extended", mpv_detailed_stats_extended},
@@ -520,6 +526,12 @@ struct RuntimeSettings {
             base.mpv_fullscreen_instant_hide_overlays = j["mpv_fullscreen_instant_hide_overlays"].get<bool>();
         if (j.contains("mpv_options_always_on_top") && j["mpv_options_always_on_top"].is_boolean())
             base.mpv_options_always_on_top = j["mpv_options_always_on_top"].get<bool>();
+        if (j.contains("mpv_settings_close_on_outside_click") && j["mpv_settings_close_on_outside_click"].is_boolean())
+            base.mpv_settings_close_on_outside_click = j["mpv_settings_close_on_outside_click"].get<bool>();
+        if (j.contains("mpv_settings_remember_last_page") && j["mpv_settings_remember_last_page"].is_boolean())
+            base.mpv_settings_remember_last_page = j["mpv_settings_remember_last_page"].get<bool>();
+        if (j.contains("mpv_settings_last_page") && j["mpv_settings_last_page"].is_number())
+            base.mpv_settings_last_page = std::clamp(j["mpv_settings_last_page"].get<int>(), 0, 19);
         if (j.contains("mpv_playlist_delete_select_prev") && j["mpv_playlist_delete_select_prev"].is_boolean())
             base.mpv_playlist_delete_select_prev = j["mpv_playlist_delete_select_prev"].get<bool>();
         if (j.contains("mpv_detailed_stats_status_bar") && j["mpv_detailed_stats_status_bar"].is_boolean())

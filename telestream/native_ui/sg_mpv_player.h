@@ -112,6 +112,7 @@ public:
 	void togglePause();
 	void setPaused(bool paused);
 	void stop();
+	void flushToIdle(const QString &reason = u"idle"_q);
 	void seekAbsolute(double seconds);
 	void seekRelative(double deltaSeconds);
 	void frameStep();
@@ -229,6 +230,7 @@ Q_SIGNALS:
 	void abLoopChanged(double aSec, double bSec);
 	void fileLoaded();
 	void playbackEnded(const QString &reason);
+	void idleFlushed(const QString &reason);
 	void errorOccurred(const QString &message);
 
 private:

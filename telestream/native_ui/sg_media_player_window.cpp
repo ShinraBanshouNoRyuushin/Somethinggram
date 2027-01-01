@@ -162,6 +162,12 @@ public:
 		update();
 	}
 
+	void clearFrameToIdle(const QString &msg = QString()) {
+		_frameBuf = QImage();
+		_statusMsg = msg;
+		update();
+	}
+
 protected:
 	void paintEvent(QPaintEvent *) override {
 		QPainter p(this);
@@ -208,6 +214,10 @@ protected:
 			? u"Somethinggram Player  •  MPC-HC / MPV Engine Ready"_q
 			: _statusMsg;
 		p.drawText(QRect(24, cy + 46, width() - 48, 28), Qt::AlignCenter, sub);
+		// Proactive UX polish: subtle actionable hint below idle logo
+		p.setPen(WithAlpha(st::windowSubTextFg->c, 130));
+		p.drawText(QRect(24, cy + 72, width() - 48, 22), Qt::AlignCenter,
+			u"Drop files here or right-click any video  ->  Add to Playlist"_q);
 	}
 
 	void mouseMoveEvent(QMouseEvent *e) override {
@@ -562,6 +572,21 @@ public:
 		update();
 	}
 
+	void resetToIdle() {
+		_position = 0.0;
+		_duration = 0.0;
+		_cacheTime = 0.0;
+		_paused = true;
+		_draggingSeek = false;
+		_chapters.clear();
+		_abA = -1.0;
+		_abB = -1.0;
+		_audioCount = 0;
+		_statusLeft = u"Idle"_q;
+		_statusRight = u"Ready"_q;
+		update();
+	}
+
 protected:
 	void paintEvent(QPaintEvent *) override {
 		QPainter p(this);
@@ -601,16 +626,22 @@ protected:
 				p.drawLine(QPointF(cx, trackBg.top() - 2.0), QPointF(cx, trackBg.bottom() + 2.0));
 			}
 		}
-		// Scrubber thumb
+		// Scrubber thumb (softly dimmed in clean idle state when duration == 0)
 		const qreal thumbX = trackBg.left() + trackBg.width() * frac;
-		const qreal thumbR = _seekHovered || _draggingSeek ? 7.0 : 5.5;
+		const qreal thumbR = (_duration > 0.0 && (_seekHovered || _draggingSeek)) ? 7.0 : 5.5;
+		const QColor thumbFill = (_duration > 0.0)
+			? st::activeButtonBg->c
+			: WithAlpha(st::windowSubTextFg->c, 110);
+		const QColor thumbBorder = (_duration > 0.0)
+			? QColor(255, 255, 255, 180)
+			: WithAlpha(st::windowSubTextFg->c, 145);
 		PaintGlossyPill(
 			p,
 			QRectF(thumbX - thumbR, trackY - thumbR, thumbR * 2.0, thumbR * 2.0),
 			thumbR,
-			st::activeButtonBg->c,
-			QColor(255, 255, 255, 180),
-			true);
+			thumbFill,
+			thumbBorder,
+			_duration > 0.0);
 
 		// --- 2. Row 1: Transport + Time + Volume + Right Utility (y = 28..56) ---
 		const int r1Y = 28;
@@ -1288,6 +1319,10 @@ public:
 	, _onChanged(std::move(onSettingsChanged)) {
 		setMouseTracking(true);
 		hide();
+		_outsideHintTimer.setCallback([this] {
+			_outsideClickHint = false;
+			update();
+		});
 		_pages = {
 			{ 0,  u"Player"_q, false },
 			{ 1,  u"  Formats & History"_q, true },
@@ -1320,7 +1355,29 @@ public:
 	void setInitialPage(int pageIdx) {
 		_activePage = std::clamp(pageIdx, 0, int(_pages.size()) - 1);
 		_rightScrollY = 0;
+		_outsideClickHint = false;
+		_outsideHintTimer.cancel();
 		update();
+	}
+
+	[[nodiscard]] int activePage() const { return _activePage; }
+	[[nodiscard]] QString activePageName() const {
+		return (_activePage >= 0 && _activePage < _pages.size())
+			? _pages[_activePage].label.trimmed()
+			: u"Player"_q;
+	}
+
+	void persistLastPage(int pageIdx) {
+		const int clamped = std::clamp(pageIdx, 0, int(_pages.size()) - 1);
+		auto &cfg = ::TeleStream::TeleStreamRuntime::instance().config();
+		auto rs = cfg.get_runtime();
+		if (rs.mpv_settings_last_page != clamped) {
+			rs.mpv_settings_last_page = clamped;
+			::tsb::RuntimeSettings savedRs;
+			std::string saveErr;
+			cfg.save_runtime(rs, savedRs, saveErr);
+		}
+		_rs.mpv_settings_last_page = clamped;
 	}
 
 protected:
@@ -1334,23 +1391,47 @@ protected:
 		const int cardH = std::min(580, std::max(380, height() - 48));
 		_cardRect = QRect((width() - cardW) / 2, (height() - cardH) / 2, cardW, cardH);
 
+		// Proactive UX polish: pulse card border gently when outside-click is blocked
+		const QColor cardBorder = _outsideClickHint
+			? WithAlpha(st::activeButtonBg->c, 235)
+			: WithAlpha(st::activeButtonBg->c, 130);
 		PaintGlossyPill(
 			p, _cardRect, 14.0,
 			WithAlpha(st::windowBg->c, 248),
-			WithAlpha(st::activeButtonBg->c, 130),
+			cardBorder,
 			true);
 
 		// Header bar
 		const int hdrH = 46;
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg->c);
-		p.drawText(QRect(_cardRect.left() + 18, _cardRect.top(), cardW - 70, hdrH),
+		p.drawText(QRect(_cardRect.left() + 18, _cardRect.top(), cardW - 250, hdrH),
 			Qt::AlignVCenter | Qt::AlignLeft,
-			u"Options — Somethinggram Player (1:1 MPC-HC + MPV Backend)"_q);
+			u"Options — Somethinggram Player"_q);
 
+		// Proactive UX polish: active section badge or manual-close feedback pill in header
+		const QString pillText = _outsideClickHint
+			? u"Manual close only (✕ or Esc)"_q
+			: activePageName();
+		const int pillW = std::min(200, p.fontMetrics().horizontalAdvance(pillText) + 22);
+		const QRect pillRect(_cardRect.right() - 44 - pillW, _cardRect.top() + 11, pillW, 24);
+		PaintGlossyPill(
+			p, pillRect, 12.0,
+			_outsideClickHint ? WithAlpha(st::activeButtonBg->c, 65) : WithAlpha(st::windowBgOver->c, 210),
+			_outsideClickHint ? WithAlpha(st::activeButtonBg->c, 185) : WithAlpha(st::activeButtonBg->c, 95),
+			true);
+		p.setFont(st::normalFont);
+		p.setPen(_outsideClickHint ? st::windowActiveTextFg->c : st::windowSubTextFg->c);
+		p.drawText(pillRect, Qt::AlignCenter, pillText);
+
+		// Proactive UX polish: crimson hover highlight on manual ✕ close button
 		_closeRect = QRect(_cardRect.right() - 36, _cardRect.top() + 10, 26, 26);
-		PaintGlossyPill(p, _closeRect, 6.0, WithAlpha(st::windowBgOver->c, 200), Qt::transparent, true);
-		p.setPen(st::windowSubTextFg->c);
+		PaintGlossyPill(
+			p, _closeRect, 6.0,
+			_closeHovered ? QColor(215, 62, 62, 220) : WithAlpha(st::windowBgOver->c, 200),
+			Qt::transparent, true);
+		p.setFont(st::semiboldFont);
+		p.setPen(_closeHovered ? QColor(255, 255, 255) : st::windowSubTextFg->c);
 		p.drawText(_closeRect, Qt::AlignCenter, u"✕"_q);
 		p.fillRect(QRect(_cardRect.left() + 1, _cardRect.top() + hdrH, cardW - 2, 1), WithAlpha(st::windowSubTextFg->c, 36));
 
@@ -1461,6 +1542,8 @@ protected:
 			drawToggle(u"resume"_q, u"Remember file playback position"_q, _rs.mpv_remember_position);
 			drawToggle(u"autoadv"_q, u"Auto-advance to next playlist item"_q, _rs.mpv_auto_advance);
 			drawToggle(u"opt_ontop"_q, u"Keep Options window always on top"_q, _rs.mpv_options_always_on_top);
+			drawToggle(u"close_outside"_q, u"Close Player Settings when clicking outside"_q, _rs.mpv_settings_close_on_outside_click);
+			drawToggle(u"remember_page"_q, u"Remember last opened settings section"_q, _rs.mpv_settings_remember_last_page);
 			drawCycle(u"after_pb"_q, u"After Playback"_q, QString::fromStdString(_rs.mpv_after_playback));
 			break;
 		case 1: // Formats & History
@@ -1663,24 +1746,57 @@ protected:
 				break;
 			}
 		}
-		if (hitTree != _hoveredTreeId || hitKey != _hoveredKey) {
+		const bool hitClose = _closeRect.contains(e->pos());
+		if (hitTree != _hoveredTreeId || hitKey != _hoveredKey || hitClose != _closeHovered) {
 			_hoveredTreeId = hitTree;
 			_hoveredKey = hitKey;
-			setCursor((hitTree >= 0 || !hitKey.isEmpty() || _closeRect.contains(e->pos())) ? Qt::PointingHandCursor : Qt::ArrowCursor);
+			_closeHovered = hitClose;
+			setCursor((hitTree >= 0 || !hitKey.isEmpty() || hitClose) ? Qt::PointingHandCursor : Qt::ArrowCursor);
 			update();
 		}
 	}
 
 	void mousePressEvent(QMouseEvent *e) override {
 		if (e->button() != Qt::LeftButton) return;
-		if (!_cardRect.contains(e->pos()) || _closeRect.contains(e->pos())) {
+		if (_closeRect.contains(e->pos())) {
+			_outsideHintTimer.cancel();
+			_outsideClickHint = false;
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "SETTINGS",
+				"closed trigger=close_button page=" + std::to_string(_activePage)
+				+ " (" + activePageName().toStdString() + ")");
 			hide();
+			return;
+		}
+		if (!_cardRect.contains(e->pos())) {
+			if (_rs.mpv_settings_close_on_outside_click) {
+				_outsideHintTimer.cancel();
+				_outsideClickHint = false;
+				::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+					"INFO", "SETTINGS",
+					"closed trigger=outside_click option_enabled=true page=" + std::to_string(_activePage));
+				hide();
+			} else {
+				// Default behavior: manual close only; give subtle visual feedback
+				_outsideClickHint = true;
+				_outsideHintTimer.callOnce(1800);
+				update();
+				::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+					"INFO", "SETTINGS",
+					"outside_click ignored (close_on_outside_click=false, manual_close_only) page="
+					+ std::to_string(_activePage));
+			}
 			return;
 		}
 		for (const auto &t : _treeHits) {
 			if (t.rect.contains(e->pos())) {
 				_activePage = t.id;
 				_rightScrollY = 0;
+				persistLastPage(t.id);
+				::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+					"INFO", "SETTINGS",
+					"section_selected page=" + std::to_string(_activePage)
+					+ " (" + activePageName().toStdString() + ")");
 				update();
 				return;
 			}
@@ -1739,6 +1855,15 @@ protected:
 				rs.mpv_fullscreen_instant_hide_overlays = !rs.mpv_fullscreen_instant_hide_overlays;
 			} else if (r.key == u"opt_ontop"_q) {
 				rs.mpv_options_always_on_top = !rs.mpv_options_always_on_top;
+			} else if (r.key == u"close_outside"_q) {
+				rs.mpv_settings_close_on_outside_click = !rs.mpv_settings_close_on_outside_click;
+				_outsideClickHint = false;
+				_outsideHintTimer.cancel();
+			} else if (r.key == u"remember_page"_q) {
+				rs.mpv_settings_remember_last_page = !rs.mpv_settings_remember_last_page;
+				if (rs.mpv_settings_remember_last_page) {
+					rs.mpv_settings_last_page = _activePage;
+				}
 			} else if (r.key == u"ui_style"_q) {
 				rs.mpv_ui_style = (rs.mpv_ui_style == "mpc-hc") ? "mpv" : "mpc-hc";
 			} else if (r.key == u"after_pb"_q) {
@@ -1798,6 +1923,9 @@ protected:
 				rs.mpv_playlist_delete_select_prev = true;
 				rs.mpv_fast_seek_keyframes = true;
 				rs.mpv_seekbar_thumbnails = true;
+				rs.mpv_settings_close_on_outside_click = false;
+				rs.mpv_settings_remember_last_page = true;
+				rs.mpv_settings_last_page = 0;
 			} else if (r.key == u"mpv_add_custom"_q) {
 				bool ok = false;
 				const QString kv = QInputDialog::getText(this, u"Add / Edit MPV Option"_q,
@@ -1858,6 +1986,12 @@ protected:
 
 			::tsb::RuntimeSettings savedRs; std::string saveErr; cfg.save_runtime(rs, savedRs, saveErr);
 			_rs = rs;
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "SETTINGS",
+				"option_changed key=" + r.key.toStdString()
+				+ " page=" + std::to_string(_activePage)
+				+ " close_outside=" + std::to_string(int(rs.mpv_settings_close_on_outside_click))
+				+ " remember_page=" + std::to_string(int(rs.mpv_settings_remember_last_page)));
 			update();
 			if (_onChanged) _onChanged();
 			return;
@@ -1885,6 +2019,9 @@ private:
 	QRect _treeRect;
 	QRect _rightRect;
 	QString _hoveredKey;
+	bool _closeHovered = false;
+	bool _outsideClickHint = false;
+	base::Timer _outsideHintTimer;
 };
 
 // ============================================================================
@@ -1925,6 +2062,12 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 	});
 	_telemetryTimer.setCallback([=] {
 		if (!_player || !isVisible()) return;
+		if (_player->currentUrl().isEmpty()) {
+			if (_controlBar) {
+				_controlBar->setStatusText(u"Idle"_q, u"Ready"_q);
+			}
+			return;
+		}
 		const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
 		const QString stateStr = _player->isBuffering()
 			? u"Buffering..."_q
@@ -2007,7 +2150,7 @@ void SgMediaPlayerWindow::buildUi() {
 	cb.onMute = [this] { if (_player) _player->setMute(!_player->isMuted()); };
 	cb.onVolume = [this](int v) { if (_player) _player->setVolume(v); };
 	cb.onTogglePlaylist = [this] { setPlaylistDrawerVisible(!_playlistVisible); };
-	cb.onSettings = [this] { showSettingsDialog(0); };
+	cb.onSettings = [this] { showSettingsDialog(-1); };
 	cb.onFullscreen = [this] { toggleFullscreenMode(); };
 	cb.onAudioMenu = [this](const QPoint &gpos) { showMenuAt(u"Audio"_q, gpos); };
 	cb.onSubMenu = [this](const QPoint &gpos) { showMenuAt(u"Subtitles"_q, gpos); };
@@ -2104,6 +2247,18 @@ void SgMediaPlayerWindow::connectPlayerEvents() {
 		}
 		extern void NotifyInternalPlayerPlaylistCount(int count);
 		NotifyInternalPlayerPlaylistCount(int(_cachedItems.size()));
+	});
+	QObject::connect(_player, &SgMpvPlayer::idleFlushed, this, [this](const QString &reason) {
+		const QString idleMsg = (reason == u"playlist_last_item_deleted"_q || reason == u"playlist_cleared"_q)
+			? u"Playlist empty  •  MPC-HC / MPV Engine Ready"_q
+			: QString();
+		if (_videoViewport) _videoViewport->clearFrameToIdle(idleMsg);
+		if (_controlBar) _controlBar->resetToIdle();
+		if (_thumbPreview) _thumbPreview->hide();
+		setWindowTitle(u"Somethinggram Media Player"_q);
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"INFO", "PLAYER_UI",
+			"idleFlushed applied to viewport & controlBar reason=" + reason.toStdString());
 	});
 	QObject::connect(_player, &SgMpvPlayer::errorOccurred, this, [this](const QString &err) {
 		if (_videoViewport) _videoViewport->setStatusMessage(err);
@@ -2456,11 +2611,26 @@ bool SgMediaPlayerWindow::isPlaylistDrawerVisible() const {
 
 void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 	if (!_settingsSheet) return;
-	_settingsSheet->setInitialPage(initialPage);
 	_settingsSheet->reloadFromConfig();
+	const auto rs = ::TeleStream::TeleStreamRuntime::instance().config().get_runtime();
+	int targetPage = 0;
+	if (initialPage >= 0) {
+		targetPage = std::clamp(initialPage, 0, 19);
+		_settingsSheet->persistLastPage(targetPage);
+	} else if (rs.mpv_settings_remember_last_page) {
+		targetPage = std::clamp(rs.mpv_settings_last_page, 0, 19);
+	}
+	_settingsSheet->setInitialPage(targetPage);
 	_settingsSheet->setGeometry(rect());
 	_settingsSheet->show();
 	_settingsSheet->raise();
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "SETTINGS",
+		"opened targetPage=" + std::to_string(targetPage)
+		+ " (" + _settingsSheet->activePageName().toStdString() + ")"
+		+ " requested=" + std::to_string(initialPage)
+		+ " remember_last_page=" + std::to_string(int(rs.mpv_settings_remember_last_page))
+		+ " close_on_outside_click=" + std::to_string(int(rs.mpv_settings_close_on_outside_click)));
 }
 
 void SgMediaPlayerWindow::handleSeekHover(double sec, const QPoint &globalPos) {
@@ -2582,7 +2752,7 @@ void SgMediaPlayerWindow::showMenuAt(const QString &menuKey, const QPoint &globa
 		menu->addAction(_alwaysOnTop ? u"Disable Always on Top"_q : u"Always on Top (Ctrl+A)"_q, [this] { toggleAlwaysOnTop(); });
 		menu->addSeparator();
 		menu->addAction(u"Toggle Stats Overlay (I)"_q, [this] { if (_player) _player->toggleStatsOverlay(); });
-		menu->addAction(u"Player Settings (O)"_q, [this] { showSettingsDialog(0); });
+		menu->addAction(u"Player Settings (O)"_q, [this] { showSettingsDialog(-1); });
 	} else if (menuKey == u"Play"_q || menuKey == u"Context"_q) {
 		menu->addAction((_player && !_player->isPaused()) ? u"Pause (Space)"_q : u"Play (Space)"_q, [this] { if (_player) _player->togglePause(); });
 		menu->addAction(u"Stop"_q, [this] { if (_player) _player->stop(); });
@@ -2592,7 +2762,7 @@ void SgMediaPlayerWindow::showMenuAt(const QString &menuKey, const QPoint &globa
 		menu->addAction(u"Toggle Fullscreen (F)"_q, [this] { toggleFullscreenMode(); });
 		menu->addAction(u"Toggle Playlist"_q, [this] { setPlaylistDrawerVisible(!_playlistVisible); });
 		menu->addAction(u"Screenshot (S)"_q, [this] { if (_player) _player->takeScreenshot(); });
-		menu->addAction(u"Settings (O)"_q, [this] { showSettingsDialog(0); });
+		menu->addAction(u"Settings (O)"_q, [this] { showSettingsDialog(-1); });
 	} else if (menuKey == u"Navigate"_q) {
 		menu->addAction(u"Jump to Time... (Ctrl+G)"_q, [this] { showJumpToTimePrompt(); });
 		menu->addAction(u"Previous Chapter"_q, [this] { if (_player) _player->prevChapter(); });
@@ -2665,7 +2835,7 @@ void SgMediaPlayerWindow::showMenuAt(const QString &menuKey, const QPoint &globa
 		menu->addAction(u"Keyboard Shortcuts"_q, [this] { showSettingsDialog(2); });
 		menu->addAction(u"MPV Advanced Options (mpv.conf)"_q, [this] { showSettingsDialog(19); });
 		menu->addSeparator();
-		menu->addAction(u"Player Options... (O)"_q, [this] { showSettingsDialog(0); });
+		menu->addAction(u"Player Options... (O)"_q, [this] { showSettingsDialog(-1); });
 	}
 
 	if (!menu->empty()) {
@@ -2701,6 +2871,11 @@ void SgMediaPlayerWindow::removeSelectedPlaylistItems() {
 	auto rows = _playlistDrawer->selectedRows();
 	if (rows.isEmpty()) return;
 	std::sort(rows.begin(), rows.end());
+	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+		"INFO", "PLAYLIST",
+		"removeSelectedPlaylistItems count=" + std::to_string(rows.size())
+		+ " firstRow=" + std::to_string(rows.first())
+		+ " totalBefore=" + std::to_string(_cachedItems.size()));
 	const int firstDeleted = rows.first();
 	for (int i = rows.size() - 1; i >= 0; --i) {
 		_player->playlistRemove(rows[i]);
@@ -2824,15 +2999,21 @@ void SgMediaPlayerWindow::keyPressEvent(QKeyEvent *event) {
 	case Qt::Key_F:
 	case Qt::Key_F11: toggleFullscreenMode(); break;
 	case Qt::Key_Escape:
-		if (_settingsSheet && _settingsSheet->isVisible()) _settingsSheet->hide();
-		else if (_isCustomFullscreen) exitFullscreenMode();
+		if (_settingsSheet && _settingsSheet->isVisible()) {
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "SETTINGS",
+				"closed trigger=esc_key page=" + std::to_string(_settingsSheet->activePage()));
+			_settingsSheet->hide();
+		} else if (_isCustomFullscreen) {
+			exitFullscreenMode();
+		}
 		break;
 	case Qt::Key_Left: _player->seekRelative(event->modifiers().testFlag(Qt::ShiftModifier) ? -30.0 : -5.0); break;
 	case Qt::Key_Right: _player->seekRelative(event->modifiers().testFlag(Qt::ShiftModifier) ? 30.0 : 5.0); break;
 	case Qt::Key_Up: _player->setVolume(std::clamp(_player->volume() + 5, 0, 200)); break;
 	case Qt::Key_Down: _player->setVolume(std::clamp(_player->volume() - 5, 0, 200)); break;
 	case Qt::Key_M: _player->setMute(!_player->isMuted()); break;
-	case Qt::Key_O: showSettingsDialog(0); break;
+	case Qt::Key_O: showSettingsDialog(-1); break;
 	case Qt::Key_S: _player->takeScreenshot(); break;
 	case Qt::Key_I: _player->toggleStatsOverlay(); break;
 	case Qt::Key_A: _player->cycleAudioTrack(); break;

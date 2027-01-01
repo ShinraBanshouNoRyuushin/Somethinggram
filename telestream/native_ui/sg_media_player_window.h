@@ -46,7 +46,7 @@ public:
 	void setPlaylistDrawerVisible(bool visible);
 	[[nodiscard]] bool isPlaylistDrawerVisible() const;
 	[[nodiscard]] bool isCustomFullscreen() const { return _isCustomFullscreen; }
-	void showSettingsDialog(int initialPage = 0);
+	void showSettingsDialog(int initialPage = -1);
 	[[nodiscard]] SgMpvPlayer *player() const { return _player; }
 
 	void applySomethinggramTheme();

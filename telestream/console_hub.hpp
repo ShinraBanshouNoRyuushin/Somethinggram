@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -415,14 +416,31 @@ public:
         const int rank = level_rank(level);
         const int min_rank = min_level_rank_.load(std::memory_order_relaxed);
         if (rank < min_rank) return;
-        // v5.7.12: Suppress per-packet MTProto/DEBUG spam from default logs unless TRACE is explicitly active
-        if (min_rank > 0 && rank <= 1) {
-            if (module == "MTPROTO" && rank == 0) return;
-            if (module == "DEBUG" && (
-                msg.find("Download (") != std::string::npos ||
-                msg.find("RPC Info:") != std::string::npos ||
-                msg.find("Message Info:") != std::string::npos ||
-                msg.find("Session Info:") != std::string::npos)) return;
+        // v5.7.12: Perpetually decisive logging — suppress upstream Telegram MTProto/Lang/Inbox
+        // chatter even when TRACE is active (unless SG_VERBOSE_MTPROTO=1 is explicitly exported),
+        // ensuring Somethinggram Player/Playlist/Settings/Stream diagnostics are never drowned out.
+        static const bool kVerboseMtproto = (std::getenv("SG_VERBOSE_MTPROTO") != nullptr
+            && std::string(std::getenv("SG_VERBOSE_MTPROTO")) == "1");
+        if (!kVerboseMtproto && rank <= 1) {
+            if (module == "MTPROTO" && rank == 0) {
+                dropped_trace_count_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (module == "DEBUG" || module == "TG_CORE" || module == "CORE") {
+                if (msg.find("Lang Warning:") != std::string::npos ||
+                    msg.find("Reading: readInbox") != std::string::npos ||
+                    msg.find("Reading: readOutbox") != std::string::npos ||
+                    msg.find("Download (") != std::string::npos ||
+                    msg.find("Upload (") != std::string::npos ||
+                    msg.find("RPC Info:") != std::string::npos ||
+                    msg.find("Message Info:") != std::string::npos ||
+                    msg.find("Session Info:") != std::string::npos ||
+                    msg.find("AuthKey Info:") != std::string::npos ||
+                    msg.find("MTP Info:") != std::string::npos) {
+                    dropped_trace_count_.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
         }
 
         std::string ts = iso_now_ms();
