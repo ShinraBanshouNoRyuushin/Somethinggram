@@ -2553,7 +2553,7 @@ void SgMpvPlayer::appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries,
 			rememberSanitizedTitle(item.url, item.title);
 			_playlist.append(item);
 			if (_initialized.load()) {
-				setPropertyBool("pause", true);
+				setPropertyStr("pause", u"yes"_q);
 				commandAsync({ u"loadfile"_q, item.url, u"append"_q });
 			}
 		}
