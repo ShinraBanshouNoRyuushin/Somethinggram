@@ -202,7 +202,7 @@ public:
                 {"tid", current_tid_str()},
                 {"category", "lifecycle"},
                 {"event", "shutdown"},
-                {"fields", {{"log_rotations", log_part_idx_}, {"trace_rotations", trace_part_idx_}, {"dropped_trace", dropped_trace_count_.load()}}}
+                {"fields", {{"log_rotations", log_part_idx_}, {"trace_rotations", trace_part_idx_}, {"dropped_trace", dropped_trace_count_.load()}, {"filtered_noise", filtered_noise_count_.load()}}}
             };
             std::string tline = rec.dump() + "\n";
             trace_file_ << tline;
@@ -407,6 +407,7 @@ public:
             {"stream_targets", stream_targets},
             {"loopback_port", loopback_port},
             {"dropped_trace", dropped_trace_count_.load()},
+            {"filtered_noise", filtered_noise_count_.load()},
             {"log_level", get_log_level()}
         });
     }
@@ -423,11 +424,16 @@ public:
             && std::string(std::getenv("SG_VERBOSE_MTPROTO")) == "1");
         if (!kVerboseMtproto && rank <= 1) {
             if (module == "MTPROTO" && rank == 0) {
-                dropped_trace_count_.fetch_add(1, std::memory_order_relaxed);
+                filtered_noise_count_.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
             if (module == "DEBUG" || module == "TG_CORE" || module == "CORE") {
-                if (msg.find("Lang Warning:") != std::string::npos ||
+                if (msg.find("Window Pos:") != std::string::npos ||
+                    msg.find("Viewer Pos:") != std::string::npos ||
+                    msg.find("IV Pos:") != std::string::npos ||
+                    msg.find("CallPanel Pos:") != std::string::npos ||
+                    msg.find("Reading: in guard") != std::string::npos ||
+                    msg.find("Lang Warning:") != std::string::npos ||
                     msg.find("Reading: readInbox") != std::string::npos ||
                     msg.find("Reading: readOutbox") != std::string::npos ||
                     msg.find("Download (") != std::string::npos ||
@@ -437,7 +443,7 @@ public:
                     msg.find("Session Info:") != std::string::npos ||
                     msg.find("AuthKey Info:") != std::string::npos ||
                     msg.find("MTP Info:") != std::string::npos) {
-                    dropped_trace_count_.fetch_add(1, std::memory_order_relaxed);
+                    filtered_noise_count_.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
             }
@@ -1060,6 +1066,7 @@ private:
     bool writer_stop_ = false;
     std::thread writer_thread_;
     std::atomic<uint64_t> dropped_trace_count_{0};
+    std::atomic<uint64_t> filtered_noise_count_{0};
 
     mutable std::mutex disk_mu_;
     std::ofstream log_file_;

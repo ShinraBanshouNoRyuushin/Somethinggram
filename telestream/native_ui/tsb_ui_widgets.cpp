@@ -53,6 +53,7 @@ Somethinggram — 100% Native Qt/ANGLE TSB Main-UI Widgets Implementation.
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
+#include "styles/style_window.h"
 #include "styles/palette.h"
 #include <thread>
 #include "ui/painter.h"
@@ -3496,7 +3497,9 @@ void TsbSpecialMessagesDock::paintEvent(QPaintEvent *e) {
 SgFloatingPlayerButton::SgFloatingPlayerButton(QWidget *parent)
 : Ui::AbstractButton(parent)
 , _playlistCount(InternalPlayerPlaylistCount()) {
-	resize(46, 46);
+	// v5.7.13 (#185): Match Telegram ConnectingWidget Proxy button exact 1:1 diameter & footprint.
+	const int outerSize = std::max(32, st::connectingLeft.height());
+	resize(outerSize, outerSize);
 	setCursor(style::cur_pointer);
 	setClickedCallback([] {
 		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
@@ -3524,12 +3527,15 @@ void SgFloatingPlayerButton::paintEvent(QPaintEvent *) {
 	const bool hasItems = (_playlistCount > 0);
 	const bool over = isOver();
 	const bool down = isDown();
-	const QRectF circle(2.0, 6.0, 38.0, 38.0);
+	const int mTop = st::connectingMargin.top();
+	const int mBot = st::connectingMargin.bottom();
+	const double circleDiam = std::max(24.0, double(width() - mTop - mBot - 4));
+	const QRectF circle((width() - circleDiam) * 0.5, (height() - circleDiam) * 0.5, circleDiam, circleDiam);
 
-	// Subtle elevation shadow matching Telegram floating Proxy pill
+	// Subtle elevation shadow matching Telegram floating Proxy pill exact 1:1
 	p.setPen(Qt::NoPen);
-	p.setBrush(QColor(0, 0, 0, 68));
-	p.drawEllipse(circle.translated(0.0, 1.5));
+	p.setBrush(QColor(0, 0, 0, 64));
+	p.drawEllipse(circle.translated(0.0, 1.0));
 
 	QColor fillColor;
 	QColor borderColor;
@@ -3550,31 +3556,32 @@ void SgFloatingPlayerButton::paintEvent(QPaintEvent *) {
 	p.setBrush(fillColor);
 	p.drawEllipse(circle);
 
-	// Crisp centered Play triangle icon
-	const double cx = circle.center().x() + 1.2;
+	// Crisp centered Play triangle icon scaled proportionally to exact 1:1 Proxy circle
+	const double triR = circleDiam * 0.21;
+	const double cx = circle.center().x() + triR * 0.16;
 	const double cy = circle.center().y();
 	QPainterPath tri;
-	tri.moveTo(cx - 5.5, cy - 7.0);
-	tri.lineTo(cx + 7.0, cy);
-	tri.lineTo(cx - 5.5, cy + 7.0);
+	tri.moveTo(cx - triR * 0.80, cy - triR);
+	tri.lineTo(cx + triR * 1.05, cy);
+	tri.lineTo(cx - triR * 0.80, cy + triR);
 	tri.closeSubpath();
 	p.setPen(Qt::NoPen);
 	p.setBrush(iconColor);
 	p.drawPath(tri);
 
-	// Numeric playlist-count badge at top-right (hidden when playlist is empty)
+	// Compact numeric playlist-count badge tucked at top-right rim (hidden when empty)
 	if (hasItems) {
 		const QString badgeTxt = (_playlistCount > 99) ? u"99+"_q : QString::number(_playlistCount);
 		QFont bf = st::semiboldFont;
-		bf.setPixelSize(badgeTxt.size() >= 3 ? 9 : 10);
+		bf.setPixelSize(badgeTxt.size() >= 3 ? 8 : 9);
 		bf.setWeight(QFont::Bold);
 		p.setFont(bf);
-		const int bw = std::max(18, QFontMetrics(bf).horizontalAdvance(badgeTxt) + 9);
-		const int bh = 18;
-		const QRectF badgeRect(width() - bw - 1.0, 1.0, double(bw), double(bh));
-		p.setPen(QPen(st::windowBg->c, 1.6));
+		const int bh = 14;
+		const int bw = std::max(14, QFontMetrics(bf).horizontalAdvance(badgeTxt) + 7);
+		const QRectF badgeRect(width() - bw - 0.5, 0.5, double(bw), double(bh));
+		p.setPen(QPen(st::windowBg->c, 1.3));
 		p.setBrush(st::dialogsUnreadBg->c);
-		p.drawRoundedRect(badgeRect, 9.0, 9.0);
+		p.drawRoundedRect(badgeRect, 7.0, 7.0);
 		p.setPen(st::dialogsUnreadFg->c);
 		p.drawText(badgeRect, Qt::AlignCenter, badgeTxt);
 	}
