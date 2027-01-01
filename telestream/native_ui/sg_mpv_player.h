@@ -95,7 +95,9 @@ public:
 	void openPlaylistUrl(const QString &playlistUrlOrLocalPath, bool autoPlay = true);
 	void openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex = 0);
 	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool autoPlayIfEmpty = true);
-	static QImage extractFrameImage(const QString &url, double sec, int width = 240, int height = 135);
+	static void prewarmThumbnailEngine(const QString &url);
+	[[nodiscard]] static QImage lookupCachedThumbnail(const QString &url, double sec);
+	static QImage extractFrameImage(const QString &url, double sec, int width = 240, int height = 135, const std::atomic<uint64_t> *latestGen = nullptr, uint64_t myGen = 0);
 	static bool extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath);
 
 	void playlistAdd(const QString &url, const QString &title = QString(), bool appendPlay = false);

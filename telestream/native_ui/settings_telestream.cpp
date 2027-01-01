@@ -1594,10 +1594,19 @@ void AttachTeleStreamShortcuts(not_null<QObject*> app) {
 				}
 			});
 		});
-	// v5.7.2 (#107): Re-assert active Split-NIC SOCKS5 relay after Core::App() finishes loading saved proxy settings
+	// v5.7.13 (#189): Only re-assert Split-NIC SOCKS5 relay post-boot if not already identically bound
+	// (prevents tearing down the live initial DC socket with WSAECONNRESET 10054).
 	base::call_delayed(3500, app.get(), [] {
 		const uint16_t activePort = ::TeleStream::TeleStreamRuntime::instance().activeAdapterProxyPort();
 		if (activePort != 0) {
+			const auto curSel = Core::App().settings().proxy().selected();
+			const auto curMode = Core::App().settings().proxy().settings();
+			if (curMode == MTP::ProxyData::Settings::Enabled
+				&& curSel.type == MTP::ProxyData::Type::Socks5
+				&& curSel.host == u"127.0.0.1"_q
+				&& curSel.port == static_cast<uint32>(activePort)) {
+				return;
+			}
 			MTP::ProxyData proxy;
 			proxy.type = MTP::ProxyData::Type::Socks5;
 			proxy.host = u"127.0.0.1"_q;

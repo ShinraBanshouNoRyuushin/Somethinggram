@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
+#include <unordered_map>
 #include <vector>
 
 namespace Settings {
@@ -1215,6 +1217,7 @@ void SgMpvPlayer::openUrl(const QString &url, const QString &title, bool resumeI
 		commandAsync({ u"loadfile"_q, url, u"replace"_q });
 		setPaused(false);
 	}
+	prewarmThumbnailEngine(url);
 }
 
 void SgMpvPlayer::openPlaylistUrl(const QString &playlistUrlOrLocalPath, bool autoPlay) {
@@ -1285,6 +1288,7 @@ void SgMpvPlayer::openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, i
 
 	// Queue item[idx] as replace, then append all remaining items in exact order.
 	commandAsync({ u"loadfile"_q, _playlist[idx].url, u"replace"_q });
+	prewarmThumbnailEngine(_playlist[idx].url);
 	for (int i = 0; i < _playlist.size(); ++i) {
 		if (i == idx) {
 			continue;
@@ -1430,6 +1434,7 @@ void SgMpvPlayer::playlistPlayIndex(int index) {
 	_playlistPos = index;
 	_currentUrl = _playlist[index].url;
 	_mediaTitle = _playlist[index].title;
+	prewarmThumbnailEngine(_currentUrl);
 	for (int i = 0; i < _playlist.size(); ++i) {
 		_playlist[i].current = (i == index);
 		_playlist[i].playing = (i == index);
@@ -2648,6 +2653,11 @@ struct SgPersistentThumbEngine {
 	using FnRenderFree = void (*)(mpv_render_context*);
 
 	std::mutex mu;
+	std::mutex cacheMu;
+	QString cacheUrl;
+	std::unordered_map<int, QImage> thumbCache;
+	std::deque<int> cacheLru;
+	static constexpr size_t kMaxThumbCache = 180;
 	QLibrary lib;
 	bool libLoaded = false;
 	FnCreate fnCreate = nullptr;
@@ -2725,10 +2735,17 @@ struct SgPersistentThumbEngine {
 			fnSetOpt(handle, "hwdec", "no");
 			fnSetOpt(handle, "pause", "yes");
 			fnSetOpt(handle, "keep-open", "yes");
-			fnSetOpt(handle, "hr-seek", "no");
+			fnSetOpt(handle, "hr-seek", "yes");
+			fnSetOpt(handle, "hr-seek-framedrop", "yes");
+			fnSetOpt(handle, "vd-lavc-fast", "yes");
+			fnSetOpt(handle, "vd-lavc-threads", "4");
+			fnSetOpt(handle, "sws-scaler", "fast-bilinear");
 			fnSetOpt(handle, "demuxer-readahead-secs", "2");
-			fnSetOpt(handle, "cache", "no");
-			fnSetOpt(handle, "network-timeout", "4");
+			fnSetOpt(handle, "demuxer-max-bytes", "16MiB");
+			fnSetOpt(handle, "demuxer-max-back-bytes", "8MiB");
+			fnSetOpt(handle, "demuxer-lavf-o", "fflags=+fastseek");
+			fnSetOpt(handle, "cache", "yes");
+			fnSetOpt(handle, "network-timeout", "6");
 			fnSetOpt(handle, "msg-level", "all=no");
 			fnSetOpt(handle, "terminal", "no");
 			if (fnInit(handle) < 0) {
@@ -2771,27 +2788,93 @@ struct SgPersistentThumbEngine {
 		return true;
 	}
 
-	QImage extractImage(const QString &url, double sec, int width, int height) {
+	QImage lookupCache(const QString &url, double sec) {
+		const int key = int(std::llround(std::max(0.0, sec)));
+		std::lock_guard<std::mutex> clk(cacheMu);
+		if (cacheUrl != url) return {};
+		auto it = thumbCache.find(key);
+		return (it != thumbCache.end()) ? it->second : QImage();
+	}
+
+	void storeCache(const QString &url, double sec, const QImage &img) {
+		if (img.isNull()) return;
+		const int key = int(std::llround(std::max(0.0, sec)));
+		std::lock_guard<std::mutex> clk(cacheMu);
+		if (cacheUrl != url) {
+			cacheUrl = url;
+			thumbCache.clear();
+			cacheLru.clear();
+		}
+		if (thumbCache.find(key) == thumbCache.end()) {
+			if (cacheLru.size() >= kMaxThumbCache) {
+				thumbCache.erase(cacheLru.front());
+				cacheLru.pop_front();
+			}
+			cacheLru.push_back(key);
+		}
+		thumbCache[key] = img;
+	}
+
+	void prewarm(const QString &url) {
+		if (url.isEmpty()) return;
 		std::lock_guard<std::mutex> lk(mu);
+		if (openUrl == url && handle && renderCtx) return;
+		const auto t0 = std::chrono::steady_clock::now();
+		const bool ok = ensureHandleLocked(url);
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"DEBUG", "THUMB",
+			"Prewarm thumbnailer ok=" + std::string(ok ? "1" : "0") + " latency=" + std::to_string(ms) + "ms");
+	}
+
+	QImage extractImage(const QString &url, double sec, int width, int height,
+		const std::atomic<uint64_t> *latestGen = nullptr, uint64_t myGen = 0) {
+		if (QImage cached = lookupCache(url, sec); !cached.isNull()) {
+			return cached;
+		}
+		if (latestGen && latestGen->load(std::memory_order_relaxed) != myGen) {
+			return {};
+		}
+		std::lock_guard<std::mutex> lk(mu);
+		if (latestGen && latestGen->load(std::memory_order_relaxed) != myGen) {
+			return {};
+		}
 		const auto t0 = std::chrono::steady_clock::now();
 		if (!ensureHandleLocked(url)) {
 			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
 				"WARN", "THUMB", "SW thumbnailer ensureHandle failed for url");
 			return {};
 		}
+		// Drain any stale pending events before issuing exact seek (#187)
+		while (true) {
+			MpvEvent *staleEv = fnWait(handle, 0.0);
+			if (!staleEv || staleEv->event_id == 0) break;
+		}
 		const QByteArray secStr = QByteArray::number(std::max(0.0, sec), 'f', 2);
-		const char *seekCmd[] = { "seek", secStr.constData(), "absolute+keyframes", nullptr };
+		const char *seekCmd[] = { "seek", secStr.constData(), "absolute+exact", nullptr };
 		if (fnCmd(handle, seekCmd) < 0) {
 			destroyHandleLocked();
 			return {};
 		}
-		const auto seekDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(550);
+		bool seekCompleted = false;
+		const auto seekDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2200);
 		while (std::chrono::steady_clock::now() < seekDeadline) {
-			MpvEvent *ev = fnWait(handle, 0.02);
-			if (!ev || ev->event_id == 0) break;
+			if (latestGen && latestGen->load(std::memory_order_relaxed) != myGen) {
+				return {};
+			}
+			MpvEvent *ev = fnWait(handle, 0.025);
+			if (!ev || ev->event_id == 0) continue; // MPV_EVENT_NONE: keep waiting for exact frame!
 			if (ev->event_id == kMpvEventPlaybackRestart) {
+				seekCompleted = true;
 				break;
 			}
+			if (ev->event_id == kMpvEventEndFile || ev->event_id == kMpvEventShutdown) {
+				break;
+			}
+		}
+		if (!seekCompleted) {
+			return {};
 		}
 		if (fnRenderUpdate) {
 			fnRenderUpdate(renderCtx);
@@ -2814,18 +2897,23 @@ struct SgPersistentThumbEngine {
 			std::chrono::steady_clock::now() - t0).count();
 		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
 			"DEBUG", "THUMB",
-			"SW-Render thumbnailer t=" + std::to_string(int(sec)) + "s rc=" + std::to_string(rc)
+			"Exact SW-Render thumbnailer t=" + std::to_string(int(sec)) + "s rc=" + std::to_string(rc)
 			+ " size=" + std::to_string(w) + "x" + std::to_string(h)
 			+ " latency=" + std::to_string(ms) + "ms");
 		if (rc < 0) {
 			return {};
 		}
+		storeCache(url, sec, img);
 		return img;
 	}
 
 	void reset() {
 		std::lock_guard<std::mutex> lk(mu);
 		destroyHandleLocked();
+		std::lock_guard<std::mutex> clk(cacheMu);
+		cacheUrl.clear();
+		thumbCache.clear();
+		cacheLru.clear();
 	}
 };
 
@@ -2840,11 +2928,23 @@ void SgMpvPlayer::resetThumbnailEngine() {
 	ThumbEngine().reset();
 }
 
-QImage SgMpvPlayer::extractFrameImage(const QString &url, double sec, int width, int height) {
+void SgMpvPlayer::prewarmThumbnailEngine(const QString &url) {
+	if (url.isEmpty()) return;
+	std::thread([url] {
+		ThumbEngine().prewarm(url);
+	}).detach();
+}
+
+QImage SgMpvPlayer::lookupCachedThumbnail(const QString &url, double sec) {
+	if (url.isEmpty()) return {};
+	return ThumbEngine().lookupCache(url, sec);
+}
+
+QImage SgMpvPlayer::extractFrameImage(const QString &url, double sec, int width, int height, const std::atomic<uint64_t> *latestGen, uint64_t myGen) {
 	if (url.isEmpty()) {
 		return {};
 	}
-	return ThumbEngine().extractImage(url, sec, width, height);
+	return ThumbEngine().extractImage(url, sec, width, height, latestGen, myGen);
 }
 
 bool SgMpvPlayer::extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath) {

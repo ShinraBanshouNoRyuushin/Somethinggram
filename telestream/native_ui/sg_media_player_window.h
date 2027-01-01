@@ -11,6 +11,7 @@
 #include <QtCore/QRect>
 #include <QtCore/QString>
 #include <QtCore/QVector>
+#include <atomic>
 
 namespace Ui {
 class PopupMenu;
@@ -146,7 +147,7 @@ private:
 	QByteArray _pendingFocusReason;
 	double _pendingThumbSec = -1.0;
 	QPoint _pendingThumbGlobalPos;
-	uint64_t _thumbReqGen = 0;
+	std::atomic<uint64_t> _thumbReqGen{ 0 };
 
 	QVector<MpvPlaylistItem> _cachedItems;
 	int _cachedCurrentIndex = -1;

@@ -650,13 +650,10 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
 					}
 				}
 				if (!plItems.isEmpty()) {
-					const bool playerWasOpen = Settings::IsInternalPlayerVisible();
 					Settings::AppendPlaylistEntriesInInternalPlayer(plItems);
-					if (!playerWasOpen) {
-						controller->showToast(QString("Added %1 to Playlist (Total: %2)")
-							.arg(plItems.size())
-							.arg(Settings::InternalPlayerPlaylistCount()));
-					}
+					controller->showToast(QString("Added %1 to Playlist (Total: %2)")
+						.arg(plItems.size())
+						.arg(Settings::InternalPlayerPlaylistCount()));
 				}
 			}, &st::menuIconVideoChat);
 	}
@@ -1450,7 +1447,7 @@ def patch_tsb_native_hooks(tdesktop_dir: pathlib.Path) -> None:
             + '\t\tconst auto showPlayerBtn = (narrowRatio < 0.25) && (barw >= 120);\n'
             + '\t\t_sgFloatingPlayerBtn->setVisible(showPlayerBtn);\n'
             + '\t\tif (showPlayerBtn) {\n'
-            + '\t\t\tconst int proxySlotH = Core::App().settings().proxy().isEnabled() ? 48 : 8;\n'
+            + '\t\t\tconst int proxySlotH = Core::App().settings().proxy().isEnabled() ? (st::connectingLeft.height() + st::connectingMargin.top() + st::connectingMargin.bottom() + 4) : 8;\n'
             + '\t\t\t_sgFloatingPlayerBtn->moveToLeft(\n'
             + '\t\t\t\tst::connectingMargin.left(),\n'
             + '\t\t\t\tstd::max(0, height() - bottomSkip - proxySlotH - _sgFloatingPlayerBtn->height()));\n'
@@ -1860,10 +1857,10 @@ def patch_unified_logging_and_brand(tdesktop_dir: pathlib.Path) -> None:
         )
         new_wd = (
             'void writeDebug(const QString &v) {\n'
-            '\tif (v.startsWith(u"MTP Info:"_q) || v.startsWith(u"TCP Info:"_q) || v.startsWith(u"Socket:"_q) || v.startsWith(u"Connection "_q) || v.contains(u"readPacket"_q) || v.contains(u"writePacket"_q) || v.contains(u"Read "_q) && v.contains(u" bytes"_q) || v.contains(u"Sending "_q) && v.contains(u" bytes"_q)) {\n'
+            '\tif (v.startsWith(u"Window Pos:"_q) || v.startsWith(u"Viewer Pos:"_q) || v.startsWith(u"IV Pos:"_q) || v.startsWith(u"CallPanel Pos:"_q) || v.startsWith(u"Reading: in guard"_q) || v.startsWith(u"Lang Warning:"_q) || v.startsWith(u"MTP Info:"_q) || v.startsWith(u"TCP Info:"_q) || v.startsWith(u"Socket:"_q) || v.startsWith(u"Connection "_q) || v.contains(u"readPacket"_q) || v.contains(u"writePacket"_q) || (v.contains(u"Read "_q) && v.contains(u" bytes"_q)) || (v.contains(u"Sending "_q) && v.contains(u" bytes"_q))) {\n'
             '\t\treturn;\n'
             '\t}\n'
-            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("DEBUG", "DEBUG", v.toUtf8().toStdString());'
+            '\t::TeleStream::TeleStreamRuntime::instance().hub().log_module("DEBUG", "TG_CORE", v.toUtf8().toStdString());'
         )
         assert old_wd in ltxt, 'Missing writeDebug anchor in logs.cpp'
         ltxt = ltxt.replace(old_wd, new_wd, 1)

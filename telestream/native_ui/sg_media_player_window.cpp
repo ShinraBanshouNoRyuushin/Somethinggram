@@ -1314,10 +1314,16 @@ private:
 // ============================================================================
 class SgAngleSettingsSheet final : public Ui::RpWidget {
 public:
-	explicit SgAngleSettingsSheet(QWidget *parent, SgMpvPlayer *player, std::function<void()> onSettingsChanged)
-	: Ui::RpWidget(parent)
+	explicit SgAngleSettingsSheet(QWidget * /*unusedParent*/, SgMpvPlayer *player, std::function<void()> onSettingsChanged)
+	: Ui::RpWidget(nullptr)
 	, _player(player)
 	, _onChanged(std::move(onSettingsChanged)) {
+		// v5.7.13 (#186): Independent parentless top-level window (NOT Always-on-Top, NO Win32 owner)
+		// Clicking elsewhere loses focus naturally and sends it behind the active window while staying open.
+		setWindowFlags(Qt::Window);
+		setWindowTitle(u"Options — Somethinggram Player"_q);
+		setMinimumSize(640, 460);
+		resize(860, 600);
 		setMouseTracking(true);
 		hide();
 		_outsideHintTimer.setCallback([this] {
@@ -1386,11 +1392,10 @@ protected:
 		QPainter p(this);
 		PainterHighQualityEnabler hq(p);
 
-		p.fillRect(rect(), QColor(0, 0, 0, 128));
-
-		const int cardW = std::min(840, std::max(540, width() - 48));
-		const int cardH = std::min(580, std::max(380, height() - 48));
-		_cardRect = QRect((width() - cardW) / 2, (height() - cardH) / 2, cardW, cardH);
+		p.fillRect(rect(), st::windowBg->c);
+		const int cardW = std::max(320, width() - 4);
+		const int cardH = std::max(260, height() - 4);
+		_cardRect = QRect(2, 2, cardW, cardH);
 
 		// Proactive UX polish: pulse card border gently when outside-click is blocked
 		const QColor cardBorder = _outsideClickHint
@@ -1757,6 +1762,26 @@ protected:
 		}
 	}
 
+	void keyPressEvent(QKeyEvent *e) override {
+		if (e->key() == Qt::Key_Escape) {
+			::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+				"INFO", "SETTINGS",
+				"closed trigger=esc_key page=" + std::to_string(_activePage));
+			hide();
+			e->accept();
+			return;
+		}
+		Ui::RpWidget::keyPressEvent(e);
+	}
+
+	void closeEvent(QCloseEvent *e) override {
+		::TeleStream::TeleStreamRuntime::instance().hub().log_module(
+			"INFO", "SETTINGS",
+			"closed trigger=window_close page=" + std::to_string(_activePage));
+		hide();
+		e->ignore();
+	}
+
 	void mousePressEvent(QMouseEvent *e) override {
 		if (e->button() != Qt::LeftButton) return;
 		if (_closeRect.contains(e->pos())) {
@@ -2095,11 +2120,12 @@ SgMediaPlayerWindow::SgMediaPlayerWindow(QWidget *parent)
 		const QString url = _player->currentUrl();
 		if (url.isEmpty()) return;
 		const double sec = _pendingThumbSec;
-		const uint64_t gen = ++_thumbReqGen;
+		const uint64_t gen = _thumbReqGen.fetch_add(1, std::memory_order_relaxed) + 1;
 		crl::async([this, url, sec, gen] {
-			QImage img = SgMpvPlayer::extractFrameImage(url, sec, 240, 135);
+			QImage img = SgMpvPlayer::extractFrameImage(url, sec, 240, 135, &_thumbReqGen, gen);
+			if (img.isNull()) return;
 			crl::on_main(this, [this, img = std::move(img), sec, gen] {
-				if (gen == _thumbReqGen && _thumbPreview && _thumbPreview->isVisible()) {
+				if (gen == _thumbReqGen.load(std::memory_order_relaxed) && _thumbPreview && _thumbPreview->isVisible()) {
 					_thumbPreview->setTimeAndImage(sec, img);
 				}
 			});
@@ -2126,6 +2152,13 @@ void SgMediaPlayerWindow::shutdownForQuit() {
 	_telemetryTimer.cancel();
 	_singleClickTimer.cancel();
 	_thumbDebounceTimer.cancel();
+	_focusGuard50Timer.cancel();
+	_focusGuard180Timer.cancel();
+	if (_settingsSheet) {
+		_settingsSheet->hide();
+		delete _settingsSheet;
+		_settingsSheet = nullptr;
+	}
 	if (_player) {
 		_player->shutdown();
 	}
@@ -2193,7 +2226,7 @@ void SgMediaPlayerWindow::buildUi() {
 	});
 
 	_thumbPreview = new SgAngleThumbPreview(this);
-	_settingsSheet = new SgAngleSettingsSheet(this, _player, [this] {
+	_settingsSheet = new SgAngleSettingsSheet(nullptr, _player, [this] {
 		// Smooth in-place repaint — zero QSS teardown or white border flash (#157)!
 		update();
 		if (_controlBar) _controlBar->update();
@@ -2358,10 +2391,7 @@ void SgMediaPlayerWindow::layoutChildren() {
 		}
 	}
 
-	if (_settingsSheet && _settingsSheet->isVisible()) {
-		_settingsSheet->setGeometry(rect());
-		_settingsSheet->raise();
-	}
+	// v5.7.13 (#186): _settingsSheet is an independent top-level window; never force-raise over player.
 	if (_thumbPreview && _thumbPreview->isVisible()) {
 		_thumbPreview->raise();
 	}
@@ -2529,20 +2559,24 @@ void SgMediaPlayerWindow::bringToForegroundClean(const char *reason) {
 		(void)onlyIfSamePid;
 #endif
 	};
-	activateWin32Once("immediate", reason, false);
+	// v5.7.13 (#184): Eliminate 3-shot 0ms/50ms/180ms focus ping-pong flicker.
+	// Popup-menu launches wait ONE single 45ms beat for Ui::PopupMenu teardown; direct clicks activate ONCE.
+	_focusGuard50Timer.cancel();
+	_focusGuard180Timer.cancel();
 	_pendingFocusReason = reason ? QByteArray(reason) : QByteArray("unknown");
-	_focusGuard50Timer.setCallback([this, activateWin32Once] {
-		if (isVisible() && !isMinimized()) {
-			activateWin32Once("post_popup_guard_50ms", _pendingFocusReason.constData(), true);
-		}
-	});
-	_focusGuard180Timer.setCallback([this, activateWin32Once] {
-		if (isVisible() && !isMinimized()) {
-			activateWin32Once("post_popup_guard_180ms", _pendingFocusReason.constData(), true);
-		}
-	});
-	_focusGuard50Timer.callOnce(50);
-	_focusGuard180Timer.callOnce(180);
+	const bool fromPopup = (_pendingFocusReason == "open_single"
+		|| _pendingFocusReason == "open_playlist_url"
+		|| _pendingFocusReason == "open_playlist_entries");
+	if (fromPopup) {
+		_focusGuard50Timer.setCallback([this, activateWin32Once] {
+			if (isVisible() && !isMinimized()) {
+				activateWin32Once("single_post_popup_45ms", _pendingFocusReason.constData(), true);
+			}
+		});
+		_focusGuard50Timer.callOnce(45);
+	} else {
+		activateWin32Once("single_immediate", _pendingFocusReason.constData(), false);
+	}
 }
 
 void SgMediaPlayerWindow::openSingleUrl(const QString &url, const QString &title) {
@@ -2579,10 +2613,10 @@ void SgMediaPlayerWindow::appendPlaylistEntries(const QVector<MpvPlaylistItem> &
 	if (_player) {
 		_player->appendPlaylistEntries(entries, autoPlayIfEmpty);
 	}
-	// v5.7.12: If player is ALREADY open, immediately focus cleanly without flicker;
-	// if closed and queueing without auto-play, keep player hidden so user can queue multiple files.
-	if (wasOpen || autoPlayIfEmpty) {
-		bringToForegroundClean("append_playlist");
+	// v5.7.13 (#184): NEVER steal foreground focus when adding items to an already-open playlist!
+	// Eliminates back-and-forth focus flicker between Telegram MainWindow and Player.
+	if (!wasOpen && autoPlayIfEmpty) {
+		bringToForegroundClean("append_playlist_autoplay");
 	}
 }
 
@@ -2621,9 +2655,15 @@ void SgMediaPlayerWindow::showSettingsDialog(int initialPage) {
 		targetPage = std::clamp(rs.mpv_settings_last_page, 0, 19);
 	}
 	_settingsSheet->setInitialPage(targetPage);
-	_settingsSheet->setGeometry(rect());
+	if (!_settingsSheet->isVisible()) {
+		const QRect pGeo = geometry();
+		const int sx = pGeo.center().x() - _settingsSheet->width() / 2;
+		const int sy = pGeo.center().y() - _settingsSheet->height() / 2;
+		_settingsSheet->move(std::max(24, sx), std::max(24, sy));
+	}
 	_settingsSheet->show();
 	_settingsSheet->raise();
+	_settingsSheet->activateWindow();
 	::TeleStream::TeleStreamRuntime::instance().hub().log_module(
 		"INFO", "SETTINGS",
 		"opened targetPage=" + std::to_string(targetPage)
@@ -2642,6 +2682,16 @@ void SgMediaPlayerWindow::handleSeekHover(double sec, const QPoint &globalPos) {
 	const int px = std::clamp(localPt.x() - _thumbPreview->width() / 2, 8, std::max(8, width() - _thumbPreview->width() - 8));
 	const int py = std::max(8, localPt.y() - _thumbPreview->height() - 10);
 	_thumbPreview->move(px, py);
+	const QString curUrl = _player->currentUrl();
+	if (QImage cached = SgMpvPlayer::lookupCachedThumbnail(curUrl, sec); !cached.isNull()) {
+		_thumbDebounceTimer.cancel();
+		_thumbPreview->setTimeAndImage(sec, cached);
+		if (!_thumbPreview->isVisible()) {
+			_thumbPreview->show();
+			_thumbPreview->raise();
+		}
+		return;
+	}
 	_thumbPreview->setLoadingTime(sec);
 	if (!_thumbPreview->isVisible()) {
 		_thumbPreview->show();
@@ -2649,7 +2699,7 @@ void SgMediaPlayerWindow::handleSeekHover(double sec, const QPoint &globalPos) {
 	}
 	_pendingThumbSec = sec;
 	_pendingThumbGlobalPos = globalPos;
-	_thumbDebounceTimer.callOnce(65);
+	_thumbDebounceTimer.callOnce(20);
 }
 
 void SgMediaPlayerWindow::handleSeekHoverLeave() {
