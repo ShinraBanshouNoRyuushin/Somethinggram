@@ -80,6 +80,12 @@ public:
 	void reportAngleSwap();
 	void freeAngleRenderContext();
 	[[nodiscard]] bool isAngleRenderActive() const { return _renderCtx != nullptr; }
+	// v5.7.11 (#170): Universal Qt 6.12.1 D3D11/ANGLE-safe libmpv SW-render surface (vo=libmpv + hwdec=auto-copy)
+	bool initializeSoftwareRender(std::function<void()> onFrameUpdate);
+	bool renderSoftwareFrame(QImage &outImg, int widthPx, int heightPx);
+	[[nodiscard]] bool isSoftwareRenderActive() const { return _renderCtx != nullptr && _isSoftwareRender; }
+	bool setOptionLive(const QString &key, const QString &value);
+	void setColorControl(const QString &prop, int value);
 	// Legacy fallback if OpenGL context is unavailable.
 	bool initialize(quintptr windowId);
 	void shutdown();
@@ -88,7 +94,7 @@ public:
 	void openUrl(const QString &url, const QString &title = QString(), bool resumeIfSaved = true);
 	void openPlaylistUrl(const QString &playlistUrlOrLocalPath, bool autoPlay = true);
 	void openPlaylistEntries(const QVector<MpvPlaylistItem> &entries, int startIndex = 0);
-	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries);
+	void appendPlaylistEntries(const QVector<MpvPlaylistItem> &entries, bool autoPlayIfEmpty = true);
 	static QImage extractFrameImage(const QString &url, double sec, int width = 240, int height = 135);
 	static bool extractFrameToJpeg(const QString &url, double sec, const QString &outJpgPath);
 
@@ -106,6 +112,7 @@ public:
 	void togglePause();
 	void setPaused(bool paused);
 	void stop();
+	void flushToIdle(const QString &reason = u"idle"_q);
 	void seekAbsolute(double seconds);
 	void seekRelative(double deltaSeconds);
 	void frameStep();
@@ -223,6 +230,7 @@ Q_SIGNALS:
 	void abLoopChanged(double aSec, double bSec);
 	void fileLoaded();
 	void playbackEnded(const QString &reason);
+	void idleFlushed(const QString &reason);
 	void errorOccurred(const QString &message);
 
 private:
@@ -252,6 +260,8 @@ private:
 	Api *_api = nullptr;
 	void *_handle = nullptr; // mpv_handle*
 	void *_renderCtx = nullptr; // mpv_render_context*
+	bool _isSoftwareRender = false;
+	std::atomic<bool> _loggedFirstFrame{ false };
 	std::function<void()> _onAngleFrameUpdate;
 	QString _libraryPath;
 	QString _lastError;

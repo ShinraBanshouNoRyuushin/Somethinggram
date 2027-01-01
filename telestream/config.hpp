@@ -149,7 +149,7 @@ struct RuntimeSettings {
     std::vector<std::string> worker_bot_tokens;
     double bot_rate_rps = 10.0;
     int bot_rate_burst = 10;
-    int stream_prefetch_chunks = 4;
+    int stream_prefetch_chunks = 16;
     int stream_max_cache_seconds = 60;
     int stream_chunk_size_kb = 1024;
     bool stream_adaptive_fallback = true;
@@ -157,7 +157,7 @@ struct RuntimeSettings {
     // v4.7.0: Upload Auto-Retry, UI Defaults, Channel Order & Network Interface Routing
     int upload_retry_interval_sec = 15;
     int upload_max_retries = 0; // 0 = retry indefinitely in-order until succeeded or cancelled
-    int max_concurrent_uploads = 4; // 1..8 parallel upload slots (TDLib 32 MiB Fair-Share UploadResourceManager)
+    int max_concurrent_uploads = 8; // 1..8 parallel upload slots (full upload link saturation)
     bool upload_cross_group_pipeline = true; // v4.47.0: Borrow freed slots from finishing Album K to pre-upload Album K+1 (strict FIFO commit)
     bool upload_staggered_hybrid = false;    // v4.47.0: Hybrid 4+4 Staggered mode (launch next wave at 50%, disabled by default)
     std::string default_send_mode = "document";
@@ -190,12 +190,27 @@ struct RuntimeSettings {
     bool mpv_fast_seek_keyframes = true;     // v5.7.6: Keyframe-snapped fast seek to eliminate seek lag
     bool mpv_fullscreen_instant_hide_overlays = true; // v5.7.9 (#142): Hide fullscreen overlays immediately (0ms) when cursor leaves
     bool mpv_options_always_on_top = false;           // v5.7.9 (#148): Keep Player Options window always on top (default: disabled)
+    bool mpv_settings_close_on_outside_click = false; // v5.7.12: Close Player Settings when clicking outside (default: disabled)
+    bool mpv_settings_remember_last_page = true;      // v5.7.12: Restore last opened Player Settings section on open (default: enabled)
+    int mpv_settings_last_page = 0;                   // v5.7.12: Persisted last opened Player Settings section index (0..19)
     bool mpv_playlist_delete_select_prev = true;      // v5.7.10 (#164): Select previous item when deleting playlist item (default: enabled)
     bool mpv_detailed_stats_status_bar = true;        // v5.7.9 (#155): Show MPC-HC live bitrate/codec/FPS telemetry in status bar
     bool mpv_detailed_stats_extended = false;         // v5.7.9 (#155): Show extended telemetry (hwdec, pixfmt, drops, cache, A/V sync)
     int mpv_playlist_width = 300;                     // v5.7.9 (#156): Draggable playlist drawer width (160..640 px)
     int mpv_control_bar_height = 108;                 // v5.7.10 (#157): Draggable playback control bar height (min locked 108..168 px)
     std::map<std::string, std::string> mpv_custom_options; // v5.7.6: User-modified libmpv options (100% MPV option parity)
+    std::string mpv_playlist_readd_mode = "append";        // v5.7.11 (#173): "append" (MPC-HC/VLC duplicate append) | "move_to_end"
+    std::string mpv_after_playback = "do_nothing";         // v5.7.11 (#167): "do_nothing" | "play_next" | "exit"
+    std::string mpv_view_preset = "normal";                // v5.7.11 (#167): "minimal" | "compact" | "normal"
+    bool mpv_show_caption_menu = true;                     // v5.7.11 (#167): MPC-HC View -> Caption&Menu
+    bool mpv_show_seekbar = true;                          // v5.7.11 (#167): MPC-HC View -> Seek Bar
+    bool mpv_show_controls = true;                         // v5.7.11 (#167): MPC-HC View -> Controls
+    bool mpv_show_status_bar = true;                       // v5.7.11 (#167): MPC-HC View -> Status
+    int mpv_color_brightness = 0;                          // v5.7.11 (#167): -100..100
+    int mpv_color_contrast = 0;                            // v5.7.11 (#167): -100..100
+    int mpv_color_saturation = 0;                          // v5.7.11 (#167): -100..100
+    int mpv_color_gamma = 0;                               // v5.7.11 (#167): -100..100
+    int mpv_color_hue = 0;                                 // v5.7.11 (#167): -100..100
     int mtu_target_value = 1500;             // Default 1500 for full gigabit/400Mbps throughput (user-configurable 576-1500)
     int mtu_check_interval_sec = 30;         // Check interval when enabled
     std::string log_level = "TRACE"; // Default ALWAYS TRACE (TRACE|DEBUG|INFO|WARN|ERROR)
@@ -256,7 +271,7 @@ struct RuntimeSettings {
         worker_bot_tokens = normalize_worker_tokens(worker_bot_tokens, primary_bot_token);
         bot_rate_rps = std::clamp(bot_rate_rps, 0.0, 200.0);
         bot_rate_burst = std::clamp(bot_rate_burst, 1, 200);
-        stream_prefetch_chunks = std::clamp(stream_prefetch_chunks, 1, 16);
+        stream_prefetch_chunks = std::clamp(stream_prefetch_chunks, 1, 32);
         stream_max_cache_seconds = std::clamp(stream_max_cache_seconds, 10, 3600);
         stream_chunk_size_kb = normalize_chunk_size_kb(stream_chunk_size_kb);
         upload_retry_interval_sec = std::clamp(upload_retry_interval_sec, 3, 600);
@@ -357,12 +372,27 @@ struct RuntimeSettings {
             {"mpv_fast_seek_keyframes", mpv_fast_seek_keyframes},
             {"mpv_fullscreen_instant_hide_overlays", mpv_fullscreen_instant_hide_overlays},
             {"mpv_options_always_on_top", mpv_options_always_on_top},
+            {"mpv_settings_close_on_outside_click", mpv_settings_close_on_outside_click},
+            {"mpv_settings_remember_last_page", mpv_settings_remember_last_page},
+            {"mpv_settings_last_page", mpv_settings_last_page},
             {"mpv_playlist_delete_select_prev", mpv_playlist_delete_select_prev},
             {"mpv_detailed_stats_status_bar", mpv_detailed_stats_status_bar},
             {"mpv_detailed_stats_extended", mpv_detailed_stats_extended},
             {"mpv_playlist_width", mpv_playlist_width},
             {"mpv_control_bar_height", mpv_control_bar_height},
             {"mpv_custom_options", mpv_custom_options},
+            {"mpv_playlist_readd_mode", mpv_playlist_readd_mode},
+            {"mpv_after_playback", mpv_after_playback},
+            {"mpv_view_preset", mpv_view_preset},
+            {"mpv_show_caption_menu", mpv_show_caption_menu},
+            {"mpv_show_seekbar", mpv_show_seekbar},
+            {"mpv_show_controls", mpv_show_controls},
+            {"mpv_show_status_bar", mpv_show_status_bar},
+            {"mpv_color_brightness", mpv_color_brightness},
+            {"mpv_color_contrast", mpv_color_contrast},
+            {"mpv_color_saturation", mpv_color_saturation},
+            {"mpv_color_gamma", mpv_color_gamma},
+            {"mpv_color_hue", mpv_color_hue},
             {"mtu_target_value", mtu_target_value},
             {"mtu_check_interval_sec", mtu_check_interval_sec},
             {"log_level", log_level},
@@ -496,6 +526,12 @@ struct RuntimeSettings {
             base.mpv_fullscreen_instant_hide_overlays = j["mpv_fullscreen_instant_hide_overlays"].get<bool>();
         if (j.contains("mpv_options_always_on_top") && j["mpv_options_always_on_top"].is_boolean())
             base.mpv_options_always_on_top = j["mpv_options_always_on_top"].get<bool>();
+        if (j.contains("mpv_settings_close_on_outside_click") && j["mpv_settings_close_on_outside_click"].is_boolean())
+            base.mpv_settings_close_on_outside_click = j["mpv_settings_close_on_outside_click"].get<bool>();
+        if (j.contains("mpv_settings_remember_last_page") && j["mpv_settings_remember_last_page"].is_boolean())
+            base.mpv_settings_remember_last_page = j["mpv_settings_remember_last_page"].get<bool>();
+        if (j.contains("mpv_settings_last_page") && j["mpv_settings_last_page"].is_number())
+            base.mpv_settings_last_page = std::clamp(j["mpv_settings_last_page"].get<int>(), 0, 19);
         if (j.contains("mpv_playlist_delete_select_prev") && j["mpv_playlist_delete_select_prev"].is_boolean())
             base.mpv_playlist_delete_select_prev = j["mpv_playlist_delete_select_prev"].get<bool>();
         if (j.contains("mpv_detailed_stats_status_bar") && j["mpv_detailed_stats_status_bar"].is_boolean())
@@ -514,6 +550,30 @@ struct RuntimeSettings {
                 }
             }
         }
+        if (j.contains("mpv_playlist_readd_mode") && j["mpv_playlist_readd_mode"].is_string())
+            base.mpv_playlist_readd_mode = j["mpv_playlist_readd_mode"].get<std::string>();
+        if (j.contains("mpv_after_playback") && j["mpv_after_playback"].is_string())
+            base.mpv_after_playback = j["mpv_after_playback"].get<std::string>();
+        if (j.contains("mpv_view_preset") && j["mpv_view_preset"].is_string())
+            base.mpv_view_preset = j["mpv_view_preset"].get<std::string>();
+        if (j.contains("mpv_show_caption_menu") && j["mpv_show_caption_menu"].is_boolean())
+            base.mpv_show_caption_menu = j["mpv_show_caption_menu"].get<bool>();
+        if (j.contains("mpv_show_seekbar") && j["mpv_show_seekbar"].is_boolean())
+            base.mpv_show_seekbar = j["mpv_show_seekbar"].get<bool>();
+        if (j.contains("mpv_show_controls") && j["mpv_show_controls"].is_boolean())
+            base.mpv_show_controls = j["mpv_show_controls"].get<bool>();
+        if (j.contains("mpv_show_status_bar") && j["mpv_show_status_bar"].is_boolean())
+            base.mpv_show_status_bar = j["mpv_show_status_bar"].get<bool>();
+        if (j.contains("mpv_color_brightness") && j["mpv_color_brightness"].is_number())
+            base.mpv_color_brightness = std::clamp(j["mpv_color_brightness"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_contrast") && j["mpv_color_contrast"].is_number())
+            base.mpv_color_contrast = std::clamp(j["mpv_color_contrast"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_saturation") && j["mpv_color_saturation"].is_number())
+            base.mpv_color_saturation = std::clamp(j["mpv_color_saturation"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_gamma") && j["mpv_color_gamma"].is_number())
+            base.mpv_color_gamma = std::clamp(j["mpv_color_gamma"].get<int>(), -100, 100);
+        if (j.contains("mpv_color_hue") && j["mpv_color_hue"].is_number())
+            base.mpv_color_hue = std::clamp(j["mpv_color_hue"].get<int>(), -100, 100);
         if (j.contains("mtu_target_value") && j["mtu_target_value"].is_number())
             base.mtu_target_value = std::clamp(j["mtu_target_value"].get<int>(), 576, 1500);
         if (j.contains("mtu_check_interval_sec") && j["mtu_check_interval_sec"].is_number())
@@ -813,7 +873,7 @@ struct AppConfig {
         rs.worker_bot_tokens = normalize_worker_tokens(multi_tokens, bot_token);
         rs.bot_rate_rps = get_dbl("BOT_RATE_RPS", 10.0);
         rs.bot_rate_burst = get_int("BOT_RATE_BURST", 10);
-        rs.stream_prefetch_chunks = get_int("STREAM_PREFETCH_CHUNKS", 4);
+        rs.stream_prefetch_chunks = get_int("STREAM_PREFETCH_CHUNKS", 16);
         rs.stream_max_cache_seconds = get_int("STREAM_MAX_CACHE_SECONDS", 60);
         rs.stream_chunk_size_kb = get_int("STREAM_CHUNK_SIZE_KB", 1024);
         rs.stream_adaptive_fallback = get_bool("STREAM_ADAPTIVE_FALLBACK", true);

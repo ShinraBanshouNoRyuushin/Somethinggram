@@ -1317,13 +1317,26 @@ void TeleStreamRuntime::mtuGuardLoop() {
         auto rs = cfg_.get_runtime();
         int sleep_sec = std::clamp(rs.mtu_check_interval_sec, 5, 600);
         if (rs.mtu_auto_fix_enabled && !rs.net_iface_download.empty() && rs.net_iface_download != "auto") {
-            auto r = tsb::check_and_apply_adapter_mtu(rs.net_iface_download, rs.mtu_target_value);
-            if (r.changed) {
-                hub_.log(r.ok ? "INFO" : "WARN", "MTU Guard: " + r.detail);
-                warned_admin = false;
-            } else if (r.needs_admin && !warned_admin) {
-                hub_.log("WARN", "MTU Guard: " + r.detail + " (further identical warnings suppressed)");
-                warned_admin = true;
+            // v5.7.11 (#171): Never run netsh MTU reset mid-session while active download sockets are streaming
+            // (netsh resets Windows TCP/IP subinterface state and drops DC5 500ms later).
+            const bool has_active_dl = (download_proxy_.active_connections() > 0);
+            if (!has_active_dl) {
+                auto r = tsb::check_and_apply_adapter_mtu(rs.net_iface_download, rs.mtu_target_value);
+                if (r.changed) {
+                    hub_.log_module(r.ok ? "INFO" : "WARN", "MTU_GUARD", r.detail);
+                    warned_admin = false;
+                    // Immediately refresh Split-NIC proxy adapter IP/if_index after any MTU update
+                    auto fresh = tsb::scan_network_interfaces();
+                    for (const auto& cand : fresh) {
+                        if (cand.name == rs.net_iface_download && cand.is_up && !cand.ipv4.empty()) {
+                            download_proxy_.update_interface(cand);
+                            break;
+                        }
+                    }
+                } else if (r.needs_admin && !warned_admin) {
+                    hub_.log_module("WARN", "MTU_GUARD", r.detail + " (further identical warnings suppressed)");
+                    warned_admin = true;
+                }
             }
         }
         for (int i = 0; i < sleep_sec * 2 && !stop_workers_.load(std::memory_order_relaxed); ++i) {
@@ -1596,7 +1609,8 @@ int TeleStreamRuntime::maxConcurrentUploads() const {
 }
 
 int TeleStreamRuntime::fairSharePerSessionBytes() const {
-    return fair_share_32mb_.load(std::memory_order_relaxed) ? (4 * 1024 * 1024) : (1024 * 1024);
+    // v5.7.12: 8 MiB per-session window x 8 sessions = 64 MiB pipeline for full upload saturation
+    return fair_share_32mb_.load(std::memory_order_relaxed) ? (8 * 1024 * 1024) : (2 * 1024 * 1024);
 }
 
 void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
@@ -1896,11 +1910,23 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                 };
                 uint64_t cur = start;
                 uint64_t remaining = content_len;
+                const char* stop_reason = "eof";
+                hub_.log_module("INFO", "HTTP_RANGE",
+                    "open sid=" + std::to_string(sid) + " range=" + std::to_string(start) + "-" + std::to_string(end)
+                    + "/" + std::to_string(total_size) + " chunk_kb=" + std::to_string(rs_stream.stream_chunk_size_kb)
+                    + " prefetch=" + std::to_string(rs_stream.stream_prefetch_chunks));
                 while (remaining > 0 && http_running_.load(std::memory_order_relaxed)) {
-                    if (!isClientAlive()) break;
+                    if (!isClientAlive()) { stop_reason = "client_closed"; break; }
                     size_t to_read = static_cast<size_t>(std::min<uint64_t>(remaining, req_chunk_bytes));
                     std::string data = st.chunk_fetcher(cur, to_read);
-                    if (data.empty()) break;
+                    if (data.empty()) {
+                        stop_reason = "fetcher_empty";
+                        hub_.log_module("WARN", "HTTP_RANGE",
+                            "abort_empty sid=" + std::to_string(sid) + " offset=" + std::to_string(cur)
+                            + " sent=" + std::to_string(total_streamed_bytes)
+                            + " remaining=" + std::to_string(remaining));
+                        break;
+                    }
                     total_streamed_bytes += data.size();
                     size_t offset_in_buf = 0;
                     bool send_ok = true;
@@ -1909,10 +1935,14 @@ void TeleStreamRuntime::handleHttpClient(uintptr_t client_sock) {
                         if (sent <= 0) { send_ok = false; break; }
                         offset_in_buf += static_cast<size_t>(sent);
                     }
-                    if (!send_ok) break;
+                    if (!send_ok) { stop_reason = "send_err"; break; }
                     cur += data.size();
                     remaining -= std::min<uint64_t>(remaining, data.size());
                 }
+                hub_.log_module("INFO", "HTTP_RANGE",
+                    "close sid=" + std::to_string(sid) + " start=" + std::to_string(start)
+                    + " sent=" + std::to_string(total_streamed_bytes)
+                    + " reason=" + std::string(stop_reason));
             } else {
                 ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
                 std::vector<char> chunk(64 * 1024);
